@@ -147,6 +147,7 @@ npm run sim -- --fast          # Calibrated prefix-cache digital-twin simulation
 ## Further Reading
 
 - **[VERSIONS.md](./VERSIONS.md)** — Tagged version history (`v2` through `v4.2`) with commit SHAs, features, test status, and A/B results.
+- **[COMPARISON.md](./COMPARISON.md)** — Mechanism and benchmark comparison against `pi-vctx` (paging-only alternative).
 - **[TECHNICAL.md](./TECHNICAL.md)** — Full engineering specification: prefix-cache break-even equations, Pi 1.10 native `SessionManager` DAG bridge, two-regime planner thresholds, hindcast validation, and full paired A/B + audit benchmark tables.
 - **[RESEARCH.md](./RESEARCH.md)** — Literature survey (2023–2026) mapping prefix-cache economics, observation masking, context rot, and self-managed agent memory papers to `pi-sawtooth`.
 - **[scripts/ab/README.md](./scripts/ab/README.md)** — How to run randomized paired-block live A/B experiments on real provider billing.
