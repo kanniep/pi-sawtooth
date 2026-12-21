@@ -5,6 +5,8 @@
 `pi-sawtooth` is a self-managed working-memory extension for [Pi](https://github.com/earendil-works/pi-mono). It lets the coding agent keep long sessions under a clean **15% working-memory budget** while protecting your provider's prompt cache — so compacting context actually *saves* money and turns instead of quietly costing more.
 
 > Looking for the formal cache-economics equations, Pi 1.10 DAG internals, and full statistical tables? See **[TECHNICAL.md](./TECHNICAL.md)** and **[RESEARCH.md](./RESEARCH.md)**.
+>
+> **Current release:** `v4.2` (`e481726`) — version history in **[VERSIONS.md](./VERSIONS.md)** and [GitHub Releases](https://github.com/kanniep/pi-sawtooth/releases).
 
 ---
 
@@ -49,6 +51,12 @@ Measured on **real Google Gemini billing** (`gemini-4-neon`, 22-milestone persis
 - **`gemini-4-neon` (1M head-snapshot cache, 5 paired blocks):** `$4.59` vs `$5.32` baseline (**−13.7%**, 95% paired-t CI `[−$1.30, −$0.15]`, one-sided `p = 0.0313`; two-sided 0.0625, 5/5 solved, 100% charters `0-REG(N=5)`, `132.9k` peak, −51% token-turn area). **Audit caveat:** process regression (`toolErrors 12.2 vs 3.4`, `reReads 3.6 vs 0.2`) and v3's new mechanisms beyond the lower budget were dormant/redundant live.
 - **200k-window models (simulator):** v3 EOQ reduces folds (`3` vs `15` at fixed 15%) and raises hit (`93.2%` vs `83.6%`), but a direct audit run showed it ~24% more expensive (`$3.848` vs `$3.093`); `v3.1` aligns static overhead/landing and adds a finite-horizon guard. See `RESEARCH.md` §5 and `scripts/ab/prereg/2026-12-21-v31-eoq-model.md`.
 
+**v4 update (hybrid L3/L2 tool paging + batch break-even gate + HSA + own-cache LCP meter, `v4.2`):**
+- **Programmatic paging:** bulky non-error tool outputs are moved to `refs/` and replaced with compact L2 manifests/refs retrievable via `read_ref`, with error/non-text/hot-window exemption and fault-driven pinning. The batch gate `R*c*B > (w-c)*S` only flushes when paging is expected to break even.
+- **Offline 120-step read/bash coding workload:** paging-only cuts cost **−42.2% Neon / −45.8% Qwen / −55.9% Claude / −28.4% DeepSeek** with 0 LLM folds.
+- **Live paired Neon `platform-evolution` (1 block, both 22/22 solved):** v4.2 `$3.667` vs v2 `$4.012` (**−8.6%**), 72 vs 79 turns, 1 vs 2 folds, 168.1k vs 169.0k peak.
+- **v4.2 fix:** disables ski-rental below budget on head-snapshot caches (fixing v4.1's premature folds at ~112k), while keeping it for LCP caches. `npm run check`: **80/80 tests**.
+
 ---
 
 ## Techniques We Use (Plain English)
@@ -91,6 +99,13 @@ At the end of each turn, the agent sees a tiny one-line fuel gauge:
 - **3-turn grace + 20% ceiling:** The agent gets 3 turns to finish its thought and fold naturally before a `CURATE GATE` (`!!`) pauses non-curating tools.
 - **Sunk-cost guard:** After a coffee-break cache expiry or mid-session model switch, the just-completed turn has *already* paid to refill the cache. Sawtooth never tricks the agent into a bad "free fold" that wipes a freshly rebuilt cache unless the forward-looking math genuinely breaks even within 15 turns.
 
+### 7. Programmatic L3/L2 Tool Paging *(v4 hybrid)*
+For tool-heavy sessions where outputs dominate the transcript, Sawtooth can avoid LLM folds entirely:
+- **L3 raw store + L2 manifests:** bulky non-error tool outputs are written to `refs/` and replaced in-context by compact manifests; the agent calls `read_ref` only when it actually needs the full payload.
+- **Batch break-even gate:** paging flushes only when `R*c*B > (w-c)*S` (retained tokens × cache discount × break-even calls exceed write/miss cost × saved tokens).
+- **Safety exemptions:** error results, non-text payloads, and the protected hot window are never paged; fault-driven pinning restores an output if the agent reads it again.
+- **HSA empty envelopes + LCP meter:** empty tool envelopes collapse to minimal wrappers, and an own-cache longest-common-prefix meter validates whether an edit actually preserved cached prefix.
+
 ---
 
 ## Install
@@ -119,7 +134,7 @@ Inside Pi:
 
 From a repo checkout:
 ```bash
-npm install && npm run check   # TypeScript typecheck + 69-test suite
+npm install && npm run check   # TypeScript typecheck + 80-test suite
 npm run report                 # Cross-session cost, cache-hit%, and fold KPI table
 npm run bench                  # Counterfactual replay benchmark (--head-snapshot for Gemini)
 npm run sim -- --fast          # Calibrated prefix-cache digital-twin simulation
@@ -129,6 +144,7 @@ npm run sim -- --fast          # Calibrated prefix-cache digital-twin simulation
 
 ## Further Reading
 
+- **[VERSIONS.md](./VERSIONS.md)** — Tagged version history (`v2` through `v4.2`) with commit SHAs, features, test status, and A/B results.
 - **[TECHNICAL.md](./TECHNICAL.md)** — Full engineering specification: prefix-cache break-even equations, Pi 1.10 native `SessionManager` DAG bridge, two-regime planner thresholds, hindcast validation, and full paired A/B + audit benchmark tables.
 - **[RESEARCH.md](./RESEARCH.md)** — Literature survey (2023–2026) mapping prefix-cache economics, observation masking, context rot, and self-managed agent memory papers to `pi-sawtooth`.
 - **[scripts/ab/README.md](./scripts/ab/README.md)** — How to run randomized paired-block live A/B experiments on real provider billing.
