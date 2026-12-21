@@ -183,6 +183,14 @@ Cross-provider LCP pilot on real provider billing (`alibaba-maas/qwen4-max`, ide
 - **Serving-side KV management** — irrelevant to API consumers; useful only as an explanation of observed implicit-cache evictions (Bursts, metastability, CARTA).
 - **Warm below-budget nibbling of any kind** — +62.3% pre-patch; CTXAgent's over-compaction caveat generalizes it.
 
+### v3 Shipped Results & `v3.1` Follow-Up Hypothesis (`2026-12-19`)
+Shipped Core 3 mechanisms (`extensions/v3-mechanisms.ts`, wired into `extensions/index.ts`) and evaluated under the pre-registered `MEASUREMENT.md` protocol (`scripts/ab/prereg/2026-12-19-v3-eoq-folio-epr.md`):
+
+- **`gemini-4-neon` (1.0M, head-snapshot implicit cache, `N=5` paired blocks, `platform-evolution` 22 milestones + 3 ConPACT charters):** `$5.316 -> $4.590` (`-13.67%`, `-$0.727`, 95% paired-t CI `[-$1.300, -$0.154]`, `p(1s) = 0.0313`, `MDE80% = 11.93%`, `5/5` solved, `100%` charters `0-REG(N=5)`, peak `306.4k -> 132.9k` `-56.6%`, token-turn area `14.41M -> 7.06M` `-51.0%`, `2.8` avg folds).
+- **`qwen4-max` (1.0M, LCP implicit cache, `N=1` transfer block):** `$6.373 -> $2.186` (**`-65.71%`**, `-$4.188`, `130` vs `142` turns, `1/1` solved, `100%` charters, peak `659.8k -> 123.7k` `-81.3%`, area `44.67M -> 9.32M` `-79.1%`, `3` folds) — beating `v2`'s `$2.70` (`-52.8%`) by `-19%`.
+- **200k-window simulator (`claude-sonnet-4-5`, 120 steps):** `4` folds / `94.2%` hit vs `v2`'s `22` folds / `79.3%` hit.
+- **Honest gap & `v3.1` follow-up hypothesis (untested; requires fresh pre-registration before shipping):** On 22-milestone `gemini-4-neon`, `v3` averaged `$4.59` (`2.8` folds) vs `v2`'s `$4.32` (`~1.8` folds, `+$0.27`) because `computeEoqSoftBudget` used a hardcoded `B = 14k` landing estimate (`s ≈ 40k`) identically for LCP and head-snapshot caches, causing a late 3rd fold at m20–m21. Live logs showed actual post-fold landing context on Neon was `s ≈ 50–56k`, and head-snapshot busts the full prompt (`A_head = B + L + D + overhead ≈ 65k`). **`v3.1` hypothesis:** replace hardcoded `B` with an EMA of observed post-fold landing tokens `s` and differentiate `A_head` (full-prompt bust) vs `A_lcp` (suffix bust) in `computeEoqSoftBudget`; validate with a fresh pre-registered 5-block Neon A/B rather than tuning against `2026-12-19` data.
+
 ---
 
 ## 6. Full reference list
