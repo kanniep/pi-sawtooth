@@ -1511,7 +1511,7 @@ export interface HindcastResult {
 export function runHindcastValidation(sessionPrefixes: string[]): HindcastResult[] {
 	const results: HindcastResult[] = [];
 	for (const prefix of sessionPrefixes) {
-		const file = findSessionFile(prefix);
+		const file = existsSync(prefix) ? prefix : findSessionFile(prefix);
 		if (!file) continue;
 		const recs = readSessionRecords(file);
 		const cal = calibrateSessionRecords(recs);

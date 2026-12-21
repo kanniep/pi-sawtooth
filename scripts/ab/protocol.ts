@@ -15,7 +15,7 @@ export interface Usage {
 	cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
 }
 
-export type ArmName = "baseline-none" | "masking-only" | "summary-only" | "sawtooth";
+export type ArmName = "baseline-none" | "masking-only" | "summary-only" | "sawtooth-shipped" | "sawtooth";
 
 export interface ArmDef {
 	name: ArmName;
@@ -28,10 +28,11 @@ export const ARMS: Record<ArmName, ArmDef> = {
 	"baseline-none": { name: "baseline-none", extensionRelPath: null, description: "Native pi default compaction only; no working-memory extension." },
 	"masking-only": { name: "masking-only", extensionRelPath: "scripts/ab/arms/masking-only.ts", description: "Tier-0 structural observation masking via context hook; never folds prose." },
 	"summary-only": { name: "summary-only", extensionRelPath: "scripts/ab/arms/summary-only.ts", description: "Threshold prose compaction via ctx.compact(); no masking." },
-	sawtooth: { name: "sawtooth", extensionRelPath: "extensions/index.ts", description: "Full pi-sawtooth opportunistic-v2 working memory (the shipped extension)." },
+	"sawtooth-shipped": { name: "sawtooth-shipped", extensionRelPath: "extensions/index.ts", description: "Shipped main baseline pi-sawtooth extension (override path via --shipped-ext or PI_AB_SHIPPED_EXT)." },
+	sawtooth: { name: "sawtooth", extensionRelPath: "extensions/index.ts", description: "Candidate pi-sawtooth working memory extension under test." },
 };
 
-export const ARM_ORDER: ArmName[] = ["baseline-none", "masking-only", "summary-only", "sawtooth"];
+export const ARM_ORDER: ArmName[] = ["baseline-none", "masking-only", "summary-only", "sawtooth-shipped", "sawtooth"];
 
 export interface CallRec { idx: number; ts: number; usage: Usage }
 export interface CompactionRec {
@@ -55,12 +56,17 @@ export interface RunResult {
 	milestonesPassed?: number; milestonesTotal?: number;
 	standingRulesPassed?: number; standingRulesTotal?: number;
 	compactCalls?: number; recallCalls?: number; reReadCalls?: number;
+	tokenTurnArea?: number;
+	cacheHitPostFoldPct?: number | null;
+	timedOut?: boolean;
+	gitSha?: string;
 }
 
 export interface AggregateMeta {
 	taskId: string; seed: number; arm: ArmName; blockId: string; orderIdx: number;
-	model: string; thinking: string; startedAt: number; rawEventsFile: string | null;
+	model: string; thinking: string; startedAt: number; endedAt?: number; rawEventsFile: string | null;
 	success: boolean; successDetail: string;
+	timedOut?: boolean; taskDir?: string; gitSha?: string;
 	milestonesPassed?: number; milestonesTotal?: number;
 	standingRulesPassed?: number; standingRulesTotal?: number;
 }
@@ -151,8 +157,19 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 	const seenReads = new Set<string>();
 	const pendingCompactById = new Map<string, "recall" | "compact">();
 	const pendingCompactQueue: Array<"recall" | "compact"> = [];
-	let endedAt = meta.startedAt;
+	const pendingReadById = new Map<string, string>();
+	const pendingReadQueue: string[] = [];
+	const taskPrefix = meta.taskDir ? meta.taskDir.replace(/\/+$/, "") + "/" : null;
+	const normReadKey = (p: string, offset: unknown): string => {
+		let rel = p;
+		if (taskPrefix && rel.startsWith(taskPrefix)) rel = rel.slice(taskPrefix.length);
+		rel = rel.replace(/^\.\//, "");
+		return rel + "#" + String(offset ?? 1);
+	};
+	let endedAt = Math.max(meta.startedAt, meta.endedAt ?? meta.startedAt);
 	let pendingReason = "threshold";
+	let nextCallIsPostFold = false;
+	let postFoldCr = 0, postFoldDenom = 0, postFoldCalls = 0;
 
 	for (const ev of events) {
 		if (!ev || typeof ev !== "object") continue;
@@ -170,6 +187,12 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 					const ts = num(m.timestamp) || endedAt;
 					calls.push({ idx: calls.length, ts, usage: u });
 					endedAt = Math.max(endedAt, ts);
+					if (nextCallIsPostFold) {
+						postFoldCr += u.cacheRead;
+						postFoldDenom += promptTokens(u);
+						postFoldCalls++;
+						nextCallIsPostFold = false;
+					}
 				}
 				break;
 			}
@@ -183,9 +206,12 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 						pendingCompactQueue.push(kind);
 					}
 				} else if (ev.toolName === "read" && typeof ev.args?.path === "string") {
-					const norm = ev.args.path.replace(/^\.\//, "") + "#" + String(ev.args.offset ?? 1);
-					if (seenReads.has(norm)) reReadCalls++;
-					else seenReads.add(norm);
+					const norm = normReadKey(ev.args.path, ev.args.offset);
+					if (typeof ev.toolCallId === "string" && ev.toolCallId.length > 0) {
+						pendingReadById.set(ev.toolCallId, norm);
+					} else {
+						pendingReadQueue.push(norm);
+					}
 				}
 				break;
 			}
@@ -201,7 +227,18 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 				}
 				if (kind && !ev.isError) {
 					if (kind === "recall") recallCalls++;
-					else compactCalls++;
+					else { compactCalls++; nextCallIsPostFold = true; }
+				}
+				let readKey: string | undefined;
+				if (typeof ev.toolCallId === "string" && pendingReadById.has(ev.toolCallId)) {
+					readKey = pendingReadById.get(ev.toolCallId);
+					pendingReadById.delete(ev.toolCallId);
+				} else if (ev.toolName === "read") {
+					readKey = pendingReadQueue.shift();
+				}
+				if (readKey && !ev.isError) {
+					if (seenReads.has(readKey)) reReadCalls++;
+					else seenReads.add(readKey);
 				}
 				break;
 			}
@@ -216,6 +253,7 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 					aborted: ev.aborted === true,
 					willRetry: ev.willRetry === true,
 				});
+				if (ev.aborted !== true) nextCallIsPostFold = true;
 				break;
 			}
 			case "auto_retry_start": retries++; break;
@@ -224,11 +262,12 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 		}
 	}
 
-	let totalInput = 0, totalOutput = 0, totalCacheRead = 0, totalCacheWrite = 0, mainCost = 0, peak = 0;
+	let totalInput = 0, totalOutput = 0, totalCacheRead = 0, totalCacheWrite = 0, mainCost = 0, peak = 0, tokenTurnArea = 0;
 	for (const c of calls) {
+		const pt = promptTokens(c.usage);
 		totalInput += c.usage.input; totalOutput += c.usage.output;
 		totalCacheRead += c.usage.cacheRead; totalCacheWrite += c.usage.cacheWrite;
-		mainCost += c.usage.cost.total; peak = Math.max(peak, promptTokens(c.usage));
+		mainCost += c.usage.cost.total; peak = Math.max(peak, pt); tokenTurnArea += pt;
 	}
 	let summarizerCostUsd = 0, compactionCount = 0;
 	for (const c of compactions) { if (!c.aborted) compactionCount++; if (c.usage) summarizerCostUsd += c.usage.cost.total; }
@@ -248,5 +287,9 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 		milestonesPassed: meta.milestonesPassed, milestonesTotal: meta.milestonesTotal,
 		standingRulesPassed: meta.standingRulesPassed, standingRulesTotal: meta.standingRulesTotal,
 		compactCalls, recallCalls, reReadCalls,
+		tokenTurnArea,
+		cacheHitPostFoldPct: postFoldCalls > 0 && postFoldDenom > 0 ? Math.round((postFoldCr / postFoldDenom) * 1000) / 10 : null,
+		...(meta.timedOut !== undefined ? { timedOut: meta.timedOut } : {}),
+		...(meta.gitSha ? { gitSha: meta.gitSha } : {}),
 	};
 }

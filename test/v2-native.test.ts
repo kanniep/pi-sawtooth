@@ -519,8 +519,8 @@ describe("pi-sawtooth v2 Native Pi 1.10 SessionManager DAG integration", () => {
 
 			const projectedMsgs = h.sm.buildSessionProjection().messages;
 			const lastMsgText = JSON.stringify(projectedMsgs[projectedMsgs.length - 1]);
-			// Exact provider 18.5k (no ~ estimate override!) and monotonic post-compaction span (#2..8, not #0..8)
-			assert.match(lastMsgText, /ctx 18\.5k\/157k-bud/);
+			// Exact provider 18.5k (no ~ estimate override!) denominated against EOQ budget, and monotonic post-compaction span (#2..8, not #0..8)
+			assert.match(lastMsgText, /ctx 18\.5k\/[\d.]+k-bud/);
 			assert.doesNotMatch(lastMsgText, /#0\.\./);
 			assert.equal(hasNativeBranchEdits(h.sm.getBranch()), true);
 		} finally {
@@ -542,16 +542,16 @@ describe("pi-sawtooth v2 Native Pi 1.10 SessionManager DAG integration", () => {
 			h.sm.appendMessage(makeUserMsg("Milestone 2"));
 			await h.runToolTurn("c_m2", "bash", "B".repeat(80_000), undefined, { input: 5_000, cacheRead: 45_000 });
 
-			// Single post-idle TTL miss at 90k: prefill ALREADY re-primed the cache -> must NOT nag cold-cache free-fold!
+			// Single post-idle TTL miss at 76k (in [0.5*EOQ, EOQ]): prefill ALREADY re-primed the cache -> must NOT nag cold-cache free-fold!
 			h.sm.appendMessage(makeUserMsg("Milestone 3 after coffee break"));
-			await h.runToolTurn("c_m3", "bash", "C".repeat(20_000), undefined, { input: 90_000, cacheRead: 0 });
+			await h.runToolTurn("c_m3", "bash", "C".repeat(20_000), undefined, { input: 76_000, cacheRead: 0 });
 			let msgs = h.sm.buildSessionProjection().messages;
 			let tailText = JSON.stringify(msgs[msgs.length - 1]);
 			assert.ok(!tailText.includes("cold-cache free-fold window"), "single re-primed cold miss must not claim ~0 extra cache-bust cost: " + tailText);
 
 			// Second consecutive uncached turn (caching truly disabled/inactive on backend) -> free-fold window IS valid
 			h.sm.appendMessage(makeUserMsg("Milestone 4 on uncached endpoint"));
-			await h.runToolTurn("c_m4", "bash", "D".repeat(20_000), undefined, { input: 95_000, cacheRead: 0 });
+			await h.runToolTurn("c_m4", "bash", "D".repeat(20_000), undefined, { input: 80_000, cacheRead: 0 });
 			msgs = h.sm.buildSessionProjection().messages;
 			tailText = JSON.stringify(msgs[msgs.length - 1]);
 			assert.ok(tailText.includes("cold-cache free-fold window"), "2 consecutive uncached turns should expose cold-cache free-fold window: " + tailText);
