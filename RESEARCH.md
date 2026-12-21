@@ -1,6 +1,6 @@
 # Context management for long-horizon coding agents — research map
 
-Deep-research map of every technique and paper we could find (2023–Dec 2026) on managing agent context under prefix caching, plus the combination we selected for pi-sawtooth and the live evidence behind it. Companion to `README.md` (overview), `TECHNICAL.md` (formal architecture, cache-economics proofs, and benchmark specification), and `scripts/ab/README.md` (live A/B harness).
+Deep-research map of every technique and paper we could find (2023–Dec 2026) on managing agent context under prefix caching, plus the combination we selected for pi-sawtooth and the live evidence behind it. Companion to `README.md` (overview), `TECHNICAL.md` (formal architecture, cache-economics proofs, and benchmark specification), `MEASUREMENT.md` (evaluation methodology, statistics, and reporting protocol), and `scripts/ab/README.md` (live A/B harness).
 
 ---
 
@@ -18,8 +18,8 @@ with `P_cache ≈ 0.05–0.10 * P_uncached`. Everything below is a lever on one 
 
 The EMNLP 2026 survey ([2026.emnlp-main.2396](https://aclanthology.org/2026.emnlp-main.2396)) classifies along three axes — **target** (what is compressed), **mechanism** (how), **control policy** (who decides) — and names three recurring failure modes:
 
-- **F1 Pre-compression decision error** — compacting the wrong thing at the wrong time (our live `+15.9%` on forced early folds; CTXAgent's "some models compact so often that other costs increase").
-- **F2 In-compression information loss** — summaries dropping standing rules/state (ConPACT: chat-only standing rules drop ~33% on first compaction; Compact-Bench: 5–64% task-preservation damage).
+- **F1 Pre-compression decision error** — compacting the wrong thing at the wrong time (our live `+15.9%` on forced early folds; CTXAgent's "some models compact so often that other costs increase"; ContextPilot: fixed window-fraction triggers `τ·W` drift linearly away from optimal `H*` as windows scale to 1M+, and no single fixed token constant is robust across price/growth regimes).
+- **F2 In-compression information loss** — summaries dropping standing rules/state (ConPACT: chat-only standing rules drop ~33% on first compaction; Compact-Bench: 5–64% task-preservation damage; ContextPilot 30-session dose-response: mean loss slope is ~0 facts/compaction, **but failures are bimodal and silent** — `2/24` compacted runs silently lost most probed facts without re-fetching, matching our live Qwen4-Max `summary-only` charter drop).
 - **F3 Post-compression access failure** — pruned info needed again, with no cheap way back (re-read churn: TUM Complexity Trap +13–15% turn elongation; our `reReads` telemetry).
 
 The rate–distortion lens ([arXiv:2607.08032](https://arxiv.org/abs/2607.08032)) unifies KV eviction, prompt pruning, and agent memory as one problem: *what to keep, at what fidelity, under a budget, before the query is known* — and observes that every layer's keep-signal (attention/recency) fails the same way: discarding, pre-query and irreversibly, exactly what the query later needs. **Lossless recoverability is the only structural fix**, which is why recall-by-ID appears in every winning design below.
@@ -45,7 +45,9 @@ The rate–distortion lens ([arXiv:2607.08032](https://arxiv.org/abs/2607.08032)
 | Learned when/what to compact | AutoCompact, [arXiv:2610.02163](https://arxiv.org/abs/2610.02163) | SFT+RL on judge-corrected compaction decisions; +9.2% SWE-bench Verified. Needs training access — not applicable to API-only frontiers |
 | Guideline-optimized compression | ACON, ICML 2026, [PMLR v306 kang26b](https://proceedings.mlr.press/v306/kang26b.html) | Iteratively refine natural-language compression guidelines from failure analysis; distill into small compressor; −26–54% peak tokens |
 | Multi-scale / milestone folding | AgentFold, ICLR 2026, [arXiv:2510.24699](https://arxiv.org/abs/2510.24699); Context Folding, ICML 2026, [PMLR v306 sun26x](https://proceedings.mlr.press/v306/sun26x.html) | Keep compact leading summaries cached; roll them up when they stack |
-| **Recoverable multi-resolution folding** | Folio, [arXiv:2611.16627](https://arxiv.org/abs/2611.16627) | Record 3 linked levels: **L1** short turn note the model writes as part of its ordinary reply, **L2** runtime event manifest, **L3** raw source records. Runtime folds programmatically — coarser views for older turns — printing recall handles. No separate summarizer pass |
+| **Recoverable multi-resolution folding + landing-point pricing** | Folio, [arXiv:2611.16627](https://arxiv.org/abs/2611.16627) | Record 3 linked levels sharing one handle space (`t3.12`): **L1** model-written turn note inside ordinary reply, **L2** runtime event manifest, **L3** raw source records. Runtime folds programmatically (`0.6s` median, no summarizer call), prices explicit landing point `S = B + L + D` (base prefix + retained layout + persistent `dossier`), and recovers via `scan`/`ctx`/`dossier`. LOCA-Bench: **66/75** solved vs 54 model-compaction and 49–59 Claude Code/Codex/SoL-Pi at **2.4× lower cost** |
+| **Reversible rendering + duplicate stubbing** | ReFold, [arXiv:2610.07863](https://arxiv.org/abs/2610.07863) | Training-free rendering layer over immutable history: stubs content an earlier turn already displayed + folds agent-marked finished turns to 1-line notes, rewriting cached prefix in **chunked batches** every *k* steps; up to **2.5×** token cut, avoids **92%** of forced compactions, up to **3.4×** cost cut |
+| **Asynchronous progressive compaction** | APEC / CompactionBench, MSR preprint | Summarizes completed segments in the background into fine-grained indexed cards appended to an **append-only compacted prefix** while active tail continues — moves `22%` turn-time stall off critical path and preserves LCP prefix reuse (**−33.5%** input tokens, **−25.3%** cost, **−9.6%** time; *note: append-only summary prefixes preserve cache on LCP providers, not on head-snapshot Gemini*) |
 | Structure-guided memory folding | MemFolder, [arXiv:2611.26427](https://arxiv.org/abs/2611.26427) | Fold external memory along structural boundaries |
 | Weighted task/subtask/action hierarchy | WMT, [arXiv:2608.20631](https://arxiv.org/abs/2608.20631) | Weights decide which memories stay active |
 
@@ -53,6 +55,8 @@ The rate–distortion lens ([arXiv:2607.08032](https://arxiv.org/abs/2607.08032)
 | Technique | Source | Core idea |
 |---|---|---|
 | Tool-result offloading | LangChain FilesystemMiddleware; Agno `offload_tool_results` | Results >N chars go to filesystem; context keeps an envelope (preview, size, `result_id`) readable on demand |
+| **Hot-window observation projection** | SoL-Pi `ObservationPack`, NVlabs, [arXiv:2609.20519](https://arxiv.org/abs/2609.20519) | Archives outputs `>10 KiB`, sends full body for **2 requests**, then projects stable handle + size + `1 KB` head/tail line excerpt with exact page recall (**+5.3%** score, **−9.8%** `$/score` standalone on EdgeBench; *retroactive 2-turn projection requires LCP caching to avoid head-snapshot wipes*) |
+| **Pre-insertion verified log reduction** | SoL-Pi `Evidence-Preserving Reducer` + `Action Fusion`, [arXiv:2609.20519](https://arxiv.org/abs/2609.20519) | Compresses `≥4 KiB` build/test logs **before first prompt insertion** via cheap model into a receipt checked by a **deterministic verifier** (schema, hash, exit code, exact quotes, size; raw fallback on fail) — 100% cache-safe on *all* geometries; `Action Fusion` fuses file edit + follow-up command (`3 → 2` calls) |
 | Observation masking | Complexity Trap, [arXiv:2508.21433](https://arxiv.org/abs/2508.21433); Cache Engineering, [arXiv:2610.28577](https://arxiv.org/abs/2610.28577) | Replace stale tool outputs with short structural stubs; keeps reasoning/actions. **Live (our A/B, head-snapshot caches): +179.3% cost** — every mask edit wipes the whole dynamic prefix |
 | Truncation → masking → summarization → JIT-retrieval ladder | Beyond HI Labs, [beyondhilabs.com](https://beyondhilabs.com/blog/tool-output-pruning-for-agents) | Ordered escalation of tool-output pruning aggressiveness |
 | Deferred tool loading | Baseten | Lazy-load tool schemas; **−62.5%** cost with no model/harness change |
@@ -74,14 +78,18 @@ The rate–distortion lens ([arXiv:2607.08032](https://arxiv.org/abs/2607.08032)
 | Token eviction | H2O, SnapKV, StreamingLLM, PyramidKV (+ surveys [2412.19442](https://arxiv.org/abs/2412.19442), [2607.02574](https://arxiv.org/abs/2607.02574)) | Keep heavy-hitter/recent tokens' KV inside the window |
 | **Metastability of prefix-cached agent serving** | Bursts That Outlast Themselves, [arXiv:2611.13412](https://arxiv.org/abs/2611.13412) | Brief arrival bursts leave vLLM/SGLang in a degraded ~10%-hit regime for ~70 min; fix = budgeter bounding resident KV demand. **Explains the probabilistic implicit-cache eviction misses we observed on Gemini** |
 | Coordinated KV residency + adaptive prefix eviction | [arXiv:2612.16206](https://arxiv.org/abs/2612.16206) | Cross-instance KV placement for agentic workloads |
+| **Cache-preserving compaction admission** | CARTA, [arXiv:2612.14381](https://arxiv.org/abs/2612.14381) | Coordinates admission, compaction, and KV eviction; applies a compaction plan at prefix lookup *only if* it preserves all reusable cached tokens (**+14–32%** throughput, **−36%** cumulative context tokens) |
 
 ### 3.6 Cache-aware compaction economics (when editing context is net-positive)
 | Technique | Source | Core idea |
 |---|---|---|
 | Break-even law R* | Yang et al., [arXiv:2611.22238](https://arxiv.org/abs/2611.22238) | An edit pays iff `R > R* = (1−c)·S_after / (c·B_net)`; masking saves 19–41% at c=1 but **costs +38–116% at c=0.1** |
 | EOQ batching | CADOC, [arXiv:2609.37012](https://arxiv.org/abs/2609.37012) | Once the prefix breaks, fold ALL pending stale items up to the raw Hot Tail at zero extra suffix cost (~40% input cut) |
+| **Window-independent EOQ + ski-rental + cold-cache law** | ContextPilot, [Seychal 2026](https://anuhtole.github.io/contextpilot-paper.pdf); Context Is Inventory, Cheng 2026 | Rent-or-buy optimum `H* = σ + sqrt(2·g·A/h)` is **independent of window `W`** (`H* ≈ 109k` at `g=3.6k`; 92%-of-1M trigger overpays **+28%**); movable cost share `≤ √2 − 1 ≈ 41.4%`; flatness `(x + 1/x)/2` (`≤25%` movable excess within `2×`). Online **ski-rental** (`h ∑(H_k − s_k) ≥ K(H)`) fires within `≤2` calls of `n*` without estimating `g`. **Cold-cache rule**: post-TTL fold is immediately profitable iff `(w − 1)(S + H) > o·σ_o + w(S + s) + P` (requires `w > 1`: `H > 88k` at `w=2`, `>319k` at `w=1.25`; *never* immediately free at `w=1`). Remaining-horizon predictors add **≤2%** even with an oracle |
+| **Plan-boundary debt-aware cost gate** | SoL-Pi `Online Context Compact`, [arXiv:2609.20519](https://arxiv.org/abs/2609.20519) | Checks compaction at `update_plan` step completion; compares projected savings (observed requests/step capped by window fill) against `cacheWriteReadRatio` (`12.5`) + unrecovered rewrite debt from prior compactions (full 4-mechanism stack: **−44.7–49.0%** token traffic, **−33.2%** cost vs Pi on EdgeBench) |
 | Byte-identical prefixes | TokenPilot, [arXiv:2606.17016](https://arxiv.org/abs/2606.17016) | Stable prompt prefix + conservative batch eviction |
-| Production telemetry | MSR CompactionBench / Agentic Coding in the Wild, [arXiv:2608.00101](https://arxiv.org/abs/2608.00101) | 7.8% of Copilot sessions compact but consume 44.2% of tokens; sync compaction cuts post-compaction cache hit by median 66.1%; median user idle 25.2 min (>10 min ⇒ 0–5% hit) |
+| Cross-provider caching evaluation | Don't Break the Cache, [arXiv:2601.06007](https://arxiv.org/abs/2601.06007) | Empirical comparison of full-context vs system-only vs rolling cache strategies across OpenAI, Anthropic, and Google on multi-turn agentic loops |
+| Production telemetry + keep-alive | MSR CompactionBench preprint; Agentic Coding in the Wild, [arXiv:2608.00101v2](https://arxiv.org/abs/2608.00101) | `13.5M` sessions: `7.8%` compact → `44.2%` of tokens; median sync compaction takes **22% of turn time** (P90 `34%`) and drops cache hit **99% → 27%** (`−57.8 pp`). Across `819M` conversations / `5.7B` calls: KV hit averages **90%** within-turn, **52%** across turn boundaries (median idle `25.2 min`), **6%** after model switch; harness **API keep-alive** cuts turn-boundary token cost **−14.9%** |
 
 ### 3.7 Provider cache geometry (as of Nov–Dec 2026)
 | | OpenAI | Anthropic | Google Gemini |
@@ -101,7 +109,8 @@ Sources: [theaiengineering.com](https://theaiengineering.com/articles/prompt-cac
 ### 3.8 Benchmarks & evaluation
 | Benchmark | Source | What it measures |
 |---|---|---|
-| CompactionBench | [arXiv:2608.00101](https://arxiv.org/abs/2608.00101) | Real compaction frequency + cost in 13.5M Copilot sessions |
+| CompactionBench | MSR preprint; [arXiv:2608.00101](https://arxiv.org/abs/2608.00101) | Production compaction telemetry (13.5M sessions) + persistent multi-turn repo-evolution benchmark (single-issue suites like Terminal-Bench 4.0 barely trigger 1 compaction) |
+| EdgeBench | [edge-bench.org](https://edge-bench.org/); [arXiv:2609.20519](https://arxiv.org/abs/2609.20519) | 51-task open-source long-horizon executable agent suite for held-out `$/score` token-efficiency evaluation |
 | ConPACT | [arXiv:2608.11242](https://arxiv.org/abs/2608.11242) | Standing-rule retention across compaction (chat-only rules 6× more fragile than build specs) |
 | Compact-Bench | [arXiv:2610.31710](https://arxiv.org/abs/2610.31710) | Executable continuation + recurring-detail retention; 5–64% damage range |
 | Benchmarks Are Surprisingly Compaction-Friendly | [arXiv:2610.31778](https://arxiv.org/abs/2610.31778) | Disk state masks compaction loss; chat-only rules drop ~33% on 1st compaction |
@@ -125,13 +134,23 @@ Earlier pilots: masking-only **+179.3%** (41 head-snapshot wipes); sawtooth pre-
 
 **What the evidence pins down:** on implicit head-snapshot caches, *every* historical edit is a full-prefix rebuild. Therefore: (a) editing context is only net-positive in large-batch, low-frequency folds with many warm turns after; (b) masking/rolling edits are catastrophically wrong; (c) threshold summarization's separate summarizer pass + single big wipe ≈ break-even at best; (d) on short tasks, do nothing.
 
-**Scope & boundary conditions:** Live A/B confirmation ($N = 5$ paired blocks, 110 milestones/arm, exact paired sign-flip $p = 1/32 = 0.0313$) was run on Google Gemini head-snapshot implicit caching; true LCP/breakpoint caches (Anthropic/OpenAI/Qwen) preserve partial prefixes before the edit point and remain suitable for Regime 1 `tail-surgical` trims when $R^* \le 15\text{t}$. In `platform-evolution`, 4-anchor summaries sufficed with `recalls = 0`, so the `recall:[start,end]` safety net is validated primarily via unit/integration and information-loss stress tests rather than frequent live triggers.
+Cross-provider LCP pilot on real provider billing (`alibaba-maas/qwen4-max`, identical 22-milestone `platform-evolution` protocol, 1 paired block × 3 arms; `scripts/ab/results-qwen-pilot.jsonl`):
+
+| Arm | Solved | Milestones | Charters | Cost | vs baseline | Turns | Cache hit | Peak ctx |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| baseline-none | 100% | 22/22 | 3/3 | $5.708 | — | 151 | 98.7% | 562k |
+| summary-only (native @15%) | **0%** *(SC2 fail)* | 22/22 | **2/3** | $4.249 | −25.6% *(broken)* | 185 | 96.0% | 177k |
+| **sawtooth** | **100%** | **22/22** | **3/3** | **$2.697** | **−52.8% (−$3.011)** | **141** | **93.1%** | **108k** |
+
+- **LCP geometry + ConPACT F2 confirmed live:** Qwen's OpenAI-compatible cache preserved partial prefixes across all 6 sawtooth folds (`93.1%` aggregate hit, capping context at `108k` vs `562k`), whereas `summary-only` paid `$0.428` in summarizer calls and suffered a silent **ConPACT F2 standing-rule drop** (passed all 22 milestone tests, violated chat-only charter SC2 on M15–M22).
+
+**Scope & boundary conditions:** Primary statistical confirmation ($N = 5$ paired blocks, 110 milestones/arm, exact paired sign-flip $p = 1/32 = 0.0313$) was run on Google Gemini head-snapshot implicit caching, complemented by an $n = 1$ directional cross-provider LCP block on Alibaba Qwen4-Max (where true LCP partial-prefix preservation makes Regime 1 `tail-surgical` trims viable whenever $R^* \le 15\text{t}$). In `platform-evolution`, 4-anchor summaries sufficed with `recalls = 0`, so the `recall:[start,end]` safety net is validated primarily via unit/integration and information-loss stress tests rather than frequent live triggers.
 
 ---
 
 ## 5. Selected combination for pi-sawtooth
 
-**Job profile:** live coding agent on frontier APIs (implicit head-snapshot caches), long multi-milestone sessions, minimize $/solved at equal solve rate, no training access, no serving-side control.
+**Job profile:** live coding agent across both **head-snapshot** (Gemini) and **LCP/breakpoint** (Anthropic/OpenAI/Qwen) frontier APIs, long multi-milestone sessions, minimize `$/solved` at equal solve + charter-retention rate, no training access, no serving-side control.
 
 ### Already implemented (validated live)
 1. **Byte-stable prompt + tools** (TokenPilot; provider geometry) — static `<transcript>` section, volatile landmarks only in the appended `[m]` tail; 0 prompt mutations.
@@ -140,23 +159,28 @@ Earlier pilots: masking-only **+179.3%** (41 head-snapshot wipes); sawtooth pre-
 4. **EOQ batch fold to the Hot Tail** (CADOC) — one `compact_context({replaces:[0, cut]})` per epoch; never warm nibbles (the +62.3% lesson).
 5. **Multi-scale rollup** (AgentFold) — stacked leading summaries rolled up from #0 within the same fold.
 6. **Lossless recall by ID** (ACM/MemGPT disk tier) — append-only archive, `recall:[start,end]`.
-7. **Standing-rule anchoring** (ConPACT) — 4-anchor summaries explicitly carry standing session rules; 3/3 charters retained across folds in all 15 live runs.
+7. **Standing-rule anchoring** (ConPACT) — 4-anchor summaries explicitly carry standing session rules; 3/3 charters retained across folds in every live `sawtooth` run (5/5 Gemini blocks + Qwen4-Max LCP pilot, where native `summary-only` dropped SC2).
 8. **Black-box contract grading** (StaminaBench) for evaluation; per-milestone + charter audits.
 
 ### Adopt next (highest value per effort)
-9. **Folio L1 turn notes** — have the model write a 1–2 line note per completed subtask as part of its ordinary reply; the runtime can then fold programmatically to coarser views without a separate summarizer pass. This attacks our measured post-fold cost (+5 turns, `reReads=1.0`) at its root: the fold material is already written, token-cheap, and anchor-rich.
-10. **CliffCompaction discipline** — prefer truncation-faithful folds for tool outputs (drop/trim verbatim spans, keep structural anchors) over prose rewriting; and when re-folding a region, discard the prior compacted output and re-derive from originals (never compact a compaction). Cheap to implement inside `planSurgicalCuration`: structural stubs for raw tool outputs, model-written prose only for decisions/state.
-11. **ACON-style guideline refinement** — after each A/B block, mine post-fold `reReads`/grep-lookup events and refine the 4-anchor summary guidelines (paths/symbols, decisions, verified status, next step). No training; pure prompt/telemetry loop.
+9. **Window-independent ski-rental / EOQ trigger + `w`-aware cold-cache rule** (ContextPilot; Context Is Inventory) — replace fixed `0.15·W` with online ski-rental (`h ∑(H_k − s_k) ≥ K(H)`) or `H* = s + sqrt(2·g·A/h)` bounded by a window safety cap, plus exact post-TTL cold-cache gating for write-premium models (`w > 1`). Fixes `1M` over-holding (`157k` vs `H* ≈ 90k`) and `128k–200k` premature folding (`30k` vs `H* ≈ 90k`).
+10. **Folio L1/L2 fold manifests + persistent `dossier` + landing-point pricing + ReFold dedup** — auto-extract deterministic **L2** archive manifests (files read/edited, symbols, commands/exit codes, recall IDs) + keep a non-evictable standing-rule `dossier`, price retained hot-tail layout `S = B + L + D`, stub duplicate earlier tool outputs at fold time, and optionally emit 1–2 line **L1** milestone notes. Attacks post-fold turn elongation (+5t, `reReads=1.0`) and silent F2 fact drops simultaneously.
+11. **Pre-insertion verified log reduction** (SoL-Pi EPR) — compress `≥4 KiB` raw build/test dumps *before first prompt insertion* with deterministic receipt verification and raw fallback; unlike retroactive masking, first-insertion reduction never mutates cached prefixes on any provider.
+12. **CliffCompaction discipline** — prefer truncation-faithful folds for tool outputs (drop/trim verbatim spans, keep structural anchors) over prose rewriting; and when re-folding a region, discard the prior compacted output and re-derive from originals (never compact a compaction).
+13. **ACON-style guideline refinement** — after each A/B block, mine post-fold `reReads`/grep-lookup events and refine the 4-anchor summary guidelines (paths/symbols, decisions, verified status, next step). No training; pure prompt/telemetry loop.
 
 ### Noted, harness-level (out of extension scope)
-12. **Deferred tool loading** (Baseten, −62.5%) — lazy tool schemas; a pi-harness lever.
-13. **Tool-result offloading envelopes** (Agno/LangChain) — pi's `codemode` already achieves most of this by keeping bulky tool outputs inside the sandbox process.
+14. **Deferred tool loading** (Baseten, −62.5%) — lazy tool schemas; a pi-harness lever.
+15. **Tool-result offloading envelopes & Action Fusion** (Agno/LangChain; SoL-Pi `edit`/`write` + follow-up command) — pi's `codemode` already covers both by keeping bulky intermediate outputs inside the sandbox and chaining edits + test verification in a single tool turn.
+16. **Turn-boundary API keep-alive** (arXiv:2608.00101v2, −14.9% turn-boundary token cost) — idle-predicted cache keep-alive pings across multi-minute user pauses.
 
 ### Rejected (with evidence)
 - **Observation masking / rolling edits** — +179.3% live on head-snapshot caches (also Yang: +38–116% at c=0.1).
-- **Threshold summarizer compaction as the primary policy** — −4.3% ns live; summarizer tax + wipe + elongation.
+- **Threshold summarizer compaction as the primary policy** — −4.3% ns on Gemini, ConPACT F2 charter failure on Qwen4-Max; summarizer tax + wipe + elongation + rule loss.
+- **Remaining-horizon predictors for compaction gating** — ContextPilot shows ≤2% gain even with an oracle due to back-loaded session growth.
+- **Asynchronous background LLM summarizers** (APEC) — `sawtooth` pays `$0` summarizer tax and `0` extra turns by prepending `compact_context` inside `codemode`, so there is no 22% foreground summarizer stall to move off-path (while LCP summary-prefix preservation up to 18k tokens is already built in).
 - **Learned compaction policies** (AutoCompact) — requires SFT/RL access to the model.
-- **Serving-side KV management** — irrelevant to API consumers; useful only as an explanation of observed implicit-cache evictions (Bursts, metastability).
+- **Serving-side KV management** — irrelevant to API consumers; useful only as an explanation of observed implicit-cache evictions (Bursts, metastability, CARTA).
 - **Warm below-budget nibbling of any kind** — +62.3% pre-patch; CTXAgent's over-compaction caveat generalizes it.
 
 ---
@@ -184,7 +208,7 @@ Earlier pilots: masking-only **+179.3%** (41 head-snapshot wipes); sawtooth pre-
 19. What to Keep, What to Forget (rate–distortion) — arXiv:2607.08032
 20. Context Compression for LLM Agents: A Survey — EMNLP 2026, 2026.emnlp-main.2396
 21. LLM Agent Memory: A Survey — AACL 2026, 2026.aacl-long.169
-22. CompactionBench / Agentic Coding in the Wild — arXiv:2608.00101
+22. Agentic Coding in the Wild (v1/v2) — arXiv:2608.00101; Benchmarking Long-Horizon Agent Context Compaction with CompactionBench (APEC) — Liu, Qiu, Goiri et al., Microsoft Azure Research / UIUC preprint (2026)
 23. ConPACT — arXiv:2608.11242
 24. Compact-Bench — arXiv:2610.31710
 25. Benchmarks Are Surprisingly Compaction-Friendly — arXiv:2610.31778
@@ -196,4 +220,10 @@ Earlier pilots: masking-only **+179.3%** (41 head-snapshot wipes); sawtooth pre-
 31. SGLang / RadixAttention — NeurIPS 2024; vLLM Automatic Prefix Caching docs; CacheSched — ATC 2026
 32. Provider prompt-caching docs/guides — platform.claude.com, theaiengineering.com, honeyhive.ai, diffox.ai, braintrust.dev, anthropics/skills
 33. Tool-output pruning ladder — beyondhilabs.com; Tool-result offloading — agno.com, langchain.com; Deferred tool loading — baseten.co
-34. pi-sawtooth live A/B evidence — scripts/ab/results-neon-5blocks.jsonl, scripts/ab/results-neon-pilot.jsonl, scripts/ab/results.jsonl
+34. pi-sawtooth live A/B evidence — scripts/ab/results-neon-5blocks.jsonl, scripts/ab/results-qwen-pilot.jsonl, scripts/ab/results-neon-pilot.jsonl, scripts/ab/results.jsonl
+35. ContextPilot: When Should an Agent Compact? Cache-Aware Rent-or-Buy Timing — Anatole Seychal (UC Berkeley, 2026), https://anuhtole.github.io/contextpilot-paper.pdf; Context Is Inventory — Cheng (2026)
+36. SoL-Pi: Recursively Scaling Auto-Research Loops for Efficient Agent Harnesses — NVlabs, arXiv:2609.20519 (https://nvlabs.github.io/SoL-Pi/)
+37. ReFold — arXiv:2610.07863
+38. CARTA: Coordinating Session Admission, Context Compaction, and Cache Eviction for Memory-Constrained LLM Serving — arXiv:2612.14381
+39. Don't Break the Cache: An Evaluation of Prompt Caching for Long-Horizon Agentic Tasks — arXiv:2601.06007
+40. EdgeBench — https://edge-bench.org/ (held-out long-horizon evaluation suite in arXiv:2609.20519)
