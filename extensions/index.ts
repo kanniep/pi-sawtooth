@@ -1187,6 +1187,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const skiTriggered =
 			SOFT_OVERRIDE == null &&
 			(meta.contextWindow ?? 0) >= 400_000 &&
+			!useHeadSnapshotCache(model) &&
 			shouldTriggerSkiRental({
 				accumulatedExcessRentTokens,
 				currentCtxTokens: ctxTok,
@@ -1572,6 +1573,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const skiTriggered =
 			SOFT_OVERRIDE == null &&
 			(m.meta.contextWindow ?? 0) >= 400_000 &&
+			!useHeadSnapshotCache(ctx.model) &&
 			shouldTriggerSkiRental({
 				accumulatedExcessRentTokens,
 				currentCtxTokens: ctxTokGate,
