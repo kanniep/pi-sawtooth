@@ -46,6 +46,12 @@ pi --no-freehand   # start in normal Pi mode
 | `/freehand bar [on\|off]` | Toggle the Freehand footer bar |
 | `/freehand prompt` | Print the active system prompt |
 
+### Local images
+
+When Freehand accepts an image by path, it saves a copy in `.state/images/` next to `transcript.jsonl`. You can then delete or overwrite the original. To show an updated image, append a new entry with the same path.
+
+Pruning an image removes it from model context, not from disk. Copies stay with the session so resume and revert can restore them. Delete the Freehand session directory to remove its copies. If an older attachment is unavailable, Freehand shows a text placeholder instead of discarding your edits.
+
 ## Config
 
 Add a `"pi-freehand"` block to `~/.pi/agent/settings.json` (or `.pi/settings.json` in trusted projects):

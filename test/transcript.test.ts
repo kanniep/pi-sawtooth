@@ -4,7 +4,7 @@
  */
 
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -245,6 +245,118 @@ describe("TranscriptManager (append-only JSONL + range replacement)", () => {
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	it("pins path images per record across overwrites, resume, and revert without embedding bytes in JSONL", (t) => {
+		const root = makeTempDir();
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const options = { sessionDir: join(root, "session"), cwd: root };
+		const mgr = new TranscriptManager(options);
+		const file = join(root, "preview.png");
+		const image = { type: "image", path: "preview.png" };
+		const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
+		writeFileSync(file, TINY_PNG);
+		appendFileSync(mgr.transcriptPath, `${JSON.stringify({ role: "user", content: [image, image] })}\n`);
+		assert.equal(mgr.detectAndApplyEdits().applied?.addedImages, 2);
+		mgr.markAccepted();
+
+		writeFileSync(file, gif);
+		appendFileSync(mgr.transcriptPath, `${JSON.stringify({ role: "user", content: [image] })}\n`);
+		assert.equal(mgr.detectAndApplyEdits().applied?.addedImages, 1);
+		mgr.saveState();
+		rmSync(file);
+
+		const resumed = new TranscriptManager(options);
+		assert.equal(resumed.loadExistingState(), true);
+		const pngBlock = { type: "image", mimeType: "image/png", data: TINY_PNG.toString("base64") };
+		assert.deepEqual((resumed.getActiveMessages()[0] as UserMessage).content, [
+			pngBlock, pngBlock, { type: "image", mimeType: "image/gif", data: gif.toString("base64") },
+		]);
+		assert.equal(readdirSync(join(options.sessionDir, ".state", "images")).length, 2);
+		assert.ok(!readFileSync(mgr.transcriptPath, "utf8").includes(pngBlock.data));
+		assert.ok(resumed.revertToLastGood("provider rejected edit"));
+		assert.deepEqual((resumed.getActiveMessages()[0] as UserMessage).content, [pngBlock, pngBlock]);
+
+		// Undo a drop by editing the JSONL. The old record still owns the same snapshot.
+		const original = readFileSync(mgr.transcriptPath);
+		appendFileSync(mgr.transcriptPath, '{"replaces":[0,0]}\n');
+		assert.equal(resumed.detectAndApplyEdits().changed, true);
+		writeFileSync(mgr.transcriptPath, original);
+		assert.equal(resumed.detectAndApplyEdits().applied?.mode, "rewrite");
+		assert.deepEqual((resumed.getActiveMessages()[0] as UserMessage).content, [pngBlock, pngBlock]);
+	});
+
+	it("rejects invalid or oversized new images without committing any part of the edit", (t) => {
+		const root = makeTempDir();
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const sessionDir = join(root, "session");
+		const mgr = new TranscriptManager({ sessionDir, cwd: root, imageMaxBytes: TINY_PNG.length });
+		mgr.appendMessages([makeUser("original")]);
+		const prefix = readFileSync(mgr.transcriptPath, "utf8");
+		writeFileSync(join(root, "valid.png"), TINY_PNG);
+		const content = ["valid.png", "bad.png"].map((path) => ({ type: "image", path }));
+		for (const [bytes, reason] of [[Buffer.from("text"), /unsupported/], [Buffer.concat([TINY_PNG, TINY_PNG]), /exceeds/]] as const) {
+			writeFileSync(join(root, "bad.png"), bytes);
+			appendFileSync(mgr.transcriptPath, `${JSON.stringify({ replaces: [0, 0], content })}\n`);
+			assert.match(mgr.detectAndApplyEdits().errorNote!, reason);
+			assert.equal(readFileSync(mgr.transcriptPath, "utf8"), prefix);
+			assert.ok(!readdirSync(join(sessionDir, ".state")).includes("images"));
+		}
+	});
+
+	it("resolves chained replacements before opening paths, including images in patch items", (t) => {
+		const root = makeTempDir();
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const mgr = new TranscriptManager({ sessionDir: join(root, "session"), cwd: root });
+		const missing = { type: "image", path: "never-created.png" };
+		const edits = [
+			{ role: "user", content: [missing] },
+			{ replaces: [0, 0], items: [{ content: [missing] }, { content: "temporary" }] },
+			{ replaces: [1, 1], content: "summary" },
+		];
+		appendFileSync(mgr.transcriptPath, edits.map((e) => JSON.stringify(e)).join("\n") + "\n");
+		assert.equal(mgr.detectAndApplyEdits().changed, true);
+		assert.deepEqual(mgr.getActiveEntries().map((e) => e.record.content), ["summary"]);
+	});
+
+	it("can drop a screenshot without accessing its lost snapshot for the pre-edit token estimate", (t) => {
+		const root = makeTempDir();
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const sessionDir = join(root, "session");
+		let warnings = 0;
+		const mgr = new TranscriptManager({ sessionDir, cwd: root, onImageUnavailable: () => warnings++ });
+		writeFileSync(join(root, "old.png"), TINY_PNG);
+		appendFileSync(mgr.transcriptPath, '{"role":"user","content":[{"type":"image","path":"old.png"}]}\n');
+		assert.equal(mgr.detectAndApplyEdits().changed, true);
+		rmSync(join(sessionDir, ".state", "images"), { recursive: true });
+		appendFileSync(mgr.transcriptPath, '{"replaces":[0,0],"content":"reviewed"}\n');
+		assert.equal(mgr.detectAndApplyEdits().changed, true);
+		assert.equal((mgr.getActiveMessages()[0] as UserMessage).content, "reviewed");
+		assert.equal(warnings, 0);
+	});
+
+	it("keeps a legacy transcript editable when an image is gone but rejects new bad paths", (t) => {
+		const root = makeTempDir();
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const options = { sessionDir: join(root, "session"), cwd: root };
+		const mgr = new TranscriptManager(options);
+		mgr.appendMessages([makeUser("original"), makeAssistantToolCall("c1", "render"), makeToolResult("c1", "ok")]);
+		mgr.saveState();
+		// An older session has only a path and no saved image bytes.
+		const image = { type: "image", path: "old.png" };
+		appendFileSync(mgr.transcriptPath, `${JSON.stringify({ id: 3, replaces: [2, 2], content: ["caption", image] })}\n`);
+		const resumed = new TranscriptManager(options);
+		assert.equal(resumed.loadExistingState(), true);
+		const tr = resumed.getActiveMessages()[2] as ToolResultMessage;
+		assert.equal(tr.toolCallId, "c1");
+		assert.deepEqual(tr.content[0], { type: "text", text: "caption" });
+		assert.match((tr.content[1] as { text: string }).text, /old\.png/);
+
+		appendFileSync(mgr.transcriptPath, `${JSON.stringify({ role: "user", content: [image] })}\n`);
+		assert.match(resumed.detectAndApplyEdits().errorNote!, /image not found/);
+		appendFileSync(mgr.transcriptPath, `${JSON.stringify({ replaces: [3, 3], content: "rendered" })}\n`);
+		assert.equal(resumed.detectAndApplyEdits().changed, true);
+		assert.deepEqual((resumed.getActiveMessages()[2] as ToolResultMessage).content, [{ type: "text", text: "rendered" }]);
 	});
 
 	it("attaches meter trailer directly onto last toolResult on tool turns and skips excludeFromContext bashExecution", () => {

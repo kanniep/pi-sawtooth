@@ -3,8 +3,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, truncateSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
 	AssistantMessage,
@@ -58,6 +58,11 @@ export interface TranscriptPatchRecord {
 
 export type TranscriptLogRecord = TranscriptMessageRecord | TranscriptPatchRecord;
 
+interface ResolvedEntry {
+	record: TranscriptMessageRecord;
+	sidecar?: StoredSidecar;
+}
+
 export interface ActiveEntry {
 	id: number;
 	record: TranscriptMessageRecord;
@@ -70,9 +75,20 @@ export interface EditCheckResult {
 	errorNote?: string;
 }
 
+// Bind a path to its bytes per log entry. A later entry may reuse the same filename.
+// A null binding marks a legacy image that was already missing on first replay.
+type ImageRefs = Record<string, string | null>;
+type LoadImage = (path: string) => ImageContent | TextContent;
+
+interface ImageEdit {
+	refs: ImageRefs;
+	pending: Map<string, Buffer>;
+}
+
 interface PersistedState {
 	meta: FreehandMeta;
 	sidecars: Record<number, StoredSidecar>;
+	imageRefs?: ImageRefs;
 	absorbedKeys: string[];
 	sourceFirstKey: string | null;
 }
@@ -80,6 +96,7 @@ interface PersistedState {
 interface LastGoodSnapshot {
 	records: TranscriptLogRecord[];
 	sidecars: Record<number, StoredSidecar>;
+	imageRefs?: ImageRefs;
 	nextEntryId: number;
 }
 
@@ -96,9 +113,9 @@ export function sha256(data: Buffer | string): string {
 	return createHash("sha256").update(data).digest("hex");
 }
 
-function atomicWrite(filePath: string, content: string): void {
+function atomicWrite(filePath: string, content: string | Buffer): void {
 	const tmp = `${filePath}.${process.pid}.${Math.random().toString(16).slice(2, 8)}.tmp`;
-	writeFileSync(tmp, content, "utf8");
+	writeFileSync(tmp, content, typeof content === "string" ? "utf8" : { mode: 0o600 });
 	renameSync(tmp, filePath);
 }
 
@@ -137,22 +154,25 @@ export function detectImageMime(buf: Buffer): string | null {
 	return null;
 }
 
+function readImageFile(file: string, maxBytes: number): { bytes: Buffer; mimeType: string } {
+	const stat = statSync(file, { throwIfNoEntry: false });
+	if (!stat) throw new Error(`image not found: ${file}`);
+	if (!stat.isFile()) throw new Error(`not an image file: ${file}`);
+	if (stat.size > maxBytes) throw new Error(`image exceeds ${maxBytes} bytes: ${file}`);
+	const bytes = readFileSync(file);
+	if (bytes.length > maxBytes) throw new Error(`image exceeds ${maxBytes} bytes: ${file}`);
+	const mimeType = detectImageMime(bytes);
+	if (!mimeType) throw new Error(`unsupported image format: ${file}`);
+	return { bytes, mimeType };
+}
+
 function parseDataUrl(url: string): { mimeType: string; data: string } | null {
 	const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(url.trim());
 	return match ? { mimeType: match[1]!, data: match[2]!.replace(/\s+/g, "") } : null;
 }
 
-function normalizeImageBlock(part: Record<string, unknown>, cwd: string, maxBytes: number): ImageContent {
-	if (typeof part.path === "string" && part.path.trim()) {
-		const rawPath = part.path.trim().replace(/^@/, "");
-		const fullPath = isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath);
-		if (!existsSync(fullPath)) throw new Error(`image not found: ${fullPath}`);
-		const buf = readFileSync(fullPath);
-		if (buf.length > maxBytes) throw new Error(`image exceeds ${maxBytes} bytes: ${fullPath}`);
-		const mimeType = detectImageMime(buf);
-		if (!mimeType) throw new Error(`unsupported image format: ${fullPath}`);
-		return { type: "image", mimeType, data: buf.toString("base64") };
-	}
+function normalizeImageBlock(part: Record<string, unknown>, loadImage: LoadImage): ImageContent | TextContent {
+	if (typeof part.path === "string" && part.path.trim()) return loadImage(part.path.trim().replace(/^@/, ""));
 
 	const src = isObj(part.source) ? part.source : part;
 	if (typeof src.data === "string" && src.data.length > 0) {
@@ -177,7 +197,7 @@ function normalizeImageBlock(part: Record<string, unknown>, cwd: string, maxByte
 	throw new Error("invalid image block: provide path or base64 data");
 }
 
-function normalizeTextOrImage(raw: unknown, requireArray: boolean, cwd: string, maxBytes: number): string | Array<TextContent | ImageContent> {
+function normalizeTextOrImage(raw: unknown, requireArray: boolean, loadImage: LoadImage): string | Array<TextContent | ImageContent> {
 	if (!Array.isArray(raw)) {
 		const text = typeof raw === "string" ? raw : raw == null ? "" : String(raw);
 		return requireArray ? [{ type: "text", text }] : text;
@@ -188,7 +208,7 @@ function normalizeTextOrImage(raw: unknown, requireArray: boolean, cwd: string, 
 			blocks.push({ type: "text", text: item });
 		} else if (isObj(item)) {
 			if (item.type === "image" || item.type === "input_image" || item.type === "image_url") {
-				blocks.push(normalizeImageBlock(item, cwd, maxBytes));
+				blocks.push(normalizeImageBlock(item, loadImage));
 			} else if (typeof item.text === "string" && (!item.type || item.type === "text" || item.type === "input_text" || item.type === "output_text")) {
 				blocks.push({ type: "text", text: item.text, ...(typeof item.textSignature === "string" ? { textSignature: item.textSignature } : {}) });
 			}
@@ -389,14 +409,13 @@ function rehydrateMessage(
 	record: TranscriptMessageRecord,
 	sidecar: StoredSidecar | undefined,
 	activeModel: Model<any> | undefined,
-	cwd: string,
-	maxBytes: number,
+	loadImage: LoadImage,
 ): AgentMessage {
 	const ts = typeof sidecar?.meta.timestamp === "number" ? sidecar.meta.timestamp : Date.now();
 
 	if (record.role === "user" && sidecar) {
 		if (sidecar.role === "custom") {
-			return { customType: "freehand-note", display: false, ...sidecar.meta, role: "custom", content: normalizeTextOrImage(record.content, false, cwd, maxBytes), timestamp: ts } as AgentMessage;
+			return { customType: "freehand-note", display: false, ...sidecar.meta, role: "custom", content: normalizeTextOrImage(record.content, false, loadImage), timestamp: ts } as AgentMessage;
 		}
 		if ((sidecar.role === "compactionSummary" || sidecar.role === "branchSummary") && typeof record.content === "string") {
 			return { ...sidecar.meta, role: sidecar.role, summary: record.content, timestamp: ts } as AgentMessage;
@@ -428,13 +447,13 @@ function rehydrateMessage(
 			role: "toolResult",
 			toolCallId: record.toolCallId ?? "",
 			toolName: record.toolName ?? "bash",
-			content: normalizeTextOrImage(record.content, true, cwd, maxBytes) as Array<TextContent | ImageContent>,
+			content: normalizeTextOrImage(record.content, true, loadImage) as Array<TextContent | ImageContent>,
 			isError: Boolean(record.isError),
 			timestamp: ts,
 		} as ToolResultMessage;
 	}
 
-	return { role: "user", content: normalizeTextOrImage(record.content, false, cwd, maxBytes), timestamp: ts } as UserMessage;
+	return { role: "user", content: normalizeTextOrImage(record.content, false, loadImage), timestamp: ts } as UserMessage;
 }
 
 function extractMessageFields(obj: Record<string, unknown>, defaultRole?: string): MessageFields {
@@ -498,6 +517,9 @@ export class TranscriptManager {
 
 	private readonly statePath: string;
 	private readonly lastGoodPath: string;
+	private readonly imageDir: string;
+	private imageRefs: ImageRefs = {};
+	private onImageUnavailable?: () => void;
 	private cwd: string;
 	private imageMaxBytes: number;
 	private records: TranscriptLogRecord[] = [];
@@ -508,12 +530,20 @@ export class TranscriptManager {
 	private savedPrefixSha = sha256("");
 	private pendingNotes: string[] = [];
 
-	constructor(options: { sessionDir: string; cwd: string; contextWindow?: number | null; imageMaxBytes?: number }) {
+	constructor(options: {
+		sessionDir: string;
+		cwd: string;
+		contextWindow?: number | null;
+		imageMaxBytes?: number;
+		onImageUnavailable?: () => void;
+	}) {
 		this.sessionDir = options.sessionDir;
 		this.transcriptPath = join(this.sessionDir, "transcript.jsonl");
 		const stateDir = join(this.sessionDir, ".state");
 		this.statePath = join(stateDir, "state.json");
 		this.lastGoodPath = join(stateDir, "last_good.json");
+		this.imageDir = join(stateDir, "images");
+		this.onImageUnavailable = options.onImageUnavailable;
 		this.cwd = options.cwd;
 		this.imageMaxBytes = options.imageMaxBytes ?? IMAGE_MAX_BYTES;
 		this.meta = createInitialMeta(options.contextWindow ?? null);
@@ -535,6 +565,7 @@ export class TranscriptManager {
 			const state = JSON.parse(readFileSync(this.statePath, "utf8")) as Partial<PersistedState>;
 			if (state.meta) this.meta = { ...this.meta, ...state.meta };
 			this.sidecars = state.sidecars ?? {};
+			this.imageRefs = state.imageRefs ?? {};
 			this.absorbedKeys = new Set(state.absorbedKeys ?? []);
 			this.sourceFirstKey = state.sourceFirstKey ?? null;
 		} catch {
@@ -559,6 +590,7 @@ export class TranscriptManager {
 		const state: PersistedState = {
 			meta: this.meta,
 			sidecars: this.sidecars,
+			imageRefs: this.imageRefs,
 			absorbedKeys: Array.from(this.absorbedKeys),
 			sourceFirstKey: this.sourceFirstKey,
 		};
@@ -567,7 +599,12 @@ export class TranscriptManager {
 
 	public markAccepted(): void {
 		this.meta.editedPending = false;
-		const snap: LastGoodSnapshot = { records: this.records, sidecars: this.sidecars, nextEntryId: this.meta.nextEntryId };
+		const snap: LastGoodSnapshot = {
+			records: this.records,
+			sidecars: this.sidecars,
+			imageRefs: this.imageRefs,
+			nextEntryId: this.meta.nextEntryId,
+		};
 		atomicWrite(this.lastGoodPath, `${JSON.stringify(snap)}\n`);
 	}
 
@@ -639,6 +676,7 @@ export class TranscriptManager {
 	public resetFromMessages(sourceMessages: AgentMessage[]): void {
 		this.records = [];
 		this.sidecars = {};
+		this.imageRefs = {};
 		this.absorbedKeys.clear();
 		this.pendingNotes = [];
 		this.meta.nextEntryId = 0;
@@ -666,7 +704,11 @@ export class TranscriptManager {
 		const fileBuf = readFileSync(this.transcriptPath);
 		if (fileBuf.length === this.savedSize && sha256(fileBuf) === this.savedPrefixSha) return { changed: false };
 
-		const beforeActive = this.materialize(this.records, activeModel);
+		// The estimate needs only the image count. Do not open files about to be pruned.
+		const countImage: LoadImage = () => ({ type: "image", mimeType: "", data: "" });
+		const beforeActive = this.resolvePatches(this.records).map(({ record, sidecar }) =>
+			rehydrateMessage(record, sidecar, activeModel, countImage),
+		);
 		const isAppendOnly = fileBuf.length > this.savedSize && sha256(fileBuf.subarray(0, this.savedSize)) === this.savedPrefixSha;
 
 		try {
@@ -693,10 +735,15 @@ export class TranscriptManager {
 				nextId = Math.max(nextId, candidate.reduce((a, r) => Math.max(a, r.id), -1) + 1);
 			}
 
-			const afterActive = this.materialize(candidate, activeModel, true);
+			// An append can hide an earlier attachment, but an editor can still undo that patch.
+			const images: ImageEdit = { refs: appends ? { ...this.imageRefs } : {}, pending: new Map() };
+			const afterActive = this.materialize(candidate, activeModel, images);
 			const pairingErr = validateToolPairing(afterActive);
 			if (pairingErr) throw new Error(pairingErr);
 
+			// Don't persist attachments from an edit that failed validation.
+			for (const [digest, bytes] of images.pending) this.saveImage(digest, bytes);
+			this.imageRefs = images.refs;
 			this.records = candidate;
 			this.meta.nextEntryId = nextId;
 			this.meta.editedPending = true;
@@ -710,7 +757,7 @@ export class TranscriptManager {
 				this.savedPrefixSha = sha256(fileBuf);
 			}
 
-			const b = measureTextAndImages(beforeActive.map((e) => e.message));
+			const b = measureTextAndImages(beforeActive);
 			const a = measureTextAndImages(afterActive.map((e) => e.message));
 			const tokensBefore = this.meta.contextEstimate ?? (this.meta.lastContextTokens || null);
 			const tokensAfterEst =
@@ -755,6 +802,7 @@ export class TranscriptManager {
 			const snap = JSON.parse(readFileSync(this.lastGoodPath, "utf8")) as LastGoodSnapshot;
 			this.records = snap.records;
 			this.sidecars = snap.sidecars ?? {};
+			this.imageRefs = snap.imageRefs ?? {};
 			this.meta.nextEntryId = snap.nextEntryId;
 			this.meta.editedPending = false;
 			this.meta.contextEstimate = null;
@@ -815,20 +863,60 @@ export class TranscriptManager {
 			.map((line, i) => parseRawObject(this.parseJsonLine(line, `line ${i + 1}`), i));
 	}
 
-	private materialize(records: TranscriptLogRecord[], activeModel?: Model<any>, strictPatches = false): ActiveEntry[] {
-		let active: ActiveEntry[] = [];
+	private saveImage(digest: string, bytes: Buffer): void {
+		mkdirSync(this.imageDir, { recursive: true, mode: 0o700 });
+		atomicWrite(join(this.imageDir, digest), bytes);
+	}
+
+	private unavailableImage(path: string): TextContent {
+		// Report the problem once, not on every context request or for every missing file.
+		this.onImageUnavailable?.();
+		this.onImageUnavailable = undefined;
+		return { type: "text", text: `[Freehand: image unavailable: ${basename(path)}]` };
+	}
+
+	private loadImage(id: number, path: string, edit?: ImageEdit): ImageContent | TextContent {
+		const key = `${id}:${path}`;
+		const saved = this.imageRefs[key];
+		const refs = edit?.refs ?? this.imageRefs;
+		if (edit && saved !== undefined) refs[key] = saved;
+		if (saved === null) return this.unavailableImage(path);
+		try {
+			// Never substitute a newer working copy if the session's copy disappears.
+			if (saved !== undefined && !/^[a-f0-9]{64}$/.test(saved)) throw new Error("Invalid image reference");
+			const file = saved ? join(this.imageDir, saved) : resolve(this.cwd, path);
+			const { bytes, mimeType } = readImageFile(file, this.imageMaxBytes);
+			const digest = sha256(bytes);
+			if (saved && digest !== saved) throw new Error("Image snapshot changed");
+			if (saved === undefined) {
+				if (edit) edit.pending.set(digest, bytes);
+				else this.saveImage(digest, bytes); // Upgrade a path-only session on first replay.
+				refs[key] = digest;
+			}
+			return { type: "image", mimeType, data: bytes.toString("base64") };
+		} catch (err) {
+			// Reject bad new paths, but never lose a curated transcript over an old attachment.
+			if (edit && saved === undefined) throw err;
+			if (saved === undefined) refs[key] = null;
+			return this.unavailableImage(path);
+		}
+	}
+
+	// Apply all replacements before rehydrating messages: a later patch may drop an image.
+	private resolvePatches(records: TranscriptLogRecord[], strict = false): ResolvedEntry[] {
+		let active: ResolvedEntry[] = [];
 		for (const rec of records) {
 			if (rec.kind === "message") {
-				active.push({ id: rec.id, record: rec, message: rehydrateMessage(rec, this.sidecars[rec.id], activeModel, this.cwd, this.imageMaxBytes) });
+				active.push({ record: rec, sidecar: this.sidecars[rec.id] });
 				continue;
 			}
-			const matched = active.filter((e) => e.id >= rec.start && e.id <= rec.end);
+			const matched = active.filter(({ record }) => record.id >= rec.start && record.id <= rec.end);
 			if (matched.length === 0) {
-				if (strictPatches) throw new Error(`replaces [${rec.start},${rec.end}] matched no active entries`);
+				if (strict) throw new Error(`replaces [${rec.start},${rec.end}] matched no active entries`);
 				continue;
 			}
 			const single = matched.length === 1 ? matched[0]! : null;
-			const inserted: ActiveEntry[] = rec.replacements.map((rep) => {
+			const inserted: ResolvedEntry[] = rec.replacements.map((rep) => {
 				const keepTool = !rep.role && single?.record.role === "toolResult";
 				const msgRec: TranscriptMessageRecord = {
 					kind: "message",
@@ -839,17 +927,25 @@ export class TranscriptManager {
 					toolName: rep.toolName ?? (keepTool ? single.record.toolName : undefined),
 					...(rep.isError ?? (keepTool ? single.record.isError : false) ? { isError: true } : {}),
 				};
-				return { id: rec.id, record: msgRec, message: rehydrateMessage(msgRec, undefined, activeModel, this.cwd, this.imageMaxBytes) };
+				return { record: msgRec };
 			});
 			let spliced = false;
 			active = active.flatMap((entry) => {
-				if (entry.id < rec.start || entry.id > rec.end) return [entry];
+				if (entry.record.id < rec.start || entry.record.id > rec.end) return [entry];
 				if (spliced) return [];
 				spliced = true;
 				return inserted;
 			});
 		}
 		return active;
+	}
+
+	private materialize(records: TranscriptLogRecord[], activeModel?: Model<any>, edit?: ImageEdit): ActiveEntry[] {
+		return this.resolvePatches(records, edit !== undefined).map(({ record, sidecar }) => ({
+			id: record.id,
+			record,
+			message: rehydrateMessage(record, sidecar, activeModel, (path) => this.loadImage(record.id, path, edit)),
+		}));
 	}
 
 	private appendLines(lines: string[]): void {
