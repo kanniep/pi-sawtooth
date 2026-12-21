@@ -16,7 +16,7 @@ export interface ArmSummary {
 	meanCacheHitPct: number; meanPeakK: number; meanTokenTurnAreaK: number;
 	meanWallSec: number; abortedCount: number; summarizerCostUsd: number;
 	meanMilestonePct: number | null; meanStandingRulePct: number | null;
-	meanFolds: number; meanRecalls: number; meanReReads: number;
+	meanFolds: number; meanNativeCompactions: number; meanCompactCalls: number; meanRecalls: number; meanReReads: number;
 }
 export interface PairedComparison {
 	arm: ArmName; baseline: ArmName; blocks: number;
@@ -186,6 +186,8 @@ function summarize(arm: ArmName, rs: RunResult[]): ArmSummary {
 			? r2(mean(withRules.map((r) => ((r.standingRulesPassed ?? 0) / (r.standingRulesTotal ?? 1)) * 100)))
 			: null,
 		meanFolds: r2(mean(rs.map((r) => (r.compactionCount ?? 0) + (r.compactCalls ?? 0)))),
+		meanNativeCompactions: r2(mean(rs.map((r) => r.compactionCount ?? 0))),
+		meanCompactCalls: r2(mean(rs.map((r) => r.compactCalls ?? 0))),
 		meanRecalls: r2(mean(rs.map((r) => r.recallCalls ?? 0))),
 		meanReReads: r2(mean(rs.map((r) => r.reReadCalls ?? 0))),
 	};
@@ -304,7 +306,7 @@ export function analyze(
 			solveArmPct: r2(solveArm), solveBasePct: r2(solveBase), solveDeltaPp,
 			solveCi95Pp,
 			mcnemarB: b, mcnemarC: c, mcnemarP,
-			zeroRegression, formalNonInferior, nonInferior: formalNonInferior || (n < 20 && zeroRegression),
+			zeroRegression, formalNonInferior, nonInferior: formalNonInferior,
 		});
 	}
 
@@ -334,7 +336,7 @@ export function formatReport(rep: AnalysisReport): string {
 	const L: string[] = [];
 	L.push("=== A/B RESULTS (real provider billing; block = task x seed) ===");
 	L.push("blocks=" + rep.blocks + "  non-inferiority margin=" + rep.marginPp + "pp");
-	L.push("\narm              | n | solved | pass^k | ms%   | rules% | mean$  | $/solved | turns | hit%  | peakK | areaM | folds | recalls | reReads | summ$");
+	L.push("\narm              | n | solved | pass^k | ms%   | rules% | mean$  | $/solved | turns | hit%  | peakK | areaM | folds(n+cc) | recalls | reReads | summ$");
 	for (const a of rep.arms) {
 		const msStr = a.meanMilestonePct !== null ? a.meanMilestonePct + "%" : "-";
 		const rlStr = a.meanStandingRulePct !== null ? a.meanStandingRulePct + "%" : "-";
@@ -344,7 +346,7 @@ export function formatReport(rep: AnalysisReport): string {
 			("$" + a.meanCostUsd.toFixed(3)).padEnd(6), cpsStr.padEnd(8),
 			String(a.meanTurns).padEnd(5), (a.meanCacheHitPct + "%").padEnd(5), String(a.meanPeakK).padEnd(5),
 			(a.meanTokenTurnAreaK / 1000).toFixed(2).padEnd(5),
-			String(a.meanFolds).padEnd(5), String(a.meanRecalls).padEnd(7), String(a.meanReReads).padEnd(7),
+			(a.meanFolds + "(" + a.meanNativeCompactions + "+" + a.meanCompactCalls + ")").padEnd(11), String(a.meanRecalls).padEnd(7), String(a.meanReReads).padEnd(7),
 			"$" + a.summarizerCostUsd.toFixed(3)].join(" | "));
 	}
 	L.push("\n--- paired vs baseline (paired-t CI for N<15; cluster bootstrap for N>=15; exact sign-flip p + Holm) ---");

@@ -32,8 +32,12 @@ export interface RunnerOpts {
 	shuffleSeed: number; dryRun: boolean; fork?: string; piBin: string; timeoutSec: number;
 	keep: boolean; out: string; runsDir: string; rootDir: string; summaryRatio?: number; softBudget?: number;
 	milestoneGapSec?: number; gapEvery?: number; concurrency?: number;
-	shippedExt?: string;
+	shippedExt?: string; expectedTurns?: number;
 }
+
+// Unique run id prevents a later provider/run from overwriting an earlier run's raw
+// events or telemetry under the same task#seed block directory.
+const RUN_ID = (process.env.PI_AB_RUN_ID?.trim() || new Date().toISOString().replace(/[:.]/g, "-")) + "-" + process.pid;
 
 let cachedGitSha: string | undefined;
 function getGitSha(rootDir: string): string | undefined {
@@ -123,7 +127,7 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 	const def = ARMS[arm];
 	const taskDir = mkdtempSync(join(tmpdir(), "ab-"));
 	block.task.setup(taskDir);
-	const blockDir = join(opts.runsDir, block.blockId.replace(/[^A-Za-z0-9._-]/g, "-"));
+	const blockDir = join(opts.runsDir, block.blockId.replace(/[^A-Za-z0-9._-]/g, "-") + "-" + RUN_ID);
 	mkdirSync(blockDir, { recursive: true });
 	const rawFile = join(blockDir, arm + ".jsonl");
 	writeFileSync(rawFile, "");
@@ -142,7 +146,16 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 	const events: any[] = [];
 	const splitter = createJsonlSplitter();
 	let stderr = "";
-	const child = spawn(opts.piBin, args, { cwd: taskDir, env: { ...process.env, ...(opts.summaryRatio != null ? { PI_AB_SUMMARY_RATIO: String(opts.summaryRatio) } : {}), ...(opts.softBudget != null ? { PI_AB_SOFT_BUDGET: String(opts.softBudget) } : {}) } });
+	const child = spawn(opts.piBin, args, {
+		cwd: taskDir,
+		env: {
+			...process.env,
+			PI_SAWTOOTH_TELEMETRY: join(blockDir, arm + "-telemetry.jsonl"),
+			...(opts.expectedTurns != null ? { PI_SAWTOOTH_EXPECTED_TURNS: String(opts.expectedTurns) } : {}),
+			...(opts.summaryRatio != null ? { PI_AB_SUMMARY_RATIO: String(opts.summaryRatio) } : {}),
+			...(opts.softBudget != null ? { PI_AB_SOFT_BUDGET: String(opts.softBudget) } : {}),
+		},
+	});
 	child.stdin?.end();
 	const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* noop */ } }, opts.timeoutSec * 1000);
 	child.stdout.on("data", (chunk: Buffer) => {
@@ -172,7 +185,7 @@ async function runLiveRpcBlockArm(block: Block, arm: ArmName, orderIdx: number, 
 	const milestones = block.task.milestones ?? [];
 	const taskDir = mkdtempSync(join(tmpdir(), "ab-rpc-"));
 	block.task.setup(taskDir);
-	const blockDir = join(opts.runsDir, block.blockId.replace(/[^A-Za-z0-9._-]/g, "-"));
+	const blockDir = join(opts.runsDir, block.blockId.replace(/[^A-Za-z0-9._-]/g, "-") + "-" + RUN_ID);
 	mkdirSync(blockDir, { recursive: true });
 	const rawFile = join(blockDir, arm + ".jsonl");
 	writeFileSync(rawFile, "");
@@ -204,6 +217,8 @@ async function runLiveRpcBlockArm(block: Block, arm: ArmName, orderIdx: number, 
 		env: {
 			...process.env,
 			PI_AB_RPC: "1",
+			PI_SAWTOOTH_TELEMETRY: join(blockDir, arm + "-telemetry.jsonl"),
+			...(opts.expectedTurns != null ? { PI_SAWTOOTH_EXPECTED_TURNS: String(opts.expectedTurns) } : {}),
 			...(opts.summaryRatio != null ? { PI_AB_SUMMARY_RATIO: String(opts.summaryRatio) } : {}),
 			...(opts.softBudget != null ? { PI_AB_SOFT_BUDGET: String(opts.softBudget) } : {}),
 		},
@@ -504,6 +519,7 @@ function parseArgs(argv: string[]): RunnerOpts {
 		gapEvery: has("--gap-every") ? Number(get("--gap-every", "4")) : 4,
 		concurrency: Math.max(1, Number(get("--concurrency", "1"))),
 		shippedExt: has("--shipped-ext") ? get("--shipped-ext", "") : process.env.PI_AB_SHIPPED_EXT,
+		expectedTurns: has("--expected-turns") ? Math.max(1, Number(get("--expected-turns", "120"))) : undefined,
 	};
 }
 

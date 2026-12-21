@@ -13,6 +13,7 @@ import {
 	shouldTriggerSkiRental,
 } from "../extensions/v3-mechanisms.ts";
 import type { ActiveEntry } from "../extensions/transcript.ts";
+import { computeCachePenaltyFactor, computeEffectiveCacheDiscount, isImplicitCacheModel } from "../extensions/index.ts";
 
 function mkEntry(id: number, role: "user" | "assistant" | "toolResult", content: unknown): ActiveEntry {
 	return {
@@ -24,7 +25,7 @@ function mkEntry(id: number, role: "user" | "assistant" | "toolResult", content:
 
 describe("v3 Mechanism 1: EOQ / Ski-Rental Trigger + w-Aware Cold-Cache Rule", () => {
 	it("computes window-independent EOQ soft budget: lowers 1M over-holding and fixes 200k premature folding", () => {
-		const landing = estimateLandingTokens({ retainedHotTailTokens: 20_000 }); // 27.5k
+		const landing = estimateLandingTokens({ retainedHotTailTokens: 20_000 }); // ~25k (3k static + 20k tail + 2k dossier)
 		// 1M Gemini/Qwen (h=0.05, w=1.0, g=3.2k): EOQ ~ 90k << 157k (15% of 1.05M)
 		const neon = computeEoqSoftBudget({
 			contextWindow: 1_048_576,
@@ -36,6 +37,9 @@ describe("v3 Mechanism 1: EOQ / Ski-Rental Trigger + w-Aware Cold-Cache Rule", (
 		});
 		assert.ok(neon.softBudgetTokens >= 75_000 && neon.softBudgetTokens <= 110_000, `expected ~90k EOQ on 1M, got ${neon.softBudgetTokens}`);
 		assert.ok(neon.softBudgetTokens < 157_000, "1M EOQ budget must be tighter than static 15% (157k)");
+		// A includes summary output + refetch + overhead (ContextPilot o*sigma_o term), not just w*s.
+		assert.ok(neon.foldRewriteCostTokens >= 30_000, `A must include summary/refetch terms, got ${neon.foldRewriteCostTokens}`);
+		assert.ok(neon.breakEvenCalls >= 8 && neon.breakEvenCalls <= 14, `expected ~10-call break-even, got ${neon.breakEvenCalls}`);
 
 		// 200k Claude (h=0.05, w=1.25, g=3.2k): EOQ ~ 96k >> 30k (static 15% of 200k)
 		const claude = computeEoqSoftBudget({
@@ -59,6 +63,19 @@ describe("v3 Mechanism 1: EOQ / Ski-Rental Trigger + w-Aware Cold-Cache Rule", (
 		});
 		assert.equal(ov.source, "override");
 		assert.equal(ov.softBudgetTokens, Math.round(1_048_576 * 0.12));
+
+		// Finite-horizon guard defers a late fold by raising the budget to 80% of the window.
+		const deferred = computeEoqSoftBudget({
+			contextWindow: 1_048_576,
+			landingTokens: landing,
+			growthPerTurn: 3_200,
+			cacheDiscount: 0.05,
+			cacheWriteRatio: 1.0,
+			hasModelPricing: true,
+			expectedRemainingCalls: 2,
+		});
+		assert.equal(deferred.foldDeferred, true);
+		assert.ok(deferred.softBudgetTokens >= 800_000, `deferred budget must not be clamped to 15%, got ${deferred.softBudgetTokens}`);
 	});
 
 	it("fires 2-competitive online ski-rental trigger once h * excessRent >= A", () => {
@@ -82,6 +99,18 @@ describe("v3 Mechanism 1: EOQ / Ski-Rental Trigger + w-Aware Cold-Cache Rule", (
 			}),
 			true,
 		);
+		// Finite-horizon guard suppresses a ski-rental fold that cannot amortize.
+		assert.equal(
+			shouldTriggerSkiRental({
+				accumulatedExcessRentTokens: 650_000,
+				currentCtxTokens: 80_000,
+				landingTokens: 28_000,
+				cacheDiscount: 0.05,
+				foldRewriteCostTokens: 30_000,
+				expectedRemainingCalls: 2,
+			}),
+			false,
+		);
 	});
 
 	it("applies ContextPilot Proposition 6 w-aware cold-cache rule only on write-premium providers (w > 1)", () => {
@@ -100,6 +129,21 @@ describe("v3 Mechanism 1: EOQ / Ski-Rental Trigger + w-Aware Cold-Cache Rule", (
 			shouldFoldOnColdCacheWritePremium({ ctxTokens: 80_000, landingTokens: 28_000, cacheWriteRatio: 1.25 }),
 			false,
 		);
+	});
+
+	it("models implicit caches (Qwen/Gemini) with no write surcharge and keeps Anthropic explicit write premium", () => {
+		const qwen = { id: "qwen4-max", provider: "alibaba-maas", api: "openai-completions", cost: { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.875 } };
+		assert.equal(isImplicitCacheModel(qwen), true);
+		assert.ok(Math.abs(computeEffectiveCacheDiscount(qwen) - 0.05) < 1e-9, "Qwen implicit bust is 1.0x input, so h=0.075/1.5=0.05");
+		assert.ok(computeCachePenaltyFactor(qwen) > 15, "Qwen penalty must use input as bust price, not nominal cacheWrite");
+
+		const gemini = { id: "gemini-4-neon", provider: "google", api: "google-generative-ai", cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 } };
+		assert.equal(isImplicitCacheModel(gemini), true);
+		assert.ok(Math.abs(computeEffectiveCacheDiscount(gemini) - 0.05) < 1e-9);
+
+		const claude = { id: "claude-sonnet-4-5", provider: "amazon-bedrock", api: "bedrock-converse-stream", cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } };
+		assert.equal(isImplicitCacheModel(claude), false);
+		assert.ok(Math.abs(computeEffectiveCacheDiscount(claude) - 0.08) < 1e-9, "Claude explicit write 1.25x gives h=0.3/3.75=0.08");
 	});
 });
 

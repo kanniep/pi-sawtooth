@@ -163,8 +163,9 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 	const normReadKey = (p: string, offset: unknown): string => {
 		let rel = p;
 		if (taskPrefix && rel.startsWith(taskPrefix)) rel = rel.slice(taskPrefix.length);
-		rel = rel.replace(/^\.\//, "");
-		return rel + "#" + String(offset ?? 1);
+		rel = rel.replace(/^\.\//, "").replace(/^\/+/, "");
+		const off = Number.isFinite(Number(offset)) ? Number(offset) : 1;
+		return rel + "#" + String(off);
 	};
 	let endedAt = Math.max(meta.startedAt, meta.endedAt ?? meta.startedAt);
 	let pendingReason = "threshold";
@@ -205,8 +206,9 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 					} else {
 						pendingCompactQueue.push(kind);
 					}
-				} else if (ev.toolName === "read" && typeof ev.args?.path === "string") {
-					const norm = normReadKey(ev.args.path, ev.args.offset);
+				} else if (ev.toolName === "read" && typeof (ev.args?.path ?? ev.args?.file_path) === "string") {
+					const readPath = String(ev.args?.path ?? ev.args?.file_path);
+					const norm = normReadKey(readPath, ev.args?.offset);
 					if (typeof ev.toolCallId === "string" && ev.toolCallId.length > 0) {
 						pendingReadById.set(ev.toolCallId, norm);
 					} else {

@@ -45,9 +45,9 @@ Measured on **real Google Gemini billing** (`gemini-4-neon`, 22-milestone persis
 **Cross-provider check (Alibaba Qwen4-Max pilot, 1 block):** `pi-sawtooth v2` `$2.70` vs No Compaction `$5.71` (**−52.8%**) vs Built-in Compaction `$4.25` (**−36.6%**) — and Built-in Compaction **forgot one of the 3 standing rules** given in Milestone 1–3 (external summarizer dropped it during compaction), while `pi-sawtooth` remembered all 3.
 
 **v3 update (EOQ/ski-rental + Folio L2 `[Dossier]` + pre-insertion EPR-lite, pre-registered in `scripts/ab/prereg/2026-12-19-v3-eoq-folio-epr.md`):**
-- **`qwen4-max` (1M LCP cache, 1 block):** `$2.19` vs `$6.37` baseline (**−65.7%**, 12 fewer turns, `123.7k` vs `659.8k` peak, 100% solve & charters — 19% cheaper than v2's `$2.70`).
-- **`gemini-4-neon` (1M head-snapshot cache, 5 paired blocks):** `$4.59` vs `$5.32` baseline (**−13.7%**, 95% paired-t CI `[−$1.30, −$0.15]`, `p = 0.0313`, 5/5 solved, 100% charters `0-REG(N=5)`, `132.9k` peak, −51% token-turn area).
-- **200k-window models (simulator):** fixes v2's premature 30k folding (22 folds / 79% hit → 4 folds / 94% hit on 200k Claude). See `RESEARCH.md` §5 and `MEASUREMENT.md` for full details and the planned `v3.1` head-snapshot landing-EMA refinement.
+- **`qwen4-max` (1M LCP cache, 1 block, exploratory):** `$2.19` vs `$6.37` baseline (**−65.7%**, 12 fewer turns, `123.7k` vs `659.8k` peak, 100% solve & charters — 19% cheaper than v2's `$2.70`). **Caveat:** N=1 and baseline drift/output-length confounded; not a mechanism estimate.
+- **`gemini-4-neon` (1M head-snapshot cache, 5 paired blocks):** `$4.59` vs `$5.32` baseline (**−13.7%**, 95% paired-t CI `[−$1.30, −$0.15]`, one-sided `p = 0.0313`; two-sided 0.0625, 5/5 solved, 100% charters `0-REG(N=5)`, `132.9k` peak, −51% token-turn area). **Audit caveat:** process regression (`toolErrors 12.2 vs 3.4`, `reReads 3.6 vs 0.2`) and v3's new mechanisms beyond the lower budget were dormant/redundant live.
+- **200k-window models (simulator):** v3 EOQ reduces folds (`3` vs `15` at fixed 15%) and raises hit (`93.2%` vs `83.6%`), but a direct audit run showed it ~24% more expensive (`$3.848` vs `$3.093`); `v3.1` aligns static overhead/landing and adds a finite-horizon guard. See `RESEARCH.md` §5 and `scripts/ab/prereg/2026-12-21-v31-eoq-model.md`.
 
 ---
 

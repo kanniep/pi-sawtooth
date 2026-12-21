@@ -97,7 +97,8 @@ describe("A/B paired analysis", () => {
 		const c = rep.comparisons.find((x) => x.arm === "sawtooth")!;
 		assert.ok(c.meanDeltaUsd < 0);
 		assert.ok(c.ci95[1] < 0, "upper CI bound must be < 0 for a clean saving");
-		assert.equal(c.nonInferior, true);
+		assert.equal(c.nonInferior, false, "N=6 zero-regression is not formal -2pp non-inferiority");
+		assert.equal(c.zeroRegression, true);
 		assert.equal(c.solveDeltaPp, 0);
 	});
 	it("flags solve-rate non-inferiority VIOLATION when arm fails more", () => {
@@ -170,9 +171,11 @@ describe("A/B paired analysis", () => {
 			{ type: "tool_execution_end", toolCallId: "r2", toolName: "read", isError: true },
 			{ type: "tool_execution_start", toolCallId: "r3", toolName: "read", args: { path: "src/a.js", offset: 1 } },
 			{ type: "tool_execution_end", toolCallId: "r3", toolName: "read", isError: false },
+			{ type: "tool_execution_start", toolCallId: "r4", toolName: "read", args: { file_path: "/tmp/task/src/a.js", offset: "1" } },
+			{ type: "tool_execution_end", toolCallId: "r4", toolName: "read", isError: false },
 		];
 		const r = aggregateEvents(evs, { taskId: "t", seed: 0, arm: "sawtooth", blockId: "t#0", orderIdx: 0, model: "m", thinking: "off", startedAt: 1000, endedAt: 5000, taskDir: "/tmp/task", rawEventsFile: null, success: true, successDetail: "ok" });
-		assert.equal(r.reReadCalls, 1, "only the second successful read of normalized src/a.js#1 counts");
+		assert.equal(r.reReadCalls, 2, "r3 and r4 both re-read normalized src/a.js#1 (file_path + string offset supported)");
 		assert.equal(r.wallMs, 4000, "wallMs must honor meta.endedAt when events lack timestamps");
 	});
 });

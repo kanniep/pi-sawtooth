@@ -2,3 +2,4 @@ runs/
 runs-*/
 results.jsonl
 *.jsonl
+!results-v3*.jsonl

@@ -3,7 +3,7 @@
 - **Date:** 2026-12-19
 - **Author:** pi-sawtooth maintainers
 - **Git SHA (branch head under test):** `f285ec6` (`feat/research-v3-eoq-measurement`)
-- **Comparison reference:** `baseline-none` (paired same-session block), plus historical shipped `main` (`e880294`, 5-block `gemini-4-neon` reference: `-21.3%`, 5/5 solved, 100% charters)
+- **Comparison reference:** `baseline-none` (paired same-session block), plus historical shipped `main` (`e880294`, 5-block `gemini-4-neon` reference: `-21.8%`, mean `$4.316` vs baseline `$5.520`, 5/5 solved, 100% charters)
 - **Workload:** `platform-evolution` (22 black-box API milestones + 3 standing ConPACT charters)
 - **Primary model:** `gemini-4-neon` (Google, 1.0M window, head-snapshot implicit KV cache) — `N = 5` paired blocks (`seeds = 0..4`, randomized arm order per block)
 - **Cross-provider transfer check:** `qwen4-max` (Alibaba MaaS, 1.0M window, LCP implicit KV cache) — `N = 1` paired block (`seed = 0`)
@@ -17,8 +17,8 @@
 4. **Cross-provider transfer (`qwen4-max`, `N=1`):** Verify `sawtooth v3` reduces billed USD vs `baseline-none` on LCP cache geometry with `1/1` solve and `100%` standing-charter compliance (exploratory transfer check; `N=1` is not powered for inferential p-values).
 
 ## Output Artifacts
-- `/tmp/pi-sawtooth-v3-neon5.jsonl` (`gemini-4-neon`, 5 paired blocks, 10 runs)
-- `/tmp/pi-sawtooth-v3-qwen1.jsonl` (`qwen4-max`, 1 paired block, 2 runs)
+- `scripts/ab/results-v3-neon-5blocks.jsonl` (`gemini-4-neon`, 5 paired blocks, 10 runs; anonymized copy of original `/tmp` artifact)
+- `scripts/ab/results-v3-qwen-1block.jsonl` (`qwen4-max`, 1 paired block, 2 runs; anonymized copy of original `/tmp` artifact)
 
 ## Observed Results (Uncensored, Real Provider Billing)
 
@@ -37,4 +37,5 @@
 ### Interpretation
 - **Primary Neon endpoint passed:** 5/5 blocks saved money (`p = 0.0313`, 95% paired-t CI `[-$1.300, -$0.154]`), `0-REG(N=5)` (5/5 solved, 100% milestones, 100% ConPACT charters), `-56.6%` peak context, `-51.0%` token-turn area.
 - **Cross-provider Qwen transfer:** `-65.71%` cost reduction (`$6.373 -> $2.186`) with 12 fewer turns, `5.3x` lower peak context, `4.8x` lower token-turn area, and 100% solve + standing-charter retention.
-- **Finite-horizon note vs shipped `main` (`e880294`):** On 22-milestone Neon runs, v3's tighter ~120k EOQ threshold triggered a 3rd fold around m20–m21 (2.8 avg folds vs 1.8 on v2's 157k threshold), adding ~$0.16 vs v2's historical $4.43 mean while cutting peak context from 162k -> 133k and fixing 200k-window premature folding (simulator: 22 folds -> 4 folds on 200k Claude).
+- **Finite-horizon note vs shipped `main` (`e880294`):** On 22-milestone Neon runs, v3's tighter ~120k EOQ threshold triggered a 3rd fold around m20–m21 (2.8 avg folds vs 1.8 on v2's 157k threshold), adding ~$0.27 vs v2's actual `$4.316` mean (cross-date confounded) while cutting peak context from 162k -> 133k. The 200k-window simulator comparison is corrected in `RESEARCH.md` §5 (v3 3 folds/$3.848 vs fixed-15% 15 folds/$3.093; 24% more expensive in that sim).
+- **Post-run audit corrections (2026-12-21):** Actual Neon post-fold landing `s ≈ 36.5k` (`[m] edit`; next-call prompt `42.4k`), not 50–56k; `A ≈ 42–47k` input-equiv, not 65k. All 14 folds followed an over-budget `!` nudge; EPR-lite/w-aware/ski-rental were dormant or unconfirmed; `[Dossier]` duplicated existing summary rules. N=5 one-sided p=0.0313 (two-sided 0.0625); process regression (`toolErrors 12.2 vs 3.4`, `reReads 3.6 vs 0.2`) despite saturated milestones. Synthetic `hindcast-native-v2.jsonl` replaced by real anonymized `test/fixtures/hindcast-real-v3.jsonl`. See `scripts/ab/prereg/2026-12-21-v31-eoq-model.md`.
