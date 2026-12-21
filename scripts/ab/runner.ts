@@ -140,7 +140,8 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 		"--mode", "json", "--model", opts.model, "--thinking", opts.thinking, "--session-dir", sessionStore];
 	if (armExt) args.push("-e", armExt);
 	if (opts.fork) args.push("--fork", opts.fork, "--session-id", sid);
-	args.push("--", block.task.prompt);
+	const promptNonce = `[ab-run-nonce:${RUN_ID}-${block.blockId}-${arm}]\n`;
+	args.push("--", promptNonce + block.task.prompt);
 
 	const startedAt = Date.now();
 	const events: any[] = [];
@@ -345,7 +346,8 @@ async function runLiveRpcBlockArm(block: Block, arm: ArmName, orderIdx: number, 
 				}
 			};
 			listeners.add(onRec);
-			sendRpc({ id: reqId, type: "prompt", message: ms.prompt });
+			const msgWithNonce = m === 0 ? `[ab-run-nonce:${RUN_ID}-${block.blockId}-${arm}]\n` + ms.prompt : ms.prompt;
+			sendRpc({ id: reqId, type: "prompt", message: msgWithNonce });
 		});
 
 		const msChk = ms.check(taskDir);

@@ -1,0 +1,898 @@
+/**
+ * pi-sawtooth v4 hybrid core: zero-dependency programmatic L3/L2 tool-output paging,
+ * cache-aware batch break-even gate (R * c * B > (w - c) * S), fault-driven pinning,
+ * HSA empty-result envelopes, and own-cache LCP metering.
+ *
+ * Designed to pair with pi-sawtooth's EOQ/sawtooth LLM prose folds:
+ * - Programmatic paging handles cold raw tool outputs (L3) with 0 LLM latency and
+ *   strict safety invariants (errors, non-text, pinned artifacts, and hot recency
+ *   window are never folded; historical turns are never rehydrated in-place).
+ * - LLM sawtooth folds (compact_context) remain available for assistant prose / decisions.
+ */
+
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+// ---- Message / Content Contracts (Pi-agnostic) ---- //
+
+export interface PagingTextBlock {
+	type: "text";
+	text: string;
+}
+
+export interface PagingMessageLike {
+	role: string;
+	content?: unknown;
+	toolCallId?: string;
+	toolName?: string;
+	isError?: boolean;
+	timestamp?: number;
+}
+
+export interface RefRecord {
+	refId: string;
+	toolCallId: string;
+	toolName: string;
+	artifactKey: string;
+	summaryTarget: string;
+	filePath: string;
+	lines: number;
+	bytes: number;
+	estimatedTokens: number;
+	isError: boolean;
+	foldable: boolean;
+	createdAt: string;
+	handle: string;
+}
+
+export interface ManifestEntry {
+	seq: number;
+	refId: string;
+	toolCallId: string;
+	toolName: string;
+	artifactKey: string;
+	summaryTarget: string;
+	lines: number;
+	bytes: number;
+	isError: boolean;
+	status: "resident" | "folded" | "pinned" | "error";
+	timestamp: string;
+}
+
+export interface PagingConfig {
+	hotWindowTurns: number;
+	minHotWindowTurns: number;
+	hotWindowMaxRatio: number;
+	minBatchTokens: number;
+	estimatedRemainingTurns: number;
+	hardCeilingRatio: number;
+	minFoldableTokens: number;
+	enableHsaEmptyWrap: boolean;
+}
+
+export const DEFAULT_PAGING_CONFIG: PagingConfig = {
+	hotWindowTurns: 8,
+	minHotWindowTurns: 2,
+	hotWindowMaxRatio: 0.30,
+	minBatchTokens: 20_000,
+	estimatedRemainingTurns: 12,
+	hardCeilingRatio: 0.80,
+	minFoldableTokens: 120,
+	enableHsaEmptyWrap: true,
+};
+
+export interface BatchGateInput {
+	coldTokensB: number;
+	suffixTokensS: number;
+	totalTokens: number;
+	contextWindow: number;
+	/** Effective cache read ratio c = cacheRead / bustRate (implicit-cache aware). */
+	cachePriceRatio: number;
+	/** Effective cache write ratio w = cacheWrite / input (>=1.0; 1.0 on implicit caches). */
+	cacheWriteMultiplier: number;
+	estimatedRemainingTurns: number;
+	minBatchTokens: number;
+	hardCeilingRatio: number;
+}
+
+export interface BatchGateDecision {
+	shouldFlush: boolean;
+	reason: "no_candidates" | "below_min_batch" | "hard_ceiling" | "break_even" | "not_profitable";
+	coldTokensB: number;
+	suffixTokensS: number;
+	totalTokens: number;
+	contextWindow: number;
+	expectedSavings: number;
+	recomputePenalty: number;
+}
+
+export interface PagingRuntimeInfo {
+	contextWindow: number;
+	cachePriceRatio: number;
+	cacheWriteMultiplier: number;
+	headSnapshotCache?: boolean;
+	estimatedRemainingTurns?: number;
+	charsPerToken?: number;
+}
+
+export interface RecordToolResultInput {
+	toolCallId: string;
+	toolName: string;
+	input?: Record<string, unknown>;
+	content: unknown;
+	isError?: boolean;
+	parentToolCallId?: string;
+}
+
+export interface RecordToolResultOutput {
+	refRecord?: RefRecord;
+	wrappedContent?: PagingTextBlock[];
+	didWrapHsa: boolean;
+	detectedFault: boolean;
+	pinnedArtifactKey?: string;
+}
+
+export interface ProjectMessagesResult<T extends PagingMessageLike> {
+	messages: T[];
+	didFlush: boolean;
+	didModify: boolean;
+	foldedInBatch: number;
+	reclaimedTokens: number;
+	gateDecision: BatchGateDecision;
+}
+
+export interface PageInResult {
+	found: boolean;
+	isManifest: boolean;
+	refId: string;
+	text: string;
+	pinned: boolean;
+	faultRecorded: boolean;
+	artifactKey?: string;
+}
+
+export interface PagingCheckpoint {
+	version: 1;
+	nextRefSeq: number;
+	foldedMap: Record<string, string>;
+	pinnedArtifacts: string[];
+	refs: Record<string, RefRecord>;
+	toolCallToRef: Record<string, string>;
+	manifest: ManifestEntry[];
+	flushCount: number;
+	faultCount: number;
+	tokensSavedTotal: number;
+}
+
+// ---- Token & Text Helpers ---- //
+
+const MESSAGE_FRAMING_TOKENS = 4;
+const IMAGE_ESTIMATED_TOKENS = 1_200;
+const SHELL_ERROR_RE = /\b(?:command exited with code|exit code:)\s+[1-9]\d*\b/i;
+const SHELL_TOOLS = new Set(["bash", "powershell", "exec", "shell"]);
+const HSA_TARGET_TOOLS = new Set(["grep", "find", "ls", "glob", "search", "read", "bash", "powershell"]);
+
+export function estimateTextTokens(text: string, charsPerToken = 3.8): number {
+	if (!text) return 0;
+	const cpt = Number.isFinite(charsPerToken) && charsPerToken > 0 ? charsPerToken : 3.8;
+	return Math.ceil(text.length / cpt);
+}
+
+export function extractTextAndMedia(content: unknown): { text: string; hasNonText: boolean } {
+	if (typeof content === "string") return { text: content, hasNonText: false };
+	if (!Array.isArray(content)) {
+		return { text: content == null ? "" : JSON.stringify(content), hasNonText: false };
+	}
+	const parts: string[] = [];
+	let hasNonText = false;
+	for (const item of content) {
+		if (typeof item === "string") {
+			parts.push(item);
+		} else if (item && typeof item === "object") {
+			const blk = item as Record<string, unknown>;
+			if (blk.type === "text" && typeof blk.text === "string") {
+				parts.push(blk.text);
+			} else if (blk.type === "thinking" && typeof blk.thinking === "string") {
+				parts.push(blk.thinking);
+			} else if (blk.type === "toolCall") {
+				const name = typeof blk.name === "string" ? blk.name : "";
+				const args = blk.arguments !== undefined ? JSON.stringify(blk.arguments) : "";
+				parts.push(`${name}:${args}`);
+			} else {
+				hasNonText = true;
+			}
+		}
+	}
+	return { text: parts.join("\n"), hasNonText };
+}
+
+export function estimateMessageTokens(msg: PagingMessageLike, charsPerToken = 3.8): number {
+	const { text, hasNonText } = extractTextAndMedia(msg.content);
+	return MESSAGE_FRAMING_TOKENS + estimateTextTokens(text, charsPerToken) + (hasNonText ? IMAGE_ESTIMATED_TOKENS : 0);
+}
+
+export function isShellErrorOutput(toolName: string, text: string): boolean {
+	if (!SHELL_TOOLS.has(toolName.trim().toLowerCase())) return false;
+	return SHELL_ERROR_RE.test(text);
+}
+
+// ---- HSA Explicit Empty-Result Envelopes ---- //
+
+export function applyHsaEmptyWrapper(
+	toolName: string,
+	content: unknown,
+	isError?: boolean,
+): { wrapped: boolean; content?: PagingTextBlock[] } {
+	if (isError) return { wrapped: false };
+	const normalizedTool = toolName.trim().toLowerCase();
+	if (!HSA_TARGET_TOOLS.has(normalizedTool)) return { wrapped: false };
+	const { text, hasNonText } = extractTextAndMedia(content);
+	if (hasNonText) return { wrapped: false };
+	const trimmed = text.trim();
+	const isSilentEmpty = trimmed === "" || trimmed === "[]" || trimmed === "{}";
+	if (!isSilentEmpty) return { wrapped: false };
+	const rawLabel = trimmed === "" ? "empty string" : trimmed;
+	return {
+		wrapped: true,
+		content: [
+			{
+				type: "text",
+				text: `[EMPTY_RESULT tool=${toolName} status=ok] Tool succeeded with no output (${rawLabel}).`,
+			},
+		],
+	};
+}
+
+// ---- Batch Break-Even Gate (R * c * B > (w - c) * S) ---- //
+
+export function computeAdaptiveMinBatchTokens(contextWindow: number, capTokens = DEFAULT_PAGING_CONFIG.minBatchTokens): number {
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return capTokens;
+	const scaled = contextWindow <= 60_000
+		? Math.floor(contextWindow * 0.35)
+		: Math.floor(contextWindow * 0.04);
+	return Math.min(capTokens, Math.max(4_000, scaled));
+}
+
+export function evaluateBatchPagingGate(input: BatchGateInput): BatchGateDecision {
+	const c = Math.max(0.005, Math.min(1, Number.isFinite(input.cachePriceRatio) ? input.cachePriceRatio : 0.05));
+	const w = Math.max(1.0, Number.isFinite(input.cacheWriteMultiplier) ? input.cacheWriteMultiplier : 1.0);
+	const r = Math.max(0, Number.isFinite(input.estimatedRemainingTurns) ? input.estimatedRemainingTurns : 12);
+	const expectedSavings = r * c * input.coldTokensB;
+	const recomputePenalty = Math.max(0, w - c) * input.suffixTokensS;
+
+	if (input.coldTokensB <= 0) {
+		return {
+			shouldFlush: false,
+			reason: "no_candidates",
+			coldTokensB: input.coldTokensB,
+			suffixTokensS: input.suffixTokensS,
+			totalTokens: input.totalTokens,
+			contextWindow: input.contextWindow,
+			expectedSavings,
+			recomputePenalty,
+		};
+	}
+
+	// Imminent overflow (>= 95% of window): flush any available cold tokens to prevent hard API failure.
+	if (input.contextWindow > 0 && input.totalTokens >= input.contextWindow * 0.95) {
+		return {
+			shouldFlush: true,
+			reason: "hard_ceiling",
+			coldTokensB: input.coldTokensB,
+			suffixTokensS: input.suffixTokensS,
+			totalTokens: input.totalTokens,
+			contextWindow: input.contextWindow,
+			expectedSavings,
+			recomputePenalty,
+		};
+	}
+
+	if (input.coldTokensB < input.minBatchTokens) {
+		return {
+			shouldFlush: false,
+			reason: "below_min_batch",
+			coldTokensB: input.coldTokensB,
+			suffixTokensS: input.suffixTokensS,
+			totalTokens: input.totalTokens,
+			contextWindow: input.contextWindow,
+			expectedSavings,
+			recomputePenalty,
+		};
+	}
+
+	if (input.contextWindow > 0 && input.totalTokens >= input.contextWindow * input.hardCeilingRatio) {
+		return {
+			shouldFlush: true,
+			reason: "hard_ceiling",
+			coldTokensB: input.coldTokensB,
+			suffixTokensS: input.suffixTokensS,
+			totalTokens: input.totalTokens,
+			contextWindow: input.contextWindow,
+			expectedSavings,
+			recomputePenalty,
+		};
+	}
+
+	const tol = Math.max(1e-9, recomputePenalty * 1e-9);
+	if (expectedSavings - recomputePenalty > tol) {
+		return {
+			shouldFlush: true,
+			reason: "break_even",
+			coldTokensB: input.coldTokensB,
+			suffixTokensS: input.suffixTokensS,
+			totalTokens: input.totalTokens,
+			contextWindow: input.contextWindow,
+			expectedSavings,
+			recomputePenalty,
+		};
+	}
+
+	return {
+		shouldFlush: false,
+		reason: "not_profitable",
+		coldTokensB: input.coldTokensB,
+		suffixTokensS: input.suffixTokensS,
+		totalTokens: input.totalTokens,
+		contextWindow: input.contextWindow,
+		expectedSavings,
+		recomputePenalty,
+	};
+}
+
+// ---- Hot Recency Window ---- //
+
+export function computeHotStartIndex(
+	messages: readonly PagingMessageLike[],
+	hotWindowTurns: number,
+	options: { projectedTokensPerMessage?: readonly number[]; maxHotTokens?: number; minHotTurns?: number } = {},
+): number {
+	if (hotWindowTurns <= 0) return messages.length;
+	const minHotTurns = Math.min(hotWindowTurns, Math.max(1, options.minHotTurns ?? 2));
+	const maxHotTokens =
+		options.maxHotTokens !== undefined && Number.isFinite(options.maxHotTokens) && options.maxHotTokens > 0
+			? options.maxHotTokens
+			: undefined;
+
+	let turnsSeen = 0;
+	let hotTokens = 0;
+	let lastTurnStartIndex = messages.length;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const msg = messages[i];
+		hotTokens += options.projectedTokensPerMessage?.[i] ?? 0;
+		if (msg && msg.role === "assistant") {
+			if (
+				maxHotTokens !== undefined &&
+				turnsSeen >= minHotTurns &&
+				hotTokens > maxHotTokens &&
+				lastTurnStartIndex < messages.length
+			) {
+				return lastTurnStartIndex;
+			}
+			turnsSeen += 1;
+			lastTurnStartIndex = i;
+			if (turnsSeen >= hotWindowTurns) return i;
+		}
+	}
+	return 0;
+}
+
+// ---- Artifact Key + Handle Formatting ---- //
+
+function extractArtifactInfo(toolName: string, input?: Record<string, unknown>): { artifactKey: string; summaryTarget: string } {
+	const t = toolName.trim().toLowerCase();
+	if (input && typeof input === "object") {
+		const rawPath =
+			typeof input.path === "string"
+				? input.path
+				: typeof input.file_path === "string"
+					? input.file_path
+					: undefined;
+		if (rawPath) {
+			const norm = rawPath.replace(/^\.\//, "");
+			const offset = input.offset !== undefined ? `:${String(input.offset)}` : "";
+			return { artifactKey: `file:${norm}`, summaryTarget: `${norm}${offset}` };
+		}
+		if (typeof input.command === "string") {
+			const cmd = input.command.trim().split("\n")[0]!.slice(0, 64);
+			return { artifactKey: `cmd:${cmd}`, summaryTarget: cmd };
+		}
+		if (typeof input.pattern === "string") {
+			const pat = input.pattern.slice(0, 48);
+			return { artifactKey: `search:${t}:${pat}`, summaryTarget: pat };
+		}
+	}
+	return { artifactKey: `tool:${t}`, summaryTarget: t };
+}
+
+function formatRefId(seq: number): string {
+	return `obs_${String(seq).padStart(3, "0")}`;
+}
+
+function formatPagedOutHandle(refId: string, toolName: string, target: string, lines: number, bytes: number): string {
+	const kb = (bytes / 1024).toFixed(1);
+	return `[Paged out #${refId} | ${toolName} ${target} | ${lines} lines, ${kb}KB | read_ref({id:"${refId}"})]`;
+}
+
+function atomicWriteText(filePath: string, content: string): void {
+	const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+	writeFileSync(tmp, content, "utf8");
+	renameSync(tmp, filePath);
+}
+
+// ---- VirtualPagingEngine (L3 Store + L2 Manifest + Monotonic foldedMap) ---- //
+
+interface ColdCandidate {
+	index: number;
+	toolCallId: string;
+	ref: RefRecord;
+	savingsTokens: number;
+}
+
+export class VirtualPagingEngine {
+	public readonly config: PagingConfig;
+	public readonly refsDir: string;
+	public readonly checkpointPath: string;
+	private nextRefSeq = 1;
+	private foldedMap: Record<string, string> = {};
+	private pinnedArtifacts = new Set<string>();
+	private refs: Record<string, RefRecord> = {};
+	private toolCallToRef: Record<string, string> = {};
+	private manifest: ManifestEntry[] = [];
+	private flushCount = 0;
+	private faultCount = 0;
+	private tokensSavedTotal = 0;
+
+	public constructor(sessionDir: string, configInput: Partial<PagingConfig> = {}) {
+		this.config = { ...DEFAULT_PAGING_CONFIG, ...configInput };
+		this.refsDir = join(sessionDir, "refs");
+		this.checkpointPath = join(sessionDir, "v4-paging.json");
+		mkdirSync(this.refsDir, { recursive: true });
+		this.loadCheckpoint();
+	}
+
+	public getStats() {
+		return {
+			flushCount: this.flushCount,
+			faultCount: this.faultCount,
+			tokensSavedTotal: this.tokensSavedTotal,
+			foldedCount: Object.keys(this.foldedMap).length,
+			pinnedCount: this.pinnedArtifacts.size,
+			manifestCount: this.manifest.length,
+		};
+	}
+
+	public loadCheckpoint(): boolean {
+		if (!existsSync(this.checkpointPath)) return false;
+		try {
+			const raw = JSON.parse(readFileSync(this.checkpointPath, "utf8")) as Partial<PagingCheckpoint>;
+			if (raw.version !== 1 || !raw.foldedMap || !raw.refs || !raw.toolCallToRef || !Array.isArray(raw.manifest)) {
+				return false;
+			}
+			this.nextRefSeq = typeof raw.nextRefSeq === "number" ? raw.nextRefSeq : 1;
+			this.foldedMap = { ...raw.foldedMap };
+			this.pinnedArtifacts = new Set(Array.isArray(raw.pinnedArtifacts) ? raw.pinnedArtifacts : []);
+			this.refs = { ...raw.refs };
+			this.toolCallToRef = { ...raw.toolCallToRef };
+			this.manifest = [...raw.manifest];
+			this.flushCount = typeof raw.flushCount === "number" ? raw.flushCount : 0;
+			this.faultCount = typeof raw.faultCount === "number" ? raw.faultCount : 0;
+			this.tokensSavedTotal = typeof raw.tokensSavedTotal === "number" ? raw.tokensSavedTotal : 0;
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	public saveCheckpoint(): void {
+		const cp: PagingCheckpoint = {
+			version: 1,
+			nextRefSeq: this.nextRefSeq,
+			foldedMap: { ...this.foldedMap },
+			pinnedArtifacts: [...this.pinnedArtifacts],
+			refs: { ...this.refs },
+			toolCallToRef: { ...this.toolCallToRef },
+			manifest: [...this.manifest],
+			flushCount: this.flushCount,
+			faultCount: this.faultCount,
+			tokensSavedTotal: this.tokensSavedTotal,
+		};
+		try {
+			mkdirSync(this.refsDir, { recursive: true });
+			atomicWriteText(this.checkpointPath, JSON.stringify(cp));
+		} catch {
+			// best-effort persistence
+		}
+	}
+
+	private hasFoldedArtifact(artifactKey: string): boolean {
+		for (const ref of Object.values(this.refs)) {
+			if (ref.artifactKey === artifactKey && Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private updateManifestStatus(refId: string, status: ManifestEntry["status"]): void {
+		const entry = this.manifest.find((m) => m.refId === refId);
+		if (entry) entry.status = status;
+	}
+
+	public recordAndWrapToolResult(input: RecordToolResultInput): RecordToolResultOutput {
+		let effectiveContent: unknown = input.content;
+		let wrappedContent: PagingTextBlock[] | undefined;
+		let didWrapHsa = false;
+
+		if (this.config.enableHsaEmptyWrap) {
+			const hsa = applyHsaEmptyWrapper(input.toolName, input.content, input.isError);
+			if (hsa.wrapped && hsa.content) {
+				effectiveContent = hsa.content;
+				wrappedContent = hsa.content;
+				didWrapHsa = true;
+			}
+		}
+
+		// Nested calls (e.g. inside codemode) or read_ref itself never appear as foldable top-level toolResults.
+		if (input.parentToolCallId || input.toolName === "read_ref" || input.toolName === "compact_context") {
+			return { wrappedContent, didWrapHsa, detectedFault: false };
+		}
+
+		const { text: rawText, hasNonText } = extractTextAndMedia(effectiveContent);
+		const { artifactKey, summaryTarget } = extractArtifactInfo(input.toolName, input.input);
+
+		// Fault detection: re-reading an already-folded artifact pins it without mutating historical handles.
+		let detectedFault = false;
+		if (this.hasFoldedArtifact(artifactKey)) {
+			detectedFault = true;
+			this.faultCount += 1;
+			this.pinnedArtifacts.add(artifactKey);
+		}
+
+		const existingRefId = this.toolCallToRef[input.toolCallId];
+		if (existingRefId && this.refs[existingRefId]) {
+			if (detectedFault) this.saveCheckpoint();
+			return {
+				refRecord: this.refs[existingRefId],
+				wrappedContent,
+				didWrapHsa,
+				detectedFault,
+				pinnedArtifactKey: detectedFault ? artifactKey : undefined,
+			};
+		}
+
+		const seq = this.nextRefSeq++;
+		const refId = formatRefId(seq);
+		const filePath = join(this.refsDir, `${refId}.txt`);
+		const lines = rawText.length === 0 ? 0 : rawText.split("\n").length;
+		const bytes = Buffer.byteLength(rawText, "utf8");
+		try {
+			mkdirSync(this.refsDir, { recursive: true });
+			atomicWriteText(filePath, rawText);
+		} catch {
+			// continue in-memory if disk write fails
+		}
+
+		const estimatedTokens = estimateTextTokens(rawText);
+		const isErrorPayload = Boolean(input.isError) || isShellErrorOutput(input.toolName, rawText);
+		const handle = formatPagedOutHandle(refId, input.toolName, summaryTarget, lines, bytes);
+		const handleTokens = estimateTextTokens(handle);
+		const foldable =
+			!isErrorPayload &&
+			!hasNonText &&
+			estimatedTokens >= this.config.minFoldableTokens &&
+			estimatedTokens > handleTokens;
+
+		const timestamp = new Date().toISOString();
+		const record: RefRecord = {
+			refId,
+			toolCallId: input.toolCallId,
+			toolName: input.toolName,
+			artifactKey,
+			summaryTarget,
+			filePath,
+			lines,
+			bytes,
+			estimatedTokens,
+			isError: isErrorPayload,
+			foldable,
+			createdAt: timestamp,
+			handle,
+		};
+
+		this.refs[refId] = record;
+		this.toolCallToRef[input.toolCallId] = refId;
+		this.manifest.push({
+			seq,
+			refId,
+			toolCallId: input.toolCallId,
+			toolName: input.toolName,
+			artifactKey,
+			summaryTarget,
+			lines,
+			bytes,
+			isError: isErrorPayload,
+			status: isErrorPayload ? "error" : this.pinnedArtifacts.has(artifactKey) ? "pinned" : "resident",
+			timestamp,
+		});
+		this.saveCheckpoint();
+
+		return {
+			refRecord: record,
+			wrappedContent,
+			didWrapHsa,
+			detectedFault,
+			pinnedArtifactKey: detectedFault ? artifactKey : undefined,
+		};
+	}
+
+	private analyzeColdCandidates(
+		messages: readonly PagingMessageLike[],
+		runtime: PagingRuntimeInfo,
+		hotRatioOverride?: number,
+	): {
+		candidates: ColdCandidate[];
+		coldTokensB: number;
+		suffixTokensS: number;
+		totalTokens: number;
+	} {
+		const cpt = runtime.charsPerToken ?? 3.8;
+		const projectedTokensPerMessage = messages.map((m) => {
+			if (m.role === "toolResult" && m.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, m.toolCallId)) {
+				return MESSAGE_FRAMING_TOKENS + estimateTextTokens(this.foldedMap[m.toolCallId]!, cpt);
+			}
+			return estimateMessageTokens(m, cpt);
+		});
+		const totalTokens = projectedTokensPerMessage.reduce((s, t) => s + t, 0);
+		const hotRatio = hotRatioOverride ?? this.config.hotWindowMaxRatio;
+		const maxHotTokens = runtime.contextWindow > 0 ? Math.floor(runtime.contextWindow * hotRatio) : undefined;
+		const hotStartIdx = computeHotStartIndex(messages, this.config.hotWindowTurns, {
+			projectedTokensPerMessage,
+			maxHotTokens,
+			minHotTurns: this.config.minHotWindowTurns,
+		});
+
+		const candidates: ColdCandidate[] = [];
+		let coldTokensB = 0;
+		let earliestIdx = -1;
+
+		for (let i = 0; i < hotStartIdx; i++) {
+			const msg = messages[i]!;
+			if (msg.role !== "toolResult" || !msg.toolCallId) continue;
+			if (Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)) continue;
+			const refId = this.toolCallToRef[msg.toolCallId];
+			if (!refId) continue;
+			const ref = this.refs[refId];
+			if (!ref || !ref.foldable || ref.isError) continue;
+			if (this.pinnedArtifacts.has(ref.artifactKey)) continue;
+
+			const curTok = projectedTokensPerMessage[i]!;
+			const handleTok = MESSAGE_FRAMING_TOKENS + estimateTextTokens(ref.handle, cpt);
+			const savingsTokens = Math.max(0, curTok - handleTok);
+			if (savingsTokens <= 0) continue;
+
+			candidates.push({ index: i, toolCallId: msg.toolCallId, ref, savingsTokens });
+			coldTokensB += savingsTokens;
+			if (earliestIdx < 0) earliestIdx = i;
+		}
+
+		let suffixTokensS = 0;
+		if (earliestIdx >= 0) {
+			if (runtime.headSnapshotCache) {
+				// Head-snapshot implicit caches (Gemini): any mutation behind head recomputes the entire remaining prompt.
+				suffixTokensS = Math.max(0, totalTokens - coldTokensB);
+			} else {
+				// LCP caches (Qwen, Claude, OpenAI): only messages from earliest mutated entry onward recompute.
+				let suffixRaw = 0;
+				for (let i = earliestIdx; i < messages.length; i++) {
+					suffixRaw += projectedTokensPerMessage[i]!;
+				}
+				suffixTokensS = Math.max(0, suffixRaw - coldTokensB);
+			}
+		}
+
+		return { candidates, coldTokensB, suffixTokensS, totalTokens };
+	}
+
+	public projectMessages<T extends PagingMessageLike>(
+		messages: readonly T[],
+		runtime: PagingRuntimeInfo,
+	): ProjectMessagesResult<T> {
+		const minBatchTokens = computeAdaptiveMinBatchTokens(runtime.contextWindow, this.config.minBatchTokens);
+		const remTurns =
+			runtime.estimatedRemainingTurns !== undefined
+				? Math.max(0, Math.min(this.config.estimatedRemainingTurns, runtime.estimatedRemainingTurns))
+				: this.config.estimatedRemainingTurns;
+
+		let analysis = this.analyzeColdCandidates(messages, runtime);
+		let gateDecision = evaluateBatchPagingGate({
+			coldTokensB: analysis.coldTokensB,
+			suffixTokensS: analysis.suffixTokensS,
+			totalTokens: analysis.totalTokens,
+			contextWindow: runtime.contextWindow,
+			cachePriceRatio: runtime.cachePriceRatio,
+			cacheWriteMultiplier: runtime.cacheWriteMultiplier,
+			estimatedRemainingTurns: remTurns,
+			minBatchTokens,
+			hardCeilingRatio: this.config.hardCeilingRatio,
+		});
+
+		// On forced hard ceiling, narrow hot window to 15% (min 2 turns) to take one deep flush instead of bouncing.
+		const deepHotRatio = Math.min(this.config.hotWindowMaxRatio, 0.15);
+		const atForcedCeiling =
+			(gateDecision.reason === "hard_ceiling" ||
+				(gateDecision.reason === "below_min_batch" &&
+					runtime.contextWindow > 0 &&
+					analysis.totalTokens >= runtime.contextWindow * this.config.hardCeilingRatio)) &&
+			deepHotRatio < this.config.hotWindowMaxRatio;
+
+		if (atForcedCeiling) {
+			const deepAnalysis = this.analyzeColdCandidates(messages, runtime, deepHotRatio);
+			const deepDecision = evaluateBatchPagingGate({
+				coldTokensB: deepAnalysis.coldTokensB,
+				suffixTokensS: deepAnalysis.suffixTokensS,
+				totalTokens: deepAnalysis.totalTokens,
+				contextWindow: runtime.contextWindow,
+				cachePriceRatio: runtime.cachePriceRatio,
+				cacheWriteMultiplier: runtime.cacheWriteMultiplier,
+				estimatedRemainingTurns: remTurns,
+				minBatchTokens,
+				hardCeilingRatio: this.config.hardCeilingRatio,
+			});
+			if (deepDecision.shouldFlush && deepAnalysis.candidates.length > 0) {
+				analysis = deepAnalysis;
+				gateDecision = deepDecision;
+			}
+		}
+
+		let didFlush = false;
+		let foldedInBatch = 0;
+		let reclaimedTokens = 0;
+		if (gateDecision.shouldFlush && analysis.candidates.length > 0) {
+			for (const c of analysis.candidates) {
+				this.foldedMap[c.toolCallId] = c.ref.handle;
+				this.updateManifestStatus(c.ref.refId, "folded");
+				reclaimedTokens += c.savingsTokens;
+				foldedInBatch += 1;
+			}
+			this.flushCount += 1;
+			this.tokensSavedTotal += reclaimedTokens;
+			didFlush = true;
+			this.saveCheckpoint();
+		}
+
+		let didModify = false;
+		const projected = messages.map((msg) => {
+			if (msg.role === "toolResult" && msg.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)) {
+				didModify = true;
+				return {
+					...msg,
+					content: [{ type: "text", text: this.foldedMap[msg.toolCallId]! }],
+				};
+			}
+			return msg;
+		});
+
+		return {
+			messages: projected,
+			didFlush,
+			didModify,
+			foldedInBatch,
+			reclaimedTokens,
+			gateDecision,
+		};
+	}
+
+	public pageInAndPin(refId: string, startLine?: number, endLine?: number): PageInResult {
+		const trimmed = refId.trim();
+		if (trimmed === "manifest") {
+			const lines = this.manifest.map(
+				(e) => `${e.refId} [${e.status}] ${e.toolName} ${e.summaryTarget} (${e.lines}L, ${e.bytes}B)`,
+			);
+			const total = lines.length;
+			const s = Math.max(1, Math.floor(startLine ?? 1));
+			const e = Math.min(total, Math.floor(endLine ?? total));
+			const slice = total > 0 ? lines.slice(s - 1, e) : ["(empty manifest)"];
+			return {
+				found: true,
+				isManifest: true,
+				refId: "manifest",
+				text: `[L2 Manifest | ${total} entries (showing ${Math.min(s, total)}-${e})]\n${slice.join("\n")}`,
+				pinned: false,
+				faultRecorded: false,
+			};
+		}
+
+		const ref = this.refs[trimmed];
+		if (!ref || !existsSync(ref.filePath)) {
+			return {
+				found: false,
+				isManifest: false,
+				refId: trimmed,
+				text: `Reference "${trimmed}" not found.`,
+				pinned: false,
+				faultRecorded: false,
+			};
+		}
+
+		const raw = readFileSync(ref.filePath, "utf8");
+		const allLines = raw.split("\n");
+		const total = allLines.length;
+		const s = Math.max(1, Math.floor(startLine ?? 1));
+		const e = Math.min(total, Math.floor(endLine ?? Math.min(total, s + 249)));
+		const body = allLines.slice(s - 1, e).join("\n");
+
+		// Cache-safe fault pinning: NEVER remove ref.toolCallId from foldedMap.
+		this.pinnedArtifacts.add(ref.artifactKey);
+		const faultRecorded = Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId);
+		if (faultRecorded) this.faultCount += 1;
+		this.updateManifestStatus(ref.refId, "pinned");
+		this.saveCheckpoint();
+
+		return {
+			found: true,
+			isManifest: false,
+			refId: trimmed,
+			text: `[Ref #${trimmed} | ${ref.toolName} ${ref.summaryTarget} | lines ${s}-${e} of ${total}]\n${body}`,
+			pinned: true,
+			faultRecorded,
+			artifactKey: ref.artifactKey,
+		};
+	}
+}
+
+// ---- Own-Cache LCP Meter (H_t = min(P_t, LCP_t)) ---- //
+
+export interface LcpMeasurement {
+	promptTokens: number;
+	lcpTokens: number;
+	hitRatio: number;
+	prefixBroken: boolean;
+}
+
+export class OwnCacheLcpMeter {
+	private prevSerialized: string[] = [];
+	private prevTokens: number[] = [];
+
+	public reset(): void {
+		this.prevSerialized = [];
+		this.prevTokens = [];
+	}
+
+	public measure(
+		messages: readonly PagingMessageLike[],
+		opts?: { charsPerToken?: number; headSnapshotCache?: boolean },
+	): LcpMeasurement {
+		const cpt = opts?.charsPerToken ?? 3.8;
+		const curSerialized = messages.map((m) => JSON.stringify({ role: m.role, toolCallId: m.toolCallId, content: m.content }));
+		const curTokens = messages.map((m) => estimateMessageTokens(m, cpt));
+		const promptTokens = curTokens.reduce((s, t) => s + t, 0);
+
+		if (this.prevSerialized.length === 0) {
+			this.prevSerialized = curSerialized;
+			this.prevTokens = curTokens;
+			return { promptTokens, lcpTokens: 0, hitRatio: 0, prefixBroken: false };
+		}
+
+		let matchCount = 0;
+		const limit = Math.min(this.prevSerialized.length, curSerialized.length);
+		while (matchCount < limit && this.prevSerialized[matchCount] === curSerialized[matchCount]) {
+			matchCount += 1;
+		}
+
+		const prefixBroken = matchCount < this.prevSerialized.length;
+		let lcpTokens = 0;
+		if (opts?.headSnapshotCache && prefixBroken) {
+			// Head-snapshot implicit cache: any mutation behind previous head busts dynamic transcript cache.
+			lcpTokens = 0;
+		} else {
+			for (let i = 0; i < matchCount; i++) lcpTokens += curTokens[i]!;
+		}
+		lcpTokens = Math.min(promptTokens, lcpTokens);
+		const hitRatio = promptTokens > 0 ? Math.round((lcpTokens / promptTokens) * 10000) / 10000 : 0;
+
+		this.prevSerialized = curSerialized;
+		this.prevTokens = curTokens;
+
+		return { promptTokens, lcpTokens, hitRatio, prefixBroken };
+	}
+}

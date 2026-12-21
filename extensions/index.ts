@@ -65,20 +65,34 @@ import {
 	shouldFoldOnColdCacheWritePremium,
 	shouldTriggerSkiRental,
 } from "./v3-mechanisms.ts";
+import {
+	applyHsaEmptyWrapper,
+	computeAdaptiveMinBatchTokens,
+	computeHotStartIndex,
+	evaluateBatchPagingGate,
+	OwnCacheLcpMeter,
+	VirtualPagingEngine,
+} from "./v4-paging.ts";
 
 export {
+	applyHsaEmptyWrapper,
 	buildStructuralStub,
+	computeAdaptiveMinBatchTokens,
 	computeEoqSoftBudget,
+	computeHotStartIndex,
 	enrichSummaryWithFolioL2,
 	estimateLandingTokens,
+	evaluateBatchPagingGate,
 	extractFolioL2Manifest,
 	hasNativeBranchEdits,
 	NativeSessionBridge,
+	OwnCacheLcpMeter,
 	reduceBulkyShellOutput,
 	shouldFoldOnColdCacheWritePremium,
 	shouldTriggerSkiRental,
 	STRUCTURAL_OUTLIER_CHARS,
 	STRUCTURAL_STUB_MIN_CHARS,
+	VirtualPagingEngine,
 };
 
 const EDIT_ENTRY_TYPE = "sawtooth-edit";
@@ -869,6 +883,14 @@ const SingleEditSchema = Type.Object({
 	),
 });
 
+const ReadRefParams = Type.Object({
+	id: Type.String({
+		description: 'Paged-out reference ID (e.g. "obs_001") or "manifest" to inspect the L2 event ledger.',
+	}),
+	startLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-indexed starting line (optional)." })),
+	endLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-indexed inclusive ending line (optional)." })),
+});
+
 const CompactContextParams = Type.Object({
 	replaces: Type.Optional(
 		Type.Array(Type.Integer({ minimum: 0 }), {
@@ -937,6 +959,9 @@ function supportsNativeSessionBridge(ctx: ExtensionContext, sessionDir: string):
 
 export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let manager: SawtoothBackend | null = null;
+	let pagingEngine: VirtualPagingEngine | null = null;
+	let pagingSessionDir: string | null = null;
+	const lcpMeter = new OwnCacheLcpMeter();
 	let stagedThisTurn = false;
 	let turnsOverSoftBudget = 0;
 	let graceUntilTurn: number | null = null;
@@ -962,6 +987,14 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let lastNudgeTurn: number | null = null;
 	let lastNudgeReason: "nudge" | "ski-rental" | "gate" | "voluntary" = "voluntary";
 	let lastFoldSummaryChars = 0;
+
+	function ensurePagingEngine(sessionDir: string): VirtualPagingEngine {
+		if (!pagingEngine || pagingSessionDir !== sessionDir) {
+			pagingEngine = new VirtualPagingEngine(sessionDir);
+			pagingSessionDir = sessionDir;
+		}
+		return pagingEngine;
+	}
 
 	function appendTelemetry(record: Record<string, unknown>): void {
 		if (!TELEMETRY_PATH) return;
@@ -1434,30 +1467,98 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	// ---- Post-15% Curation Gate (3-turn grace past 15%, or >=20% ceiling) --------------- //
 
-	// ---- Pre-Insertion Verified Deterministic Log Reduction (SoL-Pi EPR-lite) ---------- //
-	// Runs before bulky shell outputs (>= 4 KiB) ever enter the prompt -> 0 KV-cache busts.
+	// ---- Lossless On-Demand Paging Tool (v4 hybrid L3/L2 read_ref) -------------------- //
+	pi.registerTool({
+		name: "read_ref",
+		label: "Read Paged-Out Tool Output",
+		description:
+			'Retrieve paged-out raw tool output from disk at the conversation tail (100% cache-safe) and pin its artifact key. Pass id:"manifest" to inspect the L2 event ledger.',
+		parameters: ReadRefParams,
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const m = ensureManager(ctx);
+			const pe = ensurePagingEngine(m.sessionDir);
+			const res = pe.pageInAndPin(params.id, params.startLine, params.endLine);
+			appendTelemetry({
+				type: "paging_read_ref",
+				refId: res.refId,
+				found: res.found,
+				pinned: res.pinned,
+				faultRecorded: res.faultRecorded,
+				artifactKey: res.artifactKey ?? null,
+			});
+			return {
+				content: [{ type: "text", text: res.text }],
+				details: res,
+				...(res.found ? {} : { isError: true }),
+			};
+		},
+	});
+
+	// ---- Pre-Insertion HSA Empty-Result Hygiene + EPR-lite + L3 Paging Recorder -------- //
 	pi.on("tool_result", (event, ctx) => {
-		if (event.toolName !== "bash" && event.toolName !== "powershell") return;
-		if (!Array.isArray(event.content) || event.content.length === 0) return;
-		const textBlocks = event.content.filter(
-			(b): b is { type: "text"; text: string } =>
-				Boolean(b) && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string",
-		);
-		if (textBlocks.length === 0) return;
-		const rawText = textBlocks.map((b) => b.text).join("\n");
 		const m = ensureManager(ctx);
-		const receipt = reduceBulkyShellOutput(event.toolName, rawText, { archiveDir: m.sessionDir });
-		if (!receipt) return;
-		appendTelemetry({
-			type: "epr",
+		const pe = ensurePagingEngine(m.sessionDir);
+		const evAny = event as {
+			toolCallId?: string;
+			toolName: string;
+			input?: Record<string, unknown>;
+			content?: unknown;
+			isError?: boolean;
+			parentToolCallId?: string;
+		};
+
+		let currentContent: unknown = event.content;
+		let replacedContent: Array<{ type: "text"; text: string }> | undefined;
+
+		// 1. Pre-insertion EPR-lite for bulky shell logs (>= 4 KiB) before first prompt insertion
+		if ((event.toolName === "bash" || event.toolName === "powershell") && Array.isArray(event.content) && event.content.length > 0) {
+			const textBlocks = event.content.filter(
+				(b): b is { type: "text"; text: string } =>
+					Boolean(b) && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string",
+			);
+			if (textBlocks.length > 0) {
+				const rawText = textBlocks.map((b) => b.text).join("\n");
+				const receipt = reduceBulkyShellOutput(event.toolName, rawText, { archiveDir: m.sessionDir });
+				if (receipt) {
+					appendTelemetry({
+						type: "epr",
+						toolName: event.toolName,
+						rawBytes: receipt.rawBytes,
+						receiptBytes: receipt.receiptBytes,
+						rawLines: receipt.rawLines,
+						sha8: receipt.sha8,
+						archivePath: receipt.archivePath,
+					});
+					replacedContent = [{ type: "text" as const, text: receipt.receiptText }];
+					currentContent = replacedContent;
+				}
+			}
+		}
+
+		// 2. HSA empty-result envelope + L3 atomic archive + L2 manifest + fault-driven pinning
+		const recorded = pe.recordAndWrapToolResult({
+			toolCallId: typeof evAny.toolCallId === "string" && evAny.toolCallId ? evAny.toolCallId : `tc_${Date.now()}`,
 			toolName: event.toolName,
-			rawBytes: receipt.rawBytes,
-			receiptBytes: receipt.receiptBytes,
-			rawLines: receipt.rawLines,
-			sha8: receipt.sha8,
-			archivePath: receipt.archivePath,
+			input: evAny.input,
+			content: currentContent,
+			isError: evAny.isError,
+			parentToolCallId: evAny.parentToolCallId,
 		});
-		return { content: [{ type: "text" as const, text: receipt.receiptText }] };
+		if (recorded.didWrapHsa && recorded.wrappedContent) {
+			replacedContent = recorded.wrappedContent;
+			appendTelemetry({ type: "hsa_empty", toolName: event.toolName });
+		}
+		if (recorded.detectedFault) {
+			appendTelemetry({
+				type: "paging_fault",
+				toolName: event.toolName,
+				artifactKey: recorded.pinnedArtifactKey ?? null,
+			});
+		}
+
+		if (replacedContent) {
+			return { content: replacedContent };
+		}
 	});
 
 	pi.on("tool_call", (event, ctx) => {
@@ -1551,6 +1652,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (event, ctx) => {
 		manager = null;
+		pagingEngine = null;
+		pagingSessionDir = null;
+		lcpMeter.reset();
 		resetGateState();
 		// Always attempt the persisted-state load: a fresh process continuing a session
 		// fires reason "startup" (not "resume"/"reload"), and skipping the disk load there
@@ -1564,7 +1668,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", () => {
 		if (manager && !isNativeBridge(manager)) manager.saveState();
+		if (pagingEngine) pagingEngine.saveCheckpoint();
 		manager = null;
+		pagingEngine = null;
+		pagingSessionDir = null;
+		lcpMeter.reset();
 		resetGateState();
 	});
 
@@ -1620,11 +1728,52 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	pi.on("context", (event, ctx) => {
 		const m = ensureManager(ctx);
+		const pe = ensurePagingEngine(m.sessionDir);
+		const headSnapshotCache = useHeadSnapshotCache(ctx.model);
+		const cachePriceRatio = computeEffectiveCacheDiscount(ctx.model);
+		const cacheWriteMultiplier = computeCacheWriteRatio(ctx.model);
+		const remTurns = remainingCalls(m.meta);
+
+		const runPagingAndLcp = (msgs: AgentMessage[]): { messages: AgentMessage[]; changed: boolean } => {
+			const proj = pe.projectMessages(msgs as unknown as Array<AgentMessage & { toolCallId?: string; toolName?: string }>, {
+				contextWindow: m.meta.contextWindow ?? ctx.model?.contextWindow ?? 0,
+				cachePriceRatio,
+				cacheWriteMultiplier,
+				headSnapshotCache,
+				estimatedRemainingTurns: remTurns ?? undefined,
+			});
+			if (proj.didFlush) {
+				accumulatedExcessRentTokens = 0;
+				appendTelemetry({
+					type: "paging_flush",
+					turn: m.meta.turn,
+					reason: proj.gateDecision.reason,
+					foldedInBatch: proj.foldedInBatch,
+					reclaimedTokens: proj.reclaimedTokens,
+					coldTokensB: proj.gateDecision.coldTokensB,
+					suffixTokensS: proj.gateDecision.suffixTokensS,
+					expectedSavings: Math.round(proj.gateDecision.expectedSavings),
+					recomputePenalty: Math.round(proj.gateDecision.recomputePenalty),
+				});
+			}
+			const lcp = lcpMeter.measure(proj.messages, { headSnapshotCache });
+			appendTelemetry({
+				type: "lcp",
+				turn: m.meta.turn,
+				promptTokens: lcp.promptTokens,
+				lcpTokens: lcp.lcpTokens,
+				hitRatio: lcp.hitRatio,
+				prefixBroken: lcp.prefixBroken,
+			});
+			return { messages: proj.messages as unknown as AgentMessage[], changed: proj.didModify };
+		};
+
 		if (isNativeBridge(m)) {
-			// In v2 native mode, SessionManager.buildSessionProjection() already owns
-			// all committed context_edit and compaction entries natively.
+			// In v2 native mode, SessionManager.buildSessionProjection() owns committed context_edit
+			// and compaction entries; v4 hybrid applies monotonic L3 tool-output paging on top.
 			m.syncFromSession(ctx.sessionManager, ctx.model);
-			return;
+			const res = runPagingAndLcp(event.messages);
+			return res.changed ? { messages: res.messages } : undefined;
 		}
 		const editCheck = m.detectAndApplyEdits(ctx.model);
 		if (editCheck.applied) {
@@ -1637,7 +1786,8 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		m.syncWithSourceMessages(event.messages);
 		m.flushNotes();
 		m.saveState();
-		return { messages: m.getActiveMessages(ctx.model) };
+		const res = runPagingAndLcp(m.getActiveMessages(ctx.model));
+		return { messages: res.messages };
 	});
 
 	pi.on("turn_end", (event, ctx) => {
