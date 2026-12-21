@@ -27,16 +27,18 @@ On modern 1M-token models, prompt caching makes cached history ~10–20× cheape
 
 ## Cost & Average Turns Comparison
 
-Measured on **real Google Gemini billing** (`gemini-4-neon`, 22-milestone persistent coding sessions, 100% black-box test & rule pass rate across all arms):
+Measured on **real Google Gemini billing** (`gemini-4-neon`, 22-milestone persistent coding sessions, 100% black-box test & rule pass rate across all arms). This table is the **v2 shipped-baseline benchmark** (multi-block); see the v3/v4 updates below for later versions.
 
 | Strategy | Avg Cost / Session | vs No Compaction | Avg Turns | Extra Summarizer Bill | Peak Context | Cache Hit % |
 |---|---:|---:|---:|---:|---:|---:|
-| **pi-sawtooth** *(15% budget)* | **$4.32** | **−21.8%** *(cheapest)* | **93.8** | **$0.00** | **162k** | **94.3%** |
+| **pi-sawtooth v2** *(15% budget)* | **$4.32** | **−21.8%** *(cheapest)* | **93.8** | **$0.00** | **162k** | **94.3%** |
 | Built-in Compaction @ 20% *(`210k`, est.)* | ~$5.15 | −6.7% | ~94.5 | ~$0.24 *(1 call)* | ~212k | ~94.5% |
 | Built-in Compaction @ 15% *(`157k`, live)* | $5.28 | −4.3% *(wash)* | 102.0 *(+13t)* | $0.46 *(2 calls)* | 167k | 93.7% |
 | No Compaction *(default 1M behavior, live)* | $5.52 | baseline | 88.8 | $0.00 | 306k | 95.7% |
 | Sawtooth *(early prototype with warm nibbles)* | $7.76 | +40.6% *(worse)* | 89.0 | $0.00 | 145k | 74.4% |
 | Per-Turn Observation Masking *(live pilot)* | $13.36 | +142.0% *(worse)* | 120.0 *(+31t)* | $0.00 | 84k | 59.7% |
+
+**v4.2 same-day paired check** (`platform-evolution`, 1 block, both 22/22 solved): v4.2 `$3.667` / 72 turns / 1 fold vs v2 `$4.012` / 79 turns / 2 folds (**−8.6%**). Single-block result; not directly comparable to the multi-block v2 averages above.
 
 **Key takeaways on turns and cost:**
 - **8.2 fewer turns than Built-in Compaction @ 15%** (`93.8` vs `102.0` turns) and **~$0.97 cheaper per session** — no external summarizer bill and 38% fewer file re-reads.
