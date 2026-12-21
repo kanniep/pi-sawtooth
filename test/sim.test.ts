@@ -187,9 +187,9 @@ describe("KV-prefix cache physics (calibrated provider billing)", () => {
 });
 
 describe("Phase 0 hindcast validation against REAL provider invoices", () => {
-	it("reproduces billed context within tolerance on reconstructible native-v2 segments", () => {
-		const hs = runHindcastValidation(["01a27b13", "01a27c6b"]);
-		if (hs.length === 0) return; // session traces absent (fresh CI checkout) -> nothing to validate
+	it("reproduces billed context within tolerance on immutable native-v2 hindcast fixture", () => {
+		const hs = runHindcastValidation(["test/fixtures/hindcast-native-v2.jsonl"]);
+		assert.equal(hs.length, 1, "committed hindcast fixture must always load and run in CI");
 		for (const h of hs) {
 			assert.ok(h.calls > 0, `${h.sessionId}: expected scored calls`);
 			assert.ok(h.ctxMapePct < 15, `${h.sessionId}: ctx MAPE ${h.ctxMapePct}% must be < 15%`);

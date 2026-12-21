@@ -12,7 +12,7 @@
  *   bun scripts/ab/runner.ts --arms baseline-none,sawtooth --seeds 3
  *   bun scripts/ab/runner.ts --fork <sid8> --seeds 2   # real-prefix matched blocks
  */
-import { spawn } from "node:child_process";
+import { execSync, spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -32,6 +32,24 @@ export interface RunnerOpts {
 	shuffleSeed: number; dryRun: boolean; fork?: string; piBin: string; timeoutSec: number;
 	keep: boolean; out: string; runsDir: string; rootDir: string; summaryRatio?: number; softBudget?: number;
 	milestoneGapSec?: number; gapEvery?: number; concurrency?: number;
+	shippedExt?: string;
+}
+
+let cachedGitSha: string | undefined;
+function getGitSha(rootDir: string): string | undefined {
+	if (cachedGitSha !== undefined) return cachedGitSha;
+	try { cachedGitSha = execSync("git rev-parse --short HEAD", { cwd: rootDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+	catch { cachedGitSha = ""; }
+	return cachedGitSha || undefined;
+}
+
+function resolveArmExt(arm: ArmName, opts: RunnerOpts): string | null {
+	if (arm === "sawtooth-shipped") {
+		const custom = opts.shippedExt ?? process.env.PI_AB_SHIPPED_EXT;
+		if (custom) return custom;
+	}
+	const rel = ARMS[arm].extensionRelPath;
+	return rel ? join(opts.rootDir, rel) : null;
 }
 
 interface Block { blockId: string; task: TaskDef; seed: number; order: ArmName[] }
@@ -109,9 +127,9 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 	mkdirSync(blockDir, { recursive: true });
 	const rawFile = join(blockDir, arm + ".jsonl");
 	writeFileSync(rawFile, "");
-	const sessionStore = join(opts.runsDir, "sessions");
+	const sessionStore = join(blockDir, arm + "-session");
 	mkdirSync(sessionStore, { recursive: true });
-	const armExt = def.extensionRelPath ? join(opts.rootDir, def.extensionRelPath) : null;
+	const armExt = resolveArmExt(arm, opts);
 	const sid = (block.blockId + "-" + arm).replace(/[^A-Za-z0-9._-]/g, "-");
 	const args = ["-ne", "-nc", "-ns", "-np", "-p", "--no-themes", "--no-mcp", "-a",
 		"-e", "builtin:codemode",
@@ -142,8 +160,9 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 	const chk = timedOut ? { success: false, detail: "timeout/kill (code " + code + ")" } : block.task.check(taskDir);
 	const result = aggregateEvents(events, {
 		taskId: block.task.id, seed: block.seed, arm, blockId: block.blockId, orderIdx,
-		model: opts.model, thinking: opts.thinking, startedAt, rawEventsFile: rawFile,
+		model: opts.model, thinking: opts.thinking, startedAt, endedAt: Date.now(), rawEventsFile: rawFile,
 		success: chk.success, successDetail: chk.detail + (stderr ? " | stderr:" + stderr.slice(-200) : ""),
+		timedOut, taskDir, gitSha: getGitSha(opts.rootDir),
 	});
 	if (!opts.keep) rmSync(taskDir, { recursive: true, force: true });
 	return result;
@@ -151,16 +170,15 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 
 async function runLiveRpcBlockArm(block: Block, arm: ArmName, orderIdx: number, opts: RunnerOpts): Promise<RunResult> {
 	const milestones = block.task.milestones ?? [];
-	const def = ARMS[arm];
 	const taskDir = mkdtempSync(join(tmpdir(), "ab-rpc-"));
 	block.task.setup(taskDir);
 	const blockDir = join(opts.runsDir, block.blockId.replace(/[^A-Za-z0-9._-]/g, "-"));
 	mkdirSync(blockDir, { recursive: true });
 	const rawFile = join(blockDir, arm + ".jsonl");
 	writeFileSync(rawFile, "");
-	const sessionStore = join(opts.runsDir, "sessions");
+	const sessionStore = join(blockDir, arm + "-session");
 	mkdirSync(sessionStore, { recursive: true });
-	const armExt = def.extensionRelPath ? join(opts.rootDir, def.extensionRelPath) : null;
+	const armExt = resolveArmExt(arm, opts);
 
 	const args = [
 		"-ne", "-nc", "-ns", "-np", "--no-themes", "--no-mcp",
@@ -400,8 +418,9 @@ async function runLiveRpcBlockArm(block: Block, arm: ArmName, orderIdx: number, 
 
 	const result = aggregateEvents(events, {
 		taskId: block.task.id, seed: block.seed, arm, blockId: block.blockId, orderIdx,
-		model: opts.model, thinking: opts.thinking, startedAt, rawEventsFile: rawFile,
+		model: opts.model, thinking: opts.thinking, startedAt, endedAt: Date.now(), rawEventsFile: rawFile,
 		success, successDetail: detail + (stderr ? " | stderr:" + stderr.slice(-200) : ""),
+		timedOut, taskDir, gitSha: getGitSha(opts.rootDir),
 		milestonesPassed, milestonesTotal, standingRulesPassed, standingRulesTotal,
 	});
 	if (!opts.keep) rmSync(taskDir, { recursive: true, force: true });
@@ -484,6 +503,7 @@ function parseArgs(argv: string[]): RunnerOpts {
 		milestoneGapSec: has("--milestone-gap-sec") ? Number(get("--milestone-gap-sec", "0")) : 0,
 		gapEvery: has("--gap-every") ? Number(get("--gap-every", "4")) : 4,
 		concurrency: Math.max(1, Number(get("--concurrency", "1"))),
+		shippedExt: has("--shipped-ext") ? get("--shipped-ext", "") : process.env.PI_AB_SHIPPED_EXT,
 	};
 }
 

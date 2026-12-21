@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { aggregateEvents, createJsonlSplitter, createRng, promptTokens, shuffled, type RunResult, type Usage } from "../scripts/ab/protocol.ts";
 import { maskToolResults } from "../scripts/ab/arms/masking-only.ts";
-import { analyze, exactSignFlipPOneSided } from "../scripts/ab/analyze.ts";
+import { analyze, exactSignFlipPOneSided, pairedScoreDiffCi95, unbiasedPassAtK, unbiasedPassPowK } from "../scripts/ab/analyze.ts";
 import { runExperiment } from "../scripts/ab/runner.ts";
 import { TASKS } from "../scripts/ab/tasks.ts";
 
@@ -123,6 +123,57 @@ describe("A/B paired analysis", () => {
 		const r = aggregateEvents(evs, { taskId: "t", seed: 0, arm: "sawtooth", blockId: "t#0", orderIdx: 0, model: "m", thinking: "off", startedAt: 0, rawEventsFile: null, success: true, successDetail: "ok" });
 		assert.equal(r.compactCalls, 1, "rejected compact_context call must not inflate compactCalls");
 		assert.equal(r.recallCalls, 1);
+	});
+	it("implements MEASUREMENT.md P0 stats: null $/solved at 0 solves, paired-t CI for N<15, Newcombe non-inferiority, Holm, unbiased pass@k/pass^k, MDE, !isError reReads", () => {
+		// 0-solve arm must report costPerSolvedUsd === null (never cost / 1)
+		const zeroSolve = analyze([
+			mkResult("baseline-none", "t#0", 5.0, true),
+			mkResult("summary-only", "t#0", 4.0, false),
+		]);
+		const sumArm = zeroSolve.arms.find((a) => a.arm === "summary-only")!;
+		assert.equal(sumArm.costPerSolvedUsd, null);
+		assert.equal(sumArm.passPowK, 0);
+
+		// Unbiased pass@k & pass^k
+		assert.equal(unbiasedPassAtK(5, 3, 2), 0.9);
+		assert.equal(unbiasedPassPowK(5, 3, 2), 0.3);
+		assert.equal(unbiasedPassPowK(5, 5, 5), 1);
+
+		// Newcombe paired score CI: at N=5 with 5/5 vs 5/5, lower bound is ~-43.5pp (not formally non-inferior to -2pp!)
+		const [sLo, sHi] = pairedScoreDiffCi95(5, 0, 0, 0);
+		assert.ok(sLo < -0.4 && sLo > -0.46, "expected ~-43.5pp lower bound, got " + sLo);
+		assert.ok(sHi > 0.4 && sHi < 0.46);
+
+		// Small-N paired-t CI + Holm correction + MDE
+		const rs: RunResult[] = [];
+		const dSaw = [-1.1, -1.0, -0.7, -1.05, -2.14];
+		const dSum = [-0.4, -0.3, 0.2, -0.5, -0.1];
+		for (let i = 0; i < 5; i++) {
+			rs.push(mkResult("baseline-none", "t#" + i, 5.5, true));
+			rs.push(mkResult("sawtooth", "t#" + i, 5.5 + dSaw[i]!, true));
+			rs.push(mkResult("summary-only", "t#" + i, 5.5 + dSum[i]!, true));
+		}
+		const rep = analyze(rs, { marginPp: 2 });
+		const cSaw = rep.comparisons.find((c) => c.arm === "sawtooth")!;
+		assert.equal(cSaw.ciMethod, "paired-t");
+		assert.equal(cSaw.formalNonInferior, false, "N=5 cannot prove formal -2pp non-inferiority");
+		assert.equal(cSaw.zeroRegression, true);
+		assert.equal(cSaw.pOneSided, 0.0313);
+		assert.equal(cSaw.pHolm, 0.0626, "Holm adjusts smallest p by m=2");
+		assert.ok(cSaw.mde80Pct !== null && cSaw.mde80Pct > 10 && cSaw.mde80Pct < 20);
+
+		// reReadCalls must ignore failed reads and normalize taskDir prefixes; tokenTurnArea & wallMs must populate
+		const evs = [
+			{ type: "tool_execution_start", toolCallId: "r1", toolName: "read", args: { path: "/tmp/task/src/a.js", offset: 1 } },
+			{ type: "tool_execution_end", toolCallId: "r1", toolName: "read", isError: false },
+			{ type: "tool_execution_start", toolCallId: "r2", toolName: "read", args: { path: "./src/a.js", offset: 1 } },
+			{ type: "tool_execution_end", toolCallId: "r2", toolName: "read", isError: true },
+			{ type: "tool_execution_start", toolCallId: "r3", toolName: "read", args: { path: "src/a.js", offset: 1 } },
+			{ type: "tool_execution_end", toolCallId: "r3", toolName: "read", isError: false },
+		];
+		const r = aggregateEvents(evs, { taskId: "t", seed: 0, arm: "sawtooth", blockId: "t#0", orderIdx: 0, model: "m", thinking: "off", startedAt: 1000, endedAt: 5000, taskDir: "/tmp/task", rawEventsFile: null, success: true, successDetail: "ok" });
+		assert.equal(r.reReadCalls, 1, "only the second successful read of normalized src/a.js#1 counts");
+		assert.equal(r.wallMs, 4000, "wallMs must honor meta.endedAt when events lack timestamps");
 	});
 });
 
