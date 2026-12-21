@@ -4,10 +4,11 @@
  */
 
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import { coalesceConsecutiveUserMessages, sha256, TranscriptManager } from "../extensions/transcript.ts";
@@ -357,6 +358,180 @@ describe("TranscriptManager (append-only JSONL + range replacement)", () => {
 		appendFileSync(mgr.transcriptPath, `${JSON.stringify({ replaces: [3, 3], content: "rendered" })}\n`);
 		assert.equal(resumed.detectAndApplyEdits().changed, true);
 		assert.deepEqual((resumed.getActiveMessages()[2] as ToolResultMessage).content, [{ type: "text", text: "rendered" }]);
+	});
+
+	describe("image binding lifetime", () => {
+		const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
+		const path = "preview.png";
+		const block = { type: "image", path };
+		const row = { id: 0, role: "user", content: [block] };
+		const drop = { id: 1, replaces: [0, 0], content: "summary" };
+		const line = (entry: unknown) => JSON.stringify(entry) + "\n";
+		const pngImage = { type: "image", mimeType: "image/png", data: TINY_PNG.toString("base64") };
+
+		function setup(t: TestContext) {
+			const cwd = makeTempDir();
+			t.after(() => rmSync(cwd, { recursive: true, force: true }));
+			const sessionDir = join(cwd, "session");
+			const file = join(cwd, path);
+			writeFileSync(file, TINY_PNG);
+			const mgr = new TranscriptManager({ sessionDir, cwd });
+			mgr.resetFromMessages([]);
+			const resume = () => {
+				const other = new TranscriptManager({ sessionDir, cwd });
+				assert.equal(other.loadExistingState(), true);
+				return other;
+			};
+			return { mgr, file, transcript: mgr.transcriptPath, resume, sessionDir };
+		}
+
+		it("rejects a failed transcript publish without activating the staged edit or consuming its id", (t) => {
+			const { mgr, file, transcript } = setup(t);
+			const original = structuredClone(mgr.meta);
+			const rename = fs.renameSync;
+			const publication = t.mock.method(fs, "renameSync", (from: string, to: string) => {
+				if (to === transcript) throw new Error("failed publish");
+				rename(from, to);
+			});
+			syncBuiltinESMExports();
+			try {
+				appendFileSync(transcript, line(row));
+				assert.match(mgr.detectAndApplyEdits().errorNote!, /failed publish/);
+			} finally {
+				publication.mock.restore();
+				syncBuiltinESMExports();
+			}
+			assert.deepEqual(mgr.meta, original);
+			assert.deepEqual(mgr.getActiveMessages(), []);
+			assert.equal(readFileSync(transcript, "utf8"), "");
+			writeFileSync(file, gif);
+			appendFileSync(transcript, line(row));
+			assert.equal(mgr.detectAndApplyEdits().changed, true);
+			assert.equal(mgr.getActiveEntries()[0]!.id, 0);
+			assert.deepEqual((mgr.getActiveMessages()[0] as UserMessage).content, [
+				{ type: "image", mimeType: "image/gif", data: gif.toString("base64") },
+			]);
+		});
+
+		it("preserves retained attachments on rewrite but captures a new path on the same block", (t) => {
+			const { mgr, file, transcript, resume } = setup(t);
+			appendFileSync(transcript, line(row));
+			assert.equal(mgr.detectAndApplyEdits().changed, true);
+			const pinned = JSON.parse(readFileSync(transcript, "utf8"));
+			rmSync(file);
+			writeFileSync(transcript, " " + line(pinned) + line({ role: "user", content: "other" }));
+			assert.equal(mgr.detectAndApplyEdits().applied?.mode, "rewrite");
+			assert.deepEqual((resume().getActiveEntries()[0]!.message as UserMessage).content, [pngImage]);
+			pinned.content[0].path = "another.gif";
+			writeFileSync(join(mgr.sessionDir, "..", "another.gif"), gif);
+			writeFileSync(transcript, line(pinned));
+			assert.equal(mgr.detectAndApplyEdits().applied?.mode, "rewrite");
+			assert.deepEqual((resume().getActiveMessages()[0] as UserMessage).content, [
+				{ type: "image", mimeType: "image/gif", data: gif.toString("base64") },
+			]);
+		});
+
+		it("recovers the committed attachment even before saveState or after a stale state save", (t) => {
+			const { mgr, file, transcript, resume } = setup(t);
+			const stale = resume();
+			appendFileSync(transcript, line(row));
+			assert.equal(mgr.detectAndApplyEdits().changed, true);
+			writeFileSync(file, gif);
+			assert.deepEqual((resume().getActiveMessages()[0] as UserMessage).content, [pngImage]);
+			mgr.saveState();
+			stale.saveState();
+			rmSync(file);
+			assert.deepEqual((resume().getActiveMessages()[0] as UserMessage).content, [pngImage]);
+		});
+
+		it("treats a copied line as a new capture and still rejects a missing source", (t) => {
+			const { mgr, transcript, file } = setup(t);
+			appendFileSync(transcript, line(row));
+			assert.equal(mgr.detectAndApplyEdits().changed, true);
+			const pinned = readFileSync(transcript, "utf8");
+			rmSync(file);
+			appendFileSync(transcript, pinned);
+			assert.match(mgr.detectAndApplyEdits().errorNote!, /image not found/);
+			assert.deepEqual((mgr.getActiveMessages()[0] as UserMessage).content, [pngImage]);
+		});
+
+		it("keeps the original attachment through a rewrite that hides it and a later undo", (t) => {
+			const { mgr, file, transcript, resume } = setup(t);
+			appendFileSync(transcript, line(row));
+			assert.equal(mgr.detectAndApplyEdits().changed, true);
+			const pinned = readFileSync(transcript, "utf8");
+			rmSync(file);
+			writeFileSync(transcript, " " + pinned + line(drop));
+			assert.equal(mgr.detectAndApplyEdits().applied?.mode, "rewrite");
+			mgr.saveState();
+			const resumed = resume();
+			writeFileSync(transcript, pinned);
+			assert.equal(resumed.detectAndApplyEdits().applied?.mode, "rewrite");
+			assert.deepEqual((resumed.getActiveMessages()[0] as UserMessage).content, [pngImage]);
+		});
+
+		it("does not attach a later file when an old hidden path without saved bytes is uncovered", (t) => {
+			const { file, transcript, resume } = setup(t);
+			writeFileSync(transcript, line(row) + line(drop));
+			const restored = resume();
+			assert.equal((restored.getActiveMessages()[0] as UserMessage).content, "summary");
+			writeFileSync(file, gif);
+			const first = readFileSync(transcript, "utf8").split("\n")[0]!;
+			writeFileSync(transcript, first + "\n");
+			assert.equal(restored.detectAndApplyEdits().changed, true);
+			assert.match(String((restored.getActiveMessages()[0] as UserMessage).content), /image unavailable/);
+		});
+
+		it("does not reuse a previous binding when a different record reuses an id and path", (t) => {
+			const { mgr, file, transcript } = setup(t);
+			appendFileSync(transcript, line(row));
+			assert.equal(mgr.detectAndApplyEdits().changed, true);
+			writeFileSync(file, gif);
+			writeFileSync(transcript, line({ ...row, content: ["different attachment", block] }));
+			assert.equal(mgr.detectAndApplyEdits().applied?.mode, "rewrite");
+			assert.deepEqual((mgr.getActiveMessages()[0] as UserMessage).content, [
+				{ type: "text", text: "different attachment" },
+				{ type: "image", mimeType: "image/gif", data: gif.toString("base64") },
+			]);
+		});
+
+		it("pins baseline images before taking the last-good snapshot, without mutating the input", (t) => {
+			const { mgr, file } = setup(t);
+			const user = { role: "user", content: [{ ...block }], timestamp: 1000 } as unknown as UserMessage;
+			mgr.resetFromMessages([user]);
+			assert.deepEqual(user.content, [block]);
+			assert.deepEqual((mgr.getActiveMessages()[0] as UserMessage).content, [pngImage]);
+			rmSync(file);
+			assert.ok(mgr.revertToLastGood("test"));
+			assert.deepEqual((mgr.getActiveMessages()[0] as UserMessage).content, [pngImage]);
+		});
+
+		it("keeps legacy image bindings when reverting to a path-only checkpoint", (t) => {
+			const { transcript, sessionDir, resume, file } = setup(t);
+			const snap = join(sessionDir, ".state", "last_good.json");
+			const checkpoint = { records: [{ ...row, kind: "message" }], sidecars: {}, nextEntryId: 1 };
+			writeFileSync(transcript, line(row));
+			writeFileSync(snap, line(checkpoint));
+			const mgr = resume();
+			rmSync(file);
+			appendFileSync(transcript, line(drop));
+			assert.equal(mgr.detectAndApplyEdits().changed, true);
+			assert.ok(mgr.revertToLastGood("test"));
+			assert.deepEqual((mgr.getActiveMessages()[0] as UserMessage).content, [pngImage]);
+		});
+
+		it("keeps readable legacy images when the snapshot directory cannot be created", (t) => {
+			const { transcript, sessionDir, resume, file } = setup(t);
+			const cache = join(sessionDir, ".state", "images");
+			writeFileSync(cache, "not a directory");
+			writeFileSync(transcript, line(row));
+			const mgr = resume();
+			assert.deepEqual((mgr.getActiveMessages()[0] as UserMessage).content, [pngImage]);
+			rmSync(cache);
+			assert.deepEqual((mgr.getActiveMessages()[0] as UserMessage).content, [pngImage]);
+			rmSync(file);
+			assert.deepEqual((resume().getActiveMessages()[0] as UserMessage).content, [pngImage]);
+		});
 	});
 
 	it("attaches meter trailer directly onto last toolResult on tool turns and skips excludeFromContext bashExecution", () => {

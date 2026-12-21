@@ -48,9 +48,9 @@ pi --no-freehand   # start in normal Pi mode
 
 ### Local images
 
-When Freehand accepts an image by path, it saves a copy in `.state/images/` next to `transcript.jsonl`. You can then delete or overwrite the original. To show an updated image, append a new entry with the same path.
+When Freehand accepts an image by path, it saves a copy in the session’s `.state/images/` directory. The image block in `transcript.jsonl` includes a `snapshot` reference, not the image bytes. Keep this reference when editing other text. To show an updated image, append a new entry with the same path.
 
-Pruning an image removes it from model context, not from disk. Copies stay with the session so resume and revert can restore them. Delete the Freehand session directory to remove its copies. If an older attachment is unavailable, Freehand shows a text placeholder instead of discarding your edits.
+Pruning an image removes it from model context, not from disk. Copies stay with the session so resume and revert can restore them. Delete the Freehand session directory to remove its copies. Freehand never opens a pruned image. If a legacy image was already hidden before Freehand could save a copy, undoing the patch shows a placeholder. It does not attach a newer file from the same path.
 
 ## Config
 

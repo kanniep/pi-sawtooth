@@ -2,8 +2,8 @@
  * Append-only JSONL editable transcript manager for pi-freehand.
  */
 
-import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
@@ -75,20 +75,19 @@ export interface EditCheckResult {
 	errorNote?: string;
 }
 
-// Bind a path to its bytes per log entry. A later entry may reuse the same filename.
-// A null binding marks a legacy image that was already missing on first replay.
-type ImageRefs = Record<string, string | null>;
-type LoadImage = (path: string) => ImageContent | TextContent;
-
-interface ImageEdit {
-	refs: ImageRefs;
-	pending: Map<string, Buffer>;
+// Store the binding on the attachment itself. A rewrite can reuse both a record id
+// and a filename for a new attachment. A null digest never follows a reused path.
+interface ImageSnapshot {
+	path: string;
+	digest: string | null;
+	retry?: boolean;
 }
+
+type LoadImage = (path: string, snapshot?: ImageSnapshot) => ImageContent | TextContent;
 
 interface PersistedState {
 	meta: FreehandMeta;
 	sidecars: Record<number, StoredSidecar>;
-	imageRefs?: ImageRefs;
 	absorbedKeys: string[];
 	sourceFirstKey: string | null;
 }
@@ -96,7 +95,6 @@ interface PersistedState {
 interface LastGoodSnapshot {
 	records: TranscriptLogRecord[];
 	sidecars: Record<number, StoredSidecar>;
-	imageRefs?: ImageRefs;
 	nextEntryId: number;
 }
 
@@ -114,9 +112,14 @@ export function sha256(data: Buffer | string): string {
 }
 
 function atomicWrite(filePath: string, content: string | Buffer): void {
-	const tmp = `${filePath}.${process.pid}.${Math.random().toString(16).slice(2, 8)}.tmp`;
-	writeFileSync(tmp, content, typeof content === "string" ? "utf8" : { mode: 0o600 });
-	renameSync(tmp, filePath);
+	const tmp = `${filePath}.${randomUUID()}.tmp`;
+	try {
+		writeFileSync(tmp, content, { flag: "wx", mode: 0o600 });
+		renameSync(tmp, filePath);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "EEXIST") rmSync(tmp, { force: true });
+		throw err;
+	}
 }
 
 function isObj(v: unknown): v is Record<string, unknown> {
@@ -154,7 +157,12 @@ export function detectImageMime(buf: Buffer): string | null {
 	return null;
 }
 
-function readImageFile(file: string, maxBytes: number): { bytes: Buffer; mimeType: string } {
+interface ImageFile {
+	bytes: Buffer;
+	mimeType: string;
+}
+
+function readImageFile(file: string, maxBytes: number): ImageFile {
 	const stat = statSync(file, { throwIfNoEntry: false });
 	if (!stat) throw new Error(`image not found: ${file}`);
 	if (!stat.isFile()) throw new Error(`not an image file: ${file}`);
@@ -171,8 +179,25 @@ function parseDataUrl(url: string): { mimeType: string; data: string } | null {
 	return match ? { mimeType: match[1]!, data: match[2]!.replace(/\s+/g, "") } : null;
 }
 
+function isImageBlock(item: unknown): item is Record<string, unknown> & { type: "image" | "input_image" | "image_url" } {
+	return isObj(item) && (item.type === "image" || item.type === "input_image" || item.type === "image_url");
+}
+
+function imagePath(part: Record<string, unknown>): string | undefined {
+	return typeof part.path === "string" && part.path.trim() ? part.path.trim().replace(/^@/, "") : undefined;
+}
+
+function snapshotFor(part: Record<string, unknown>, path: string): ImageSnapshot | undefined {
+	const snapshot = part.snapshot;
+	if (!isObj(snapshot) || snapshot.path !== path) return undefined;
+	const { digest } = snapshot;
+	if (digest !== null && (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) return undefined;
+	return { path, digest, retry: snapshot.retry === true };
+}
+
 function normalizeImageBlock(part: Record<string, unknown>, loadImage: LoadImage): ImageContent | TextContent {
-	if (typeof part.path === "string" && part.path.trim()) return loadImage(part.path.trim().replace(/^@/, ""));
+	const path = imagePath(part);
+	if (path !== undefined) return loadImage(path, snapshotFor(part, path));
 
 	const src = isObj(part.source) ? part.source : part;
 	if (typeof src.data === "string" && src.data.length > 0) {
@@ -207,7 +232,7 @@ function normalizeTextOrImage(raw: unknown, requireArray: boolean, loadImage: Lo
 		if (typeof item === "string") {
 			blocks.push({ type: "text", text: item });
 		} else if (isObj(item)) {
-			if (item.type === "image" || item.type === "input_image" || item.type === "image_url") {
+			if (isImageBlock(item)) {
 				blocks.push(normalizeImageBlock(item, loadImage));
 			} else if (typeof item.text === "string" && (!item.type || item.type === "text" || item.type === "input_text" || item.type === "output_text")) {
 				blocks.push({ type: "text", text: item.text, ...(typeof item.textSignature === "string" ? { textSignature: item.textSignature } : {}) });
@@ -518,7 +543,6 @@ export class TranscriptManager {
 	private readonly statePath: string;
 	private readonly lastGoodPath: string;
 	private readonly imageDir: string;
-	private imageRefs: ImageRefs = {};
 	private onImageUnavailable?: () => void;
 	private cwd: string;
 	private imageMaxBytes: number;
@@ -565,7 +589,6 @@ export class TranscriptManager {
 			const state = JSON.parse(readFileSync(this.statePath, "utf8")) as Partial<PersistedState>;
 			if (state.meta) this.meta = { ...this.meta, ...state.meta };
 			this.sidecars = state.sidecars ?? {};
-			this.imageRefs = state.imageRefs ?? {};
 			this.absorbedKeys = new Set(state.absorbedKeys ?? []);
 			this.sourceFirstKey = state.sourceFirstKey ?? null;
 		} catch {
@@ -579,18 +602,41 @@ export class TranscriptManager {
 			this.savedPrefixSha = sha256(raw);
 			const maxId = this.records.reduce((a, r) => Math.max(a, r.id), -1);
 			if (this.meta.nextEntryId <= maxId) this.meta.nextEntryId = maxId + 1;
+			const upgraded = this.pinImages(this.records);
 			this.materialize(this.records, activeModel);
+			if (upgraded) {
+				// Migration is optional. A read-only directory does not mean corrupt history.
+				try {
+					this.rewriteDisk();
+					this.upgradeLastGoodImages(raw);
+				} catch {
+					this.queueNote("[m] could not persist image references on resume");
+				}
+			}
 			return true;
 		} catch {
 			return this.revertToLastGood("corrupted transcript.jsonl on resume", activeModel) !== null;
 		}
 	}
 
+	private upgradeLastGoodImages(previous: Buffer): void {
+		if (!existsSync(this.lastGoodPath)) return;
+		const snap = JSON.parse(readFileSync(this.lastGoodPath, "utf8")) as LastGoodSnapshot;
+		// The current transcript may include edits that the provider has not accepted.
+		// Upgrade only matching original records, never replace the checkpoint wholesale.
+		const upgraded = new Map<string, TranscriptLogRecord>();
+		for (const [i, before] of this.parseBuffer(previous).entries()) {
+			const key = serializeRecord(before);
+			if (key !== serializeRecord(this.records[i]!)) upgraded.set(key, this.records[i]!);
+		}
+		snap.records = snap.records.map((record) => upgraded.get(serializeRecord(record)) ?? record);
+		atomicWrite(this.lastGoodPath, `${JSON.stringify(snap)}\n`);
+	}
+
 	public saveState(): void {
 		const state: PersistedState = {
 			meta: this.meta,
 			sidecars: this.sidecars,
-			imageRefs: this.imageRefs,
 			absorbedKeys: Array.from(this.absorbedKeys),
 			sourceFirstKey: this.sourceFirstKey,
 		};
@@ -602,7 +648,6 @@ export class TranscriptManager {
 		const snap: LastGoodSnapshot = {
 			records: this.records,
 			sidecars: this.sidecars,
-			imageRefs: this.imageRefs,
 			nextEntryId: this.meta.nextEntryId,
 		};
 		atomicWrite(this.lastGoodPath, `${JSON.stringify(snap)}\n`);
@@ -616,6 +661,7 @@ export class TranscriptManager {
 			if (markAbsorbed) this.absorbedKeys.add(getMessageIdentityKey(msg));
 			const id = this.meta.nextEntryId++;
 			const { record, sidecar } = decomposeMessage(id, msg);
+			this.pinImages([record]);
 			this.records.push(record);
 			this.sidecars[id] = sidecar;
 			appended.push(record);
@@ -676,7 +722,6 @@ export class TranscriptManager {
 	public resetFromMessages(sourceMessages: AgentMessage[]): void {
 		this.records = [];
 		this.sidecars = {};
-		this.imageRefs = {};
 		this.absorbedKeys.clear();
 		this.pendingNotes = [];
 		this.meta.nextEntryId = 0;
@@ -690,6 +735,7 @@ export class TranscriptManager {
 			if (isExcludedBash(msg)) continue;
 			const id = this.meta.nextEntryId++;
 			const { record, sidecar } = decomposeMessage(id, msg);
+			this.pinImages([record]);
 			this.records.push(record);
 			this.sidecars[id] = sidecar;
 		}
@@ -735,27 +781,11 @@ export class TranscriptManager {
 				nextId = Math.max(nextId, candidate.reduce((a, r) => Math.max(a, r.id), -1) + 1);
 			}
 
-			// An append can hide an earlier attachment, but an editor can still undo that patch.
-			const images: ImageEdit = { refs: appends ? { ...this.imageRefs } : {}, pending: new Map() };
-			const afterActive = this.materialize(candidate, activeModel, images);
+			const pending = new Map<string, ImageFile>();
+			const changedImages = this.pinImages(candidate, pending, appends);
+			const afterActive = this.materialize(candidate, activeModel, pending);
 			const pairingErr = validateToolPairing(afterActive);
 			if (pairingErr) throw new Error(pairingErr);
-
-			// Don't persist attachments from an edit that failed validation.
-			for (const [digest, bytes] of images.pending) this.saveImage(digest, bytes);
-			this.imageRefs = images.refs;
-			this.records = candidate;
-			this.meta.nextEntryId = nextId;
-			this.meta.editedPending = true;
-			this.meta.transcriptEdits += 1;
-
-			if (appends) {
-				truncateSync(this.transcriptPath, this.savedSize);
-				this.appendLines(appends.map(serializeRecord));
-			} else {
-				this.savedSize = fileBuf.length;
-				this.savedPrefixSha = sha256(fileBuf);
-			}
 
 			const b = measureTextAndImages(beforeActive);
 			const a = measureTextAndImages(afterActive.map((e) => e.message));
@@ -764,6 +794,24 @@ export class TranscriptManager {
 				tokensBefore && b.chars
 					? Math.round((Math.max(tokensBefore - b.images * IMAGE_TOKENS_EST, 0) * a.chars) / b.chars + a.images * IMAGE_TOKENS_EST)
 					: null;
+			// Write bytes first, then publish their references with the transcript. A stale
+			// saveState() cannot overwrite these bindings. Publish in-memory state last.
+			for (const [digest, image] of pending) this.saveImage(digest, image.bytes);
+			let committed = fileBuf;
+			if (appends) {
+				const prefix = fileBuf.subarray(0, this.savedSize);
+				const tail = appends.map(serializeRecord).join("\n") + "\n";
+				committed = Buffer.concat([prefix, Buffer.from(tail)]);
+			} else if (changedImages) {
+				committed = Buffer.from(candidate.map(serializeRecord).join("\n") + "\n");
+			}
+			if (committed !== fileBuf) atomicWrite(this.transcriptPath, committed);
+			this.savedSize = committed.length;
+			this.savedPrefixSha = sha256(committed);
+			this.records = candidate;
+			this.meta.nextEntryId = nextId;
+			this.meta.editedPending = true;
+			this.meta.transcriptEdits += 1;
 			this.meta.contextEstimate = tokensAfterEst;
 			this.meta.lastEditDeltaPercent =
 				tokensBefore && tokensAfterEst !== null && tokensBefore > 0
@@ -800,9 +848,9 @@ export class TranscriptManager {
 		if (!existsSync(this.lastGoodPath)) return null;
 		try {
 			const snap = JSON.parse(readFileSync(this.lastGoodPath, "utf8")) as LastGoodSnapshot;
+			this.pinImages(snap.records);
 			this.records = snap.records;
 			this.sidecars = snap.sidecars ?? {};
-			this.imageRefs = snap.imageRefs ?? {};
 			this.meta.nextEntryId = snap.nextEntryId;
 			this.meta.editedPending = false;
 			this.meta.contextEstimate = null;
@@ -875,29 +923,75 @@ export class TranscriptManager {
 		return { type: "text", text: `[Freehand: image unavailable: ${basename(path)}]` };
 	}
 
-	private loadImage(id: number, path: string, edit?: ImageEdit): ImageContent | TextContent {
-		const key = `${id}:${path}`;
-		const saved = this.imageRefs[key];
-		const refs = edit?.refs ?? this.imageRefs;
-		if (edit && saved !== undefined) refs[key] = saved;
-		if (saved === null) return this.unavailableImage(path);
+	private captureImage(path: string, pending?: Map<string, ImageFile>): ImageSnapshot {
+		let image: ImageFile;
 		try {
-			// Never substitute a newer working copy if the session's copy disappears.
-			if (saved !== undefined && !/^[a-f0-9]{64}$/.test(saved)) throw new Error("Invalid image reference");
-			const file = saved ? join(this.imageDir, saved) : resolve(this.cwd, path);
-			const { bytes, mimeType } = readImageFile(file, this.imageMaxBytes);
-			const digest = sha256(bytes);
-			if (saved && digest !== saved) throw new Error("Image snapshot changed");
-			if (saved === undefined) {
-				if (edit) edit.pending.set(digest, bytes);
-				else this.saveImage(digest, bytes); // Upgrade a path-only session on first replay.
-				refs[key] = digest;
-			}
-			return { type: "image", mimeType, data: bytes.toString("base64") };
+			image = readImageFile(resolve(this.cwd, path), this.imageMaxBytes);
 		} catch (err) {
-			// Reject bad new paths, but never lose a curated transcript over an old attachment.
-			if (edit && saved === undefined) throw err;
-			if (saved === undefined) refs[key] = null;
+			if (pending) throw err; // A bad path in a new edit must reject the edit.
+			return { path, digest: null };
+		}
+		const digest = sha256(image.bytes);
+		if (pending) {
+			pending.set(digest, image);
+		} else {
+			try {
+				this.saveImage(digest, image.bytes);
+			} catch {
+				// A legacy attachment may still be readable. Only retry with the same bytes.
+				return { path, digest, retry: true };
+			}
+		}
+		return { path, digest };
+	}
+
+	/** Bind new blocks only. A retained block carries its own binding through edits and undo. */
+	private pinImages(history: TranscriptLogRecord[], pending?: Map<string, ImageFile>, appends?: TranscriptLogRecord[] | null): boolean {
+		let changed = false;
+		let visible: Set<unknown> | undefined;
+		for (const record of appends ?? history) {
+			for (const field of record.kind === "patch" ? record.replacements : [record]) {
+				const content = field.content;
+				if (!Array.isArray(content) || !content.some(isImageBlock)) continue;
+				// Copy changed blocks rather than modifying the message owned by Pi.
+				field.content = content.map((part) => {
+					if (!isImageBlock(part)) return part;
+					const path = imagePath(part);
+					// Appended entries request a new capture, even if copied from an older line.
+					if (path === undefined || (!appends && snapshotFor(part, path))) return part;
+					visible ??= new Set(this.resolvePatches(history).map((e) => e.record.content));
+					// A path already hidden on first import has no known bytes. Don't open it
+					// now or silently attach a different file if the patch is later removed.
+					const hidden = !visible.has(content);
+					const snapshot = hidden ? { path, digest: null } : this.captureImage(path, pending);
+					changed = true;
+					return { ...part, snapshot };
+				});
+			}
+		}
+		return changed;
+	}
+
+	private loadImage(path: string, snapshot?: ImageSnapshot, pending?: Map<string, ImageFile>): ImageContent | TextContent {
+		if (!snapshot?.digest) return this.unavailableImage(path);
+		const { digest } = snapshot;
+		try {
+			let image = pending?.get(digest);
+			if (!image) {
+				const cached = join(this.imageDir, digest);
+				const retry = snapshot.retry && !existsSync(cached);
+				image = readImageFile(retry ? resolve(this.cwd, path) : cached, this.imageMaxBytes);
+				if (sha256(image.bytes) !== digest) return this.unavailableImage(path);
+				if (retry) {
+					try {
+						this.saveImage(digest, image.bytes);
+					} catch {
+						// Keep serving the verified original while the cache is unwritable.
+					}
+				}
+			}
+			return { type: "image", mimeType: image.mimeType, data: image.bytes.toString("base64") };
+		} catch {
 			return this.unavailableImage(path);
 		}
 	}
@@ -940,11 +1034,11 @@ export class TranscriptManager {
 		return active;
 	}
 
-	private materialize(records: TranscriptLogRecord[], activeModel?: Model<any>, edit?: ImageEdit): ActiveEntry[] {
-		return this.resolvePatches(records, edit !== undefined).map(({ record, sidecar }) => ({
+	private materialize(records: TranscriptLogRecord[], activeModel?: Model<any>, pending?: Map<string, ImageFile>): ActiveEntry[] {
+		return this.resolvePatches(records, pending !== undefined).map(({ record, sidecar }) => ({
 			id: record.id,
 			record,
-			message: rehydrateMessage(record, sidecar, activeModel, (path) => this.loadImage(record.id, path, edit)),
+			message: rehydrateMessage(record, sidecar, activeModel, (path, snapshot) => this.loadImage(path, snapshot, pending)),
 		}));
 	}
 
