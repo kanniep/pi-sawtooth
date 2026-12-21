@@ -105,10 +105,11 @@ export function computeEoqSoftBudget(input: EoqBudgetInput): EoqBudgetResult {
 			source: "eoq",
 		};
 	}
-	// On >=400k windows (e.g. 1M Gemini/Qwen), cap at 15% (never worse than shipped ceiling);
-	// on <=256k real priced windows (e.g. 200k Claude), allow up to 55% so EOQ avoids premature 30k folds.
-	const upperCap = win >= 400_000 ? Math.round(win * 0.15) : Math.round(win * 0.55);
-	const lowerFloor = win >= 400_000 ? MIN_EOQ_BUDGET_TOKENS : Math.round(win * 0.15);
+	// Never fold below 15% of window on any tier (avoids premature 110k folds on 1M-class models
+	// where live fold overhead ~$0.32 outweighs 5% cache-read savings). Allow EOQ to hold higher
+	// (up to 25% on >=400k ultra-cheap caches, up to 55% on <=256k windows like 200k Claude).
+	const upperCap = win >= 400_000 ? Math.round(win * 0.25) : Math.round(win * 0.55);
+	const lowerFloor = Math.round(win * 0.15);
 	// Finite-horizon guard: if too few calls remain to amortize the fold, defer by raising the
 	// soft budget to the window-safe ceiling instead of triggering a late net-negative fold.
 	// Do not clamp the deferred budget by the normal 15% cap, otherwise the guard is a no-op on 1M.

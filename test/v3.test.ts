@@ -24,9 +24,9 @@ function mkEntry(id: number, role: "user" | "assistant" | "toolResult", content:
 }
 
 describe("v3 Mechanism 1: EOQ / Ski-Rental Trigger + w-Aware Cold-Cache Rule", () => {
-	it("computes window-independent EOQ soft budget: lowers 1M over-holding and fixes 200k premature folding", () => {
+	it("computes EOQ soft budget: enforces 15% floor on 1M (avoiding premature 110k folds) and fixes 200k premature folding", () => {
 		const landing = estimateLandingTokens({ retainedHotTailTokens: 20_000 }); // ~25k (3k static + 20k tail + 2k dossier)
-		// 1M Gemini/Qwen (h=0.05, w=1.0, g=3.2k): EOQ ~ 90k << 157k (15% of 1.05M)
+		// 1M Gemini/Qwen (h=0.05, w=1.0, g=3.2k): raw EOQ ~ 90k, floored at 15% (157,286) to avoid extra fold overhead
 		const neon = computeEoqSoftBudget({
 			contextWindow: 1_048_576,
 			landingTokens: landing,
@@ -35,8 +35,8 @@ describe("v3 Mechanism 1: EOQ / Ski-Rental Trigger + w-Aware Cold-Cache Rule", (
 			cacheWriteRatio: 1.0,
 			hasModelPricing: true,
 		});
-		assert.ok(neon.softBudgetTokens >= 75_000 && neon.softBudgetTokens <= 110_000, `expected ~90k EOQ on 1M, got ${neon.softBudgetTokens}`);
-		assert.ok(neon.softBudgetTokens < 157_000, "1M EOQ budget must be tighter than static 15% (157k)");
+		assert.ok(neon.eoqOptimumTokens >= 75_000 && neon.eoqOptimumTokens <= 110_000, `expected ~90k raw EOQ on 1M, got ${neon.eoqOptimumTokens}`);
+		assert.equal(neon.softBudgetTokens, Math.round(1_048_576 * 0.15), "1M EOQ budget must enforce 15% floor (157k)");
 		// A includes summary output + refetch + overhead (ContextPilot o*sigma_o term), not just w*s.
 		assert.ok(neon.foldRewriteCostTokens >= 30_000, `A must include summary/refetch terms, got ${neon.foldRewriteCostTokens}`);
 		assert.ok(neon.breakEvenCalls >= 8 && neon.breakEvenCalls <= 14, `expected ~10-call break-even, got ${neon.breakEvenCalls}`);
