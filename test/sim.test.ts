@@ -58,10 +58,10 @@ describe("Digital Twin Closed-Loop Simulator & Telemetry Parity (sim.ts)", () =>
 	});
 
 	it("preserves alternating wire roles (0 consecutive assistant messages) during autonomous pure-tool-loop sawtooth folds", async () => {
-		const steps: WorkloadStep[] = Array.from({ length: 55 }, (_, i) => ({
+		const steps: WorkloadStep[] = Array.from({ length: 90 }, (_, i) => ({
 			userPrompt: i === 0 ? "Autonomous refactor across 55 steps without user interruption" : undefined,
-			toolName: "bash",
-			toolOutput: `Step ${i} output:\n` + "const data = { ok: true, payload: 'x'.repeat(200) };\n".repeat(75),
+			toolName: "read",
+			toolOutput: `Step ${i} output:\n` + "const data = { ok: true, payload: 'x'.repeat(200) };\n".repeat(120),
 		}));
 		const res = await runSimulation({
 			scenario: "pure-tool-loop",

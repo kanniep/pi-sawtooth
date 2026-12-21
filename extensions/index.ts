@@ -56,11 +56,27 @@ import {
 	hasLegacyShadowEdits,
 	TranscriptManager,
 } from "./transcript.ts";
+import {
+	computeEoqSoftBudget,
+	enrichSummaryWithFolioL2,
+	estimateLandingTokens,
+	extractFolioL2Manifest,
+	reduceBulkyShellOutput,
+	shouldFoldOnColdCacheWritePremium,
+	shouldTriggerSkiRental,
+} from "./v3-mechanisms.ts";
 
 export {
 	buildStructuralStub,
+	computeEoqSoftBudget,
+	enrichSummaryWithFolioL2,
+	estimateLandingTokens,
+	extractFolioL2Manifest,
 	hasNativeBranchEdits,
 	NativeSessionBridge,
+	reduceBulkyShellOutput,
+	shouldFoldOnColdCacheWritePremium,
+	shouldTriggerSkiRental,
 	STRUCTURAL_OUTLIER_CHARS,
 	STRUCTURAL_STUB_MIN_CHARS,
 };
@@ -754,6 +770,14 @@ export interface FormatMeterOptions {
 	turnsOverSoftBudget?: number;
 	nudge?: boolean;
 	escalationNote?: string;
+	/** Optional EOQ/ski-rental effective soft budget in tokens (defaults to SOFT_BUDGET_RATIO * contextWindow). */
+	effectiveBudgetTokens?: number;
+	/** Optional EOQ hard ceiling in tokens (defaults to HARD_GATE_RATIO * contextWindow). */
+	effectiveHardGateTokens?: number;
+	/** Optional EOQ target post-prune context in tokens (defaults to TARGET_POST_PRUNE_RATIO * contextWindow). */
+	effectiveTargetTokens?: number;
+	/** Force over-soft state when online ski-rental trigger fires below static threshold. */
+	forceOverSoft?: boolean;
 }
 
 /**
@@ -772,16 +796,18 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 	if (!pct || !meta.contextWindow || meta.contextWindow <= 0) return line;
 
 	const ctxTok = meta.contextEstimate ?? meta.lastContextTokens;
-	const budTok = Math.round(meta.contextWindow * SOFT_BUDGET_RATIO);
-	const overSoft = ratio !== null && ratio >= SOFT_BUDGET_RATIO;
-	const overHardCeiling = ratio !== null && ratio >= HARD_GATE_RATIO;
+	const budTok = resolved.effectiveBudgetTokens ?? Math.round(meta.contextWindow * SOFT_BUDGET_RATIO);
+	const hardTok = resolved.effectiveHardGateTokens ?? Math.round(meta.contextWindow * HARD_GATE_RATIO);
+	const targetTok = resolved.effectiveTargetTokens ?? Math.round(meta.contextWindow * TARGET_POST_PRUNE_RATIO);
+	const overSoft = Boolean(resolved.forceOverSoft) || (ctxTok >= budTok);
+	const overHardCeiling = ctxTok >= hardTok;
 	const turnsOver = resolved.turnsOverSoftBudget ?? (overSoft ? 1 : 0);
 	const gateActive = overHardCeiling || (overSoft && turnsOver >= OVER_BUDGET_GRACE_TURNS);
 	const remainingGrace = Math.max(0, OVER_BUDGET_GRACE_TURNS - turnsOver);
 
 	const budStr = formatCompactTokens(budTok);
 	const winStr = formatCompactTokens(meta.contextWindow);
-	const excessTok = Math.max(0, ctxTok - Math.round(meta.contextWindow * TARGET_POST_PRUNE_RATIO));
+	const excessTok = Math.max(0, ctxTok - targetTok);
 	const gateNote = gateActive
 		? "; CURATE GATE"
 		: overSoft
@@ -903,6 +929,44 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let observedHeadSnapshotCache = false;
 	let stagedPreservedPrefixToks = 0;
 	let checkPostEditCacheToks = 0;
+	// v3 EOQ / ski-rental tracking state
+	let growthEmaTokens = 3_500;
+	let prevWarmCtxTokens = 0;
+	let accumulatedExcessRentTokens = 0;
+
+	function computeCacheWriteRatio(model?: ModelCostLike | null): number {
+		const inp = model?.cost?.input ?? 0;
+		const cw = model?.cost?.cacheWrite ?? 0;
+		return inp > 0 && cw > inp ? cw / inp : 1.0;
+	}
+
+	function computeEffectiveBudget(
+		meta: SawtoothMeta,
+		entries: readonly ActiveEntry[],
+		model?: ModelCostLike | null,
+	) {
+		const win = meta.contextWindow ?? 0;
+		const cutoffIdx = computeSafeCutoffIndex([...entries]);
+		const tailChars = entries
+			.slice(Math.max(0, cutoffIdx + 1))
+			.reduce((s, e) => s + entryTextPreview(e).chars, 0);
+		const landingTokens = estimateLandingTokens({
+			retainedHotTailTokens: estimateTokensFromChars(tailChars),
+		});
+		const cacheDiscount = computeEffectiveCacheDiscount(model);
+		const cacheWriteRatio = computeCacheWriteRatio(model);
+		const hasModelPricing = (model?.cost?.input ?? 0) > 0;
+		const eoq = computeEoqSoftBudget({
+			contextWindow: Math.max(8_192, win),
+			landingTokens,
+			growthPerTurn: growthEmaTokens,
+			cacheDiscount,
+			cacheWriteRatio,
+			softOverrideRatio: SOFT_OVERRIDE,
+			hasModelPricing,
+		});
+		return { ...eoq, landingTokens, cacheDiscount, cacheWriteRatio };
+	}
 
 	function useHeadSnapshotCache(model?: ModelCostLike | null): boolean {
 		const persisted = manager !== null && isNativeBridge(manager) && manager.observedHeadSnapshotCache;
@@ -922,6 +986,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		observedHeadSnapshotCache = false;
 		stagedPreservedPrefixToks = 0;
 		checkPostEditCacheToks = 0;
+		growthEmaTokens = 3_500;
+		prevWarmCtxTokens = 0;
+		accumulatedExcessRentTokens = 0;
 	}
 
 	function recordSuccessfulCuration(currentTurn: number): void {
@@ -930,6 +997,8 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		lastBlockedTurn = null;
 		lastCuratedTurn = currentTurn;
 		graceUntilTurn = currentTurn + POST_EDIT_GRACE_TURNS;
+		accumulatedExcessRentTokens = 0;
+		prevWarmCtxTokens = 0;
 	}
 
 	function evaluateTurnEndStatus(
@@ -942,15 +1011,39 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		model?: ModelCostLike | null,
 	): string {
 		const ratio = getContextFillRatio(meta);
-		const overSoft = ratio !== null && ratio >= SOFT_BUDGET_RATIO;
+		const ctxTok = meta.contextEstimate ?? meta.lastContextTokens;
+		const bud = computeEffectiveBudget(meta, entries, model);
+
+		// Update EMA per-turn growth & online ski-rental excess-rent accumulator on warm non-edit turns
+		if (!didEdit && !hadStagedEdit && ctxTok > 0) {
+			if (prevWarmCtxTokens > 0 && ctxTok > prevWarmCtxTokens) {
+				const delta = ctxTok - prevWarmCtxTokens;
+				growthEmaTokens = Math.round(0.3 * delta + 0.7 * growthEmaTokens);
+			}
+			prevWarmCtxTokens = ctxTok;
+			if (ctxTok > bud.landingTokens) {
+				accumulatedExcessRentTokens += ctxTok - bud.landingTokens;
+			}
+		}
+
+		const skiTriggered =
+			SOFT_OVERRIDE == null &&
+			(meta.contextWindow ?? 0) >= 400_000 &&
+			shouldTriggerSkiRental({
+				accumulatedExcessRentTokens,
+				currentCtxTokens: ctxTok,
+				landingTokens: bud.landingTokens,
+				cacheDiscount: bud.cacheDiscount,
+				foldRewriteCostTokens: bud.foldRewriteCostTokens,
+			});
+		const overSoft = (meta.contextWindow ?? 0) > 0 && (ctxTok >= bud.softBudgetTokens || skiTriggered);
 		if (!overSoft) {
 			turnsOverSoftBudget = 0;
 		} else if (!didEdit && !hadStagedEdit) {
 			turnsOverSoftBudget += 1;
 		}
 
-		const ctxTok = meta.contextEstimate ?? meta.lastContextTokens;
-		const targetTok = Math.round((meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO);
+		const targetTok = bud.targetPostPruneTokens;
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
 		const penaltyFactor = computeCachePenaltyFactor(model);
 		const headSnapshotCache = useHeadSnapshotCache(model);
@@ -966,13 +1059,19 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			promptToks >= 40_000 &&
 			(assistant.usage?.cacheRead ?? 0) < promptToks * 0.25;
 		consecutiveColdMissTurns = turnWasUncached ? consecutiveColdMissTurns + 1 : 0;
-		// A single cold miss (post-idle TTL expiry) ALREADY re-primed the prefix cache during prefill
-		// (sunk cost), so its forward-looking rebuild penalty is STILL `penaltyFactor` (NOT 0). However,
-		// observing a real TTL expiry signals an interactive human-paced session where future idle
-		// pauses are likely, so we allow a sawtooth-fold check on head-snapshot models ONLY when it
-		// passes strict forward-looking break-even (R* <= 15t & >=12k bulky). Only >=2 consecutive
-		// uncached turns (caching genuinely inactive on backend) get `coldCache = true` (penaltyFactor = 0).
-		const coldCache = consecutiveColdMissTurns >= 2;
+		// ContextPilot Proposition 6 (w-aware cold-cache rule):
+		// - On explicit write-premium caches (w > 1, e.g. Anthropic), a single post-idle cold miss can
+		//   profitably fold immediately when (w-1)*ctx > w*s + overhead.
+		// - On implicit caches (w <= 1: Gemini/Qwen/OpenAI), a single cold miss ALREADY re-primed the
+		//   prefix cache (sunk cost), so only >=2 consecutive misses get coldCache = true.
+		const writePremiumColdFold =
+			turnWasUncached &&
+			shouldFoldOnColdCacheWritePremium({
+				ctxTokens: ctxTok,
+				landingTokens: bud.landingTokens,
+				cacheWriteRatio: bud.cacheWriteRatio,
+			});
+		const coldCache = consecutiveColdMissTurns >= 2 || writePremiumColdFold;
 		const allowBelowGateCheck = !headSnapshotCache || coldCache || turnWasUncached;
 		const inPostEditCooldown = !coldCache && postEditCooldown;
 		const plan = overSoft
@@ -985,13 +1084,16 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			landmarks: plan?.landmarks,
 			suggestedCallArg: plan?.suggestedCallArg,
 			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, meta.turn) ?? undefined) : undefined,
+			effectiveBudgetTokens: bud.softBudgetTokens,
+			effectiveHardGateTokens: bud.hardGateTokens,
+			effectiveTargetTokens: bud.targetPostPruneTokens,
+			forceOverSoft: skiTriggered,
 		});
 		if (
 			!overSoft &&
 			!inPostEditCooldown &&
 			allowBelowGateCheck &&
-			ratio !== null &&
-			ratio >= SOFT_BUDGET_RATIO * 0.5
+			ctxTok >= bud.softBudgetTokens * 0.5
 		) {
 			const surgicalOppPlan = planSurgicalCuration(entries, 6_000, {
 				penaltyFactor,
@@ -1013,7 +1115,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				opportunisticNotices += 1;
 				statusLine += "\n" + note;
 			}
-		} else if (overSoft || ratio === null || ratio < SOFT_BUDGET_RATIO * 0.5) {
+		} else if (overSoft || ctxTok < bud.softBudgetTokens * 0.5) {
 			opportunisticNotices = 0;
 		}
 		return statusLine;
@@ -1098,7 +1200,12 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 			try {
 				const entriesBeforeStage = m.getActiveEntries(ctx.model);
-				const staged = m.stageCompactionPatches(inputs, ctx.model);
+				// Folio L2 deterministic manifest + persistent [Dossier] standing-rule preservation (0 LLM cost)
+				const enrichedInputs: CompactionPatchInput[] = inputs.map((inp) => ({
+					...inp,
+					summary: enrichSummaryWithFolioL2(inp.summary, entriesBeforeStage, [inp.start, inp.end]),
+				}));
+				const staged = m.stageCompactionPatches(enrichedInputs, ctx.model);
 				const earliestStagedId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
 				stagedPreservedPrefixToks = entriesBeforeStage
 					.filter((e) => e.id < earliestStagedId)
@@ -1179,13 +1286,43 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	// ---- Post-15% Curation Gate (3-turn grace past 15%, or >=20% ceiling) --------------- //
 
+	// ---- Pre-Insertion Verified Deterministic Log Reduction (SoL-Pi EPR-lite) ---------- //
+	// Runs before bulky shell outputs (>= 4 KiB) ever enter the prompt -> 0 KV-cache busts.
+	pi.on("tool_result", (event, ctx) => {
+		if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+		if (!Array.isArray(event.content) || event.content.length === 0) return;
+		const textBlocks = event.content.filter(
+			(b): b is { type: "text"; text: string } =>
+				Boolean(b) && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string",
+		);
+		if (textBlocks.length === 0) return;
+		const rawText = textBlocks.map((b) => b.text).join("\n");
+		const m = ensureManager(ctx);
+		const receipt = reduceBulkyShellOutput(event.toolName, rawText, { archiveDir: m.sessionDir });
+		if (!receipt) return;
+		return { content: [{ type: "text" as const, text: receipt.receiptText }] };
+	});
+
 	pi.on("tool_call", (event, ctx) => {
 		if ((event as { parentToolCallId?: string }).parentToolCallId) return;
 
 		const m = ensureManager(ctx);
 		const ratio = getContextFillRatio(m.meta);
-		const overSoft = ratio !== null && ratio >= SOFT_BUDGET_RATIO;
-		const overCeiling = ratio !== null && ratio >= HARD_GATE_RATIO;
+		const activeForGate = m.getActiveEntries(ctx.model);
+		const bud = computeEffectiveBudget(m.meta, activeForGate, ctx.model);
+		const ctxTokGate = m.meta.contextEstimate ?? m.meta.lastContextTokens;
+		const skiTriggered =
+			SOFT_OVERRIDE == null &&
+			(m.meta.contextWindow ?? 0) >= 400_000 &&
+			shouldTriggerSkiRental({
+				accumulatedExcessRentTokens,
+				currentCtxTokens: ctxTokGate,
+				landingTokens: bud.landingTokens,
+				cacheDiscount: bud.cacheDiscount,
+				foldRewriteCostTokens: bud.foldRewriteCostTokens,
+			});
+		const overSoft = (m.meta.contextWindow ?? 0) > 0 && (ctxTokGate >= bud.softBudgetTokens || skiTriggered);
+		const overCeiling = (m.meta.contextWindow ?? 0) > 0 && ctxTokGate >= bud.hardGateTokens;
 		const stallTriggered = overSoft && turnsOverSoftBudget >= OVER_BUDGET_GRACE_TURNS;
 
 		if (!overCeiling && !stallTriggered) {
@@ -1223,11 +1360,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			lastBlockedTurn = m.meta.turn;
 		}
 
-		const entries = m.getActiveEntries(ctx.model);
-		const ctxTok = m.meta.contextEstimate ?? m.meta.lastContextTokens;
+		const entries = activeForGate;
+		const ctxTok = ctxTokGate;
 		const winTok = m.meta.contextWindow ?? 0;
-		const budTok = Math.round(winTok * SOFT_BUDGET_RATIO);
-		const targetTok = Math.round(winTok * TARGET_POST_PRUNE_RATIO);
+		const budTok = bud.softBudgetTokens;
+		const targetTok = bud.targetPostPruneTokens;
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
 		const plan = planSurgicalCuration(entries, excessTok, {
 			penaltyFactor: computeCachePenaltyFactor(ctx.model),
