@@ -18,6 +18,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { execFile } from "node:child_process";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
@@ -30,6 +31,7 @@ import {
 type ReadonlySessionManager = ExtensionContext["sessionManager"];
 import { Type } from "typebox";
 import {
+	createInitialMeta,
 	formatCompactTokens,
 	formatFillPercent,
 	formatFullMeterLine,
@@ -40,6 +42,7 @@ import {
 	type TranscriptEditEvent,
 	type TranscriptRevertEvent,
 } from "./meter.ts";
+import { parseGitStatus, renderSawtoothFooter, type FooterGitStatus, type FooterPaint } from "./footer.ts";
 import {
 	hasNativeBranchEdits,
 	NATIVE_METER_CUSTOM_TYPE,
@@ -960,6 +963,12 @@ function supportsNativeSessionBridge(ctx: ExtensionContext, sessionDir: string):
 export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let manager: SawtoothBackend | null = null;
 	let pagingEngine: VirtualPagingEngine | null = null;
+	let footerEnabled = true;
+	let observedFoldCount = 0;
+	let gitStatusCache: FooterGitStatus | null = null;
+	let gitProbeInFlight = false;
+	let lastGitProbeAt = 0;
+	let footerGitRefresh: (() => void) | null = null;
 	let pagingSessionDir: string | null = null;
 	const lcpMeter = new OwnCacheLcpMeter();
 	let stagedThisTurn = false;
@@ -1116,9 +1125,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		lastNudgeTurn = null;
 		lastNudgeReason = "voluntary";
 		lastFoldSummaryChars = 0;
+		observedFoldCount = 0;
 	}
 
 	function recordObservedFold(turn: number, applied: TranscriptEditEvent, assistantOutputTokens: number): void {
+		observedFoldCount += 1;
 		if (applied.tokensAfterEst != null && applied.tokensAfterEst > 0) {
 			observedLandingEmaTokens =
 				observedLandingEmaTokens == null
@@ -1652,6 +1663,57 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	// ---- Lifecycle ---------------------------------------------------------------------- //
 
+	function installSawtoothFooter(ctx: ExtensionContext): void {
+		if (!ctx.hasUI || typeof ctx.ui.setFooter !== "function") return;
+		ctx.ui.setFooter((tui, theme, footerData) => {
+			const refreshGit = () => {
+				const now = Date.now();
+				if (gitProbeInFlight || now - lastGitProbeAt < 2000) return;
+				lastGitProbeAt = now;
+				gitProbeInFlight = true;
+				execFile("git", ["status", "--porcelain=v2", "--branch"], { cwd: ctx.sessionManager.getCwd(), timeout: 3000 }, (err, stdout) => {
+					gitProbeInFlight = false;
+					gitStatusCache = err ? null : parseGitStatus(stdout);
+					tui.requestRender();
+				});
+			};
+			footerGitRefresh = refreshGit;
+			const unsub = footerData.onBranchChange(() => { refreshGit(); tui.requestRender(); });
+			refreshGit();
+			const paint: FooterPaint = (kind, text) =>
+				theme.fg(kind === "dim" ? "dim" : kind === "ok" ? "success" : kind === "warn" ? "warning" : "error", text);
+			return {
+				dispose() {
+					footerGitRefresh = null;
+					unsub();
+				},
+				invalidate() {},
+				render(width: number): string[] {
+					const meta = manager ? manager.meta : createInitialMeta(ctx.model?.contextWindow ?? null);
+					return renderSawtoothFooter({
+						width,
+						cwd: ctx.sessionManager.getCwd(),
+						home: process.env.HOME || process.env.USERPROFILE || null,
+						branch: footerData.getGitBranch(),
+						gitStatus: gitStatusCache,
+						sessionName: ctx.sessionManager.getSessionName(),
+						meta,
+						softRatio: SOFT_BUDGET_RATIO,
+						hardRatio: HARD_GATE_RATIO,
+						foldCount: observedFoldCount,
+						pinCount: pagingEngine ? pagingEngine.getStats().pinnedCount : 0,
+						modelId: ctx.model?.id ?? null,
+						modelProvider: ctx.model?.provider ?? null,
+						reasoning: Boolean(ctx.model?.reasoning),
+						thinkingLevel: ctx.thinkingLevel ?? null,
+						providerCount: footerData.getAvailableProviderCount(),
+						extensionStatuses: footerData.getExtensionStatuses(),
+						paint,
+					});
+				},
+			};
+		});
+	}
 	pi.on("session_start", (event, ctx) => {
 		manager = null;
 		pagingEngine = null;
@@ -1666,9 +1728,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		// false for genuinely new sessions (no state.json), so resetFromMessages remains
 		// the correct fallback there.
 		ensureManager(ctx, true);
+		if (footerEnabled) installSawtoothFooter(ctx);
 	});
 
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (_event, ctx) => {
+		if (ctx.hasUI && typeof ctx.ui.setFooter === "function") ctx.ui.setFooter(undefined);
 		if (manager && !isNativeBridge(manager)) manager.saveState();
 		if (pagingEngine) pagingEngine.saveCheckpoint();
 		manager = null;
@@ -1793,6 +1857,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("turn_end", (event, ctx) => {
+		footerGitRefresh?.();
 		const hadStagedEdit = stagedThisTurn;
 		stagedThisTurn = false;
 		const currentManager = manager ?? ensureManager(ctx);
@@ -1945,6 +2010,15 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	// ---- Command ------------------------------------------------------------------------ //
 
+	pi.registerCommand("footer", {
+		description: "Toggle sawtooth footer (off restores stock pi footer)",
+		handler: async (_args, ctx) => {
+			footerEnabled = !footerEnabled;
+			if (footerEnabled) installSawtoothFooter(ctx);
+			else if (ctx.hasUI && typeof ctx.ui.setFooter === "function") ctx.ui.setFooter(undefined);
+			if (ctx.hasUI) ctx.ui.notify(footerEnabled ? "Sawtooth footer enabled" : "Stock footer restored", "info");
+		},
+	});
 	pi.registerCommand("transcript", {
 		description: "Editable context log (status|edit|revert|reset)",
 		handler: async (args, ctx) => {

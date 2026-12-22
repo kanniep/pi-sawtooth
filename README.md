@@ -133,10 +133,11 @@ pi update --extensions
 
 Inside Pi:
 - `/transcript` — inspect current turn count, context budget fill, active entry span, and fold count.
+- `/footer` — toggle the sawtooth footer (off restores the stock Pi footer).
 
 From a repo checkout:
 ```bash
-npm install && npm run check   # TypeScript typecheck + 80-test suite
+npm install && npm run check   # TypeScript typecheck + 88-test suite
 npm run report                 # Cross-session cost, cache-hit%, and fold KPI table
 npm run bench                  # Counterfactual replay benchmark (--head-snapshot for Gemini)
 npm run sim -- --fast          # Calibrated prefix-cache digital-twin simulation
@@ -144,6 +145,25 @@ npm run sim -- --fast          # Calibrated prefix-cache digital-twin simulation
 
 ---
 
+## Reading the Footer
+
+The two lines at the bottom of Pi show what the memory manager is doing:
+
+```text
+~/proj (main* ↑2 ↓1)                          sawtooth ⟲2 ✎1 ⚑3
+↑34k ↓8.8k R202k CH91.3% $0.106 22%/150k-bud        (alibaba-maas) qwen4-max · high
+```
+
+- **`sawtooth ⟲2 ✎1 ⚑3`** — activity counters, in plain English (zero counters are hidden):
+  - **⟲ folds** — times old conversation was compressed into a short summary. Context grows, then *folds* down — that grow-drop shape is the "sawtooth".
+  - **✎ edits** — total rewrites of the chat history: folds plus smaller trims of huge tool outputs. Every fold is an edit, but not every edit is a fold.
+  - **⚑ pins** — full outputs fetched back from the disk archive and kept within reach, so nothing important is silently lost.
+- **`22%/150k-bud`** — how full working memory is against the 15% budget (not the raw model window). Yellow at 60%, red at 100%; `!` means fold now, `!!` means the hard gate has paused non-cleanup tools.
+- **`(main* ↑2 ↓1)`** — git status: `*` = uncommitted changes, `↑n ↓n` = commits ahead/behind upstream, `✗n` = merge conflicts.
+- **`⚠pending`** — a history rewrite is staged and waiting for the provider to accept it.
+- Token and cost stats (`↑ ↓ R W CH $`) work exactly like stock Pi. Run **`/footer`** to switch back to the stock footer and again to restore this one.
+
+---
 ## Further Reading
 
 - **[VERSIONS.md](./VERSIONS.md)** — Tagged version history (`v2` through `v4.2`) with commit SHAs, features, test status, and A/B results.
