@@ -1318,6 +1318,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	function ensureManager(ctx: ExtensionContext, loadFromDisk = false): SawtoothBackend {
 		const sessionDir = getSessionDir(ctx.sessionManager.getSessionId() || "ephemeral");
 		const wantNative = supportsNativeSessionBridge(ctx, sessionDir);
+		const onImageUnavailable = () => {
+			if (ctx.hasUI) ctx.ui.notify("Sawtooth: some saved images are unavailable. Using text placeholders.", "warning");
+		};
 		if (!manager || manager.sessionDir !== sessionDir || isNativeBridge(manager) !== wantNative) {
 			if (wantNative) {
 				manager = new NativeSessionBridge({
@@ -1331,6 +1334,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					sessionDir,
 					cwd: ctx.cwd,
 					contextWindow: ctx.model?.contextWindow ?? null,
+					onImageUnavailable,
 				});
 				if (!loadFromDisk || !tm.loadExistingState(ctx.model)) {
 					tm.resetFromMessages(getBranchMessages(ctx));
@@ -1345,7 +1349,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			});
 			manager.syncFromSession(ctx.sessionManager, ctx.model);
 		} else {
-			manager.configure({ cwd: ctx.cwd, contextWindow: ctx.model?.contextWindow ?? null });
+			manager.configure({ cwd: ctx.cwd, contextWindow: ctx.model?.contextWindow ?? null, onImageUnavailable });
 		}
 		return manager;
 	}
@@ -1766,6 +1770,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		}
 		manager?.configure({ contextWindow: event.model.contextWindow });
 		if (manager && !isNativeBridge(manager)) manager.saveState();
+	});
+
+	pi.on("session_before_compact", (event) => {
+		if (event.reason === "manual") return;
+		return { cancel: true };
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
