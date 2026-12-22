@@ -11,8 +11,9 @@ Annotated git tags pin the exact code tested in each A/B run. Offline/unit check
 | `v4.1` | `45f6ddd` | 2026-12-21 | Fix: enforce 15% EOQ floor on 1M-class windows to match v2 fold cadence. | 80/80 tests. Live Neon: softBudget 157k, but ski-rental still fired at 112k. |
 | `v4.2` | `e481726` | 2026-12-21 | Fix: disable ski-rental below budget on head-snapshot caches (Gemini/Neon). | 80/80 tests. Same-day paired Neon `platform-evolution` (1 block): **$3.667 vs v2 $4.012 (−8.6%)**, 1 fold vs 2, 22/22 solved. |
 | `v4.3` | `3d915e6` | 2026-12-22 | Parameter-free `LazySweep` suffix-rent scheduler (`maxPaybackTurns=20`), hardened F2 4-anchor guards, exact DP OPT / Frames `rw$%` / identifier-hallucination metrics, Tier 1 corpus replay. | 94/94 tests. 47 held-out real sessions: **−3.04% to −5.17%** across all 5 provider regimes (Qwen p<0.001, Claude p=0.004). |
+| `v4.4` | `fd7c239` | 2026-12-22 | Upstream image-snapshot lifetime fixes (pinned session-local snapshots across rewrites/resumes/reverts, strict chained patch resolution, one-shot unavailable-image notice, manual-only compaction); advisory offline-perf CI report; local-image README note. | 111/111 tests. Offline-only release (no live API spend). |
 
 ## Notes
-- `v2` is the original shipped baseline; `v4.3` is the current release (v4 hybrid + LazySweep + F2 guards + measurement/OPT/Frames); `v4.2` is the previous release.
+- `v2` is the original shipped baseline; `v4.4` is the current release (v4.3 + upstream image-snapshot lifetime fixes); `v4.3` is the previous release.
 - On LCP-cache providers (Qwen/Claude/DeepSeek), v4 programmatic paging is expected to add savings on tool-heavy sessions; live multi-block verification on those providers is still pending.
 - Pre-registrations live in `scripts/ab/prereg/`; raw paired results in `scripts/ab/results-*.jsonl`.
