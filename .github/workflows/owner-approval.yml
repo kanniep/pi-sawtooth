@@ -1,0 +1,64 @@
+name: Owner Approval Gate
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  checks: write
+  pull-requests: read
+
+jobs:
+  owner-approval-check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      REPO_OWNER: ${{ github.repository_owner }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Evaluate owner approval and report check run
+        run: |
+          set -euo pipefail
+
+          post_check() {
+            local conclusion="$1"
+            local title="$2"
+            local summary="$3"
+            jq -n \
+              --arg name "owner-approval" \
+              --arg head_sha "$HEAD_SHA" \
+              --arg status "completed" \
+              --arg conclusion "$conclusion" \
+              --arg title "$title" \
+              --arg summary "$summary" \
+              '{name: $name, head_sha: $head_sha, status: $status, conclusion: $conclusion, output: {title: $title, summary: $summary}}' \
+              | gh api -X POST "repos/${REPO}/check-runs" --input - >/dev/null
+          }
+
+          if [[ "$PR_AUTHOR" == "$REPO_OWNER" ]]; then
+            post_check "success" \
+              "Owner PR auto-approved" \
+              "PR authored by repository owner (@${REPO_OWNER})."
+            echo "Auto-approved owner PR #$PR_NUMBER by $PR_AUTHOR"
+            exit 0
+          fi
+
+          LATEST_STATE=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews?per_page=100" \
+            --jq "[.[] | select(.user.login == \"${REPO_OWNER}\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or .state == \"DISMISSED\"))] | last | if . == null then \"NONE\" elif .state == \"APPROVED\" and .commit_id == \"${HEAD_SHA}\" then \"APPROVED\" else .state end")
+
+          if [[ "$LATEST_STATE" == "APPROVED" ]]; then
+            post_check "success" \
+              "Approved by @${REPO_OWNER}" \
+              "Repository owner approved commit ${HEAD_SHA}."
+            echo "PR #$PR_NUMBER approved by $REPO_OWNER for $HEAD_SHA"
+          else
+            post_check "action_required" \
+              "Owner approval required" \
+              "Awaiting an approving review from @${REPO_OWNER} on commit ${HEAD_SHA} (latest state: ${LATEST_STATE})."
+            echo "PR #$PR_NUMBER awaiting approval from $REPO_OWNER (state=$LATEST_STATE)"
+          fi
