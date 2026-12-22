@@ -50,6 +50,7 @@ Standard compaction on long sessions usually falls into one of three traps:
 - **4-anchor handoff summaries** — folds preserve file paths/symbols, decisions + rationale, verified vs open status, and the next step + standing rules.
 - **Programmatic tool paging** — bulky non-error tool outputs move to `refs/` and can be fetched back with `read_ref`; errors and hot outputs are exempt.
 - **Lossless recall** — folded messages remain on disk and are retrievable by span or grep.
+- **Local image snapshots** — `{"type":"image","path":"..."}` inputs are pinned to session-local snapshots across rewrites, resumes, and reverts; raw JSONL stays free of base64 payloads.
 - **`[m]` budget meter** — shows context fill and suggests when to curate; includes a 3-turn grace window and a hard ceiling guard.
 
 ---
