@@ -150,11 +150,11 @@ npm run sim -- --fast          # Calibrated prefix-cache digital-twin simulation
 The two lines at the bottom of Pi show what the memory manager is doing:
 
 ```text
-~/proj (main* ↑2 ↓1)                          sawtooth ⟲2 ✎1 ⚑3
+~/proj (main* ↑2 ↓1)                          🪚 ⟲2 ✎1 ⚑3
 ↑34k ↓8.8k R202k CH91.3% $0.106 22%/150k-bud        (alibaba-maas) qwen4-max · high
 ```
 
-- **`sawtooth ⟲2 ✎1 ⚑3`** — activity counters, in plain English (zero counters are hidden):
+- **`🪚 ⟲2 ✎1 ⚑3`** — activity counters, in plain English (zero counters are hidden):
   - **⟲ folds** — times old conversation was compressed into a short summary. Context grows, then *folds* down — that grow-drop shape is the "sawtooth".
   - **✎ edits** — total rewrites of the chat history: folds plus smaller trims of huge tool outputs. Every fold is an edit, but not every edit is a fold.
   - **⚑ pins** — full outputs fetched back from the disk archive and kept within reach, so nothing important is silently lost.

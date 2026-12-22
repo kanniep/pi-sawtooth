@@ -45,13 +45,13 @@ describe("Sawtooth two-row footer", () => {
 		const lines = renderSawtoothFooter(baseInput(baseMeta()));
 		assert.equal(lines.length, 2);
 		const left1 = "~/proj (main)";
-		const right1 = "sawtooth ⟲1 ⚑2";
+		const right1 = "🪚 ⟲1 ⚑2";
 		assert.equal(lines[0], left1 + " ".repeat(120 - left1.length - right1.length) + right1);
 		const left2 = "↑320 ↓640 R14k W3.9k CH77.1% $0.030 12%/150k-bud";
 		const right2 = "test-model • high";
 		assert.equal(lines[1], left2 + " ".repeat(120 - left2.length - right2.length) + right2);
 		const idle = renderSawtoothFooter({ ...baseInput(baseMeta()), foldCount: 0, pinCount: 0 });
-		assert.ok(idle[0]!.endsWith("sawtooth"));
+		assert.ok(idle[0]!.endsWith("🪚"));
 	});
 
 	it("escalates budget fill with ! and !! flags and paint kinds", () => {
@@ -74,14 +74,14 @@ describe("Sawtooth two-row footer", () => {
 		const meta = baseMeta();
 		meta.editedPending = true;
 		const lines = renderSawtoothFooter({ ...baseInput(meta), providerCount: 2, modelProvider: "acme" });
-		assert.ok(lines[0]!.endsWith("sawtooth ⟲1 ⚑2 ⚠pending"));
+		assert.ok(lines[0]!.endsWith("🪚 ⟲1 ⚑2 ⚠pending"));
 		assert.ok(lines[1]!.endsWith("(acme) test-model • high"));
 	});
 
 	it("truncates on narrow terminals keeping counters and dropping the right model side", () => {
 		const lines = renderSawtoothFooter(baseInput(baseMeta(), 30));
 		assert.ok(visibleWidth(lines[0]!) <= 30);
-		assert.ok(lines[0]!.includes("sawtooth ⟲1 ⚑2"));
+		assert.ok(lines[0]!.includes("🪚 ⟲1 ⚑2"));
 		assert.ok(visibleWidth(lines[1]!) <= 30);
 		assert.ok(!lines[1]!.includes("test-model"));
 	});

@@ -148,7 +148,7 @@ export function renderSawtoothFooter(input: SawtoothFooterInput): string[] {
 	if (input.foldCount > 0) segs.push("⟲" + input.foldCount);
 	if (meta.transcriptEdits > 0) segs.push("✎" + meta.transcriptEdits);
 	if (input.pinCount > 0) segs.push("⚑" + input.pinCount);
-	const counters = segs.length > 0 ? "sawtooth " + segs.join(" ") : "sawtooth";
+	const counters = segs.length > 0 ? "🪚 " + segs.join(" ") : "🪚";
 	const right1 = meta.editedPending
 		? paint("dim", counters) + " " + paint("warn", "⚠pending")
 		: paint("dim", counters);
