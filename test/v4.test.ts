@@ -291,6 +291,20 @@ describe("v4.3 LazySweep: Parameter-Free Rent-or-Buy Scheduler (arXiv:2612.28038
 		});
 		assert.equal(headSnap.shouldFlush, false);
 		assert.equal(headSnap.reason, "rent_accruing");
+
+		// Forward payback cap (maxPaybackTurns=20) blocks late tiny-batch sweeps whose payback K/(r*B) > 20 turns,
+		// even after cumulative rent exceeds K, while hardCeilingRatio still overrides.
+		const blockedByPayback = evaluateLazySweepGate({
+			candidates: [{ toolCallId: "c_tiny", savingsTokens: 1_000, paidRentTokens: 25_000, retainedAfterTokens: 20_000 }],
+			totalTokens: 21_000,
+			contextWindow: 1_000_000,
+			cachePriceRatio: 0.05,
+			cacheWriteMultiplier: 1.0,
+			hardCeilingRatio: 0.80,
+			maxPaybackTurns: 20,
+		});
+		assert.equal(blockedByPayback.shouldFlush, false);
+		assert.equal(blockedByPayback.reason, "rent_accruing");
 	});
 
 	it("accrues rent across turns in VirtualPagingEngine, persists paidRent, and sweeps once R_t >= K_t", () => {

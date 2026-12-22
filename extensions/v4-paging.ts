@@ -63,6 +63,8 @@ export type PagingSchedulingPolicy = "lazysweep" | "fixed_horizon";
 
 export interface PagingConfig {
 	schedulingPolicy: PagingSchedulingPolicy;
+	/** Optional dimensionless forward payback cap for LazySweep (turns = K / (r*B)). */
+	maxPaybackTurns?: number;
 	hotWindowTurns: number;
 	minHotWindowTurns: number;
 	hotWindowMaxRatio: number;
@@ -75,6 +77,7 @@ export interface PagingConfig {
 
 export const DEFAULT_PAGING_CONFIG: PagingConfig = {
 	schedulingPolicy: "lazysweep",
+	maxPaybackTurns: 20,
 	hotWindowTurns: 8,
 	minHotWindowTurns: 2,
 	hotWindowMaxRatio: 0.30,
@@ -130,6 +133,7 @@ export interface LazySweepGateInput {
 	/** Effective cache write multiplier w = cacheWrite / input (>= 1.0). */
 	cacheWriteMultiplier: number;
 	hardCeilingRatio: number;
+	maxPaybackTurns?: number;
 }
 
 export interface PagingRuntimeInfo {
@@ -425,10 +429,15 @@ export function evaluateLazySweepGate(input: LazySweepGateInput): BatchGateDecis
 
 	for (let j = 0; j < n; j++) {
 		const R = suffixRent[j]!;
+		const B = suffixCold[j]!;
 		const A = Math.max(0, cands[j]!.retainedAfterTokens);
 		const K = rewriteRate * A;
 		const tol = Math.max(1e-9, K * 1e-9);
-		if (R + tol >= K) {
+		const paybackOk =
+			input.maxPaybackTurns == null || input.maxPaybackTurns <= 0
+				? true
+				: r * B > 0 && K <= input.maxPaybackTurns * r * B + tol;
+		if (R + tol >= K && paybackOk) {
 			return {
 				shouldFlush: true,
 				reason: "lazysweep_rent",
@@ -844,6 +853,7 @@ export class VirtualPagingEngine {
 					cachePriceRatio: runtime.cachePriceRatio,
 					cacheWriteMultiplier: runtime.cacheWriteMultiplier,
 					hardCeilingRatio: this.config.hardCeilingRatio,
+					maxPaybackTurns: this.config.maxPaybackTurns,
 				});
 			}
 			return evaluateBatchPagingGate({
