@@ -4,7 +4,7 @@
 
 `pi-sawtooth` is a self-managed context extension for [Pi](https://github.com/earendil-works/pi-mono). It keeps long coding sessions under a clean **15% working-memory budget** while protecting your provider's prompt cache — so compacting context actually *saves* money and turns instead of quietly costing more.
 
-> Current release: **`v4.3`** — see [VERSIONS.md](./VERSIONS.md) and [GitHub Releases](https://github.com/kanniep/pi-sawtooth/releases).
+> See [VERSIONS.md](./VERSIONS.md) and [GitHub Releases](https://github.com/kanniep/pi-sawtooth/releases) for release history.
 
 ## Compared to Stock Pi
 
