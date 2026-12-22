@@ -21,8 +21,8 @@ jobs:
       - name: Verify PR author is a collaborator
         run: |
           set -euo pipefail
-          if [[ "$PR_AUTHOR" == "$REPO_OWNER" ]]; then
-            echo "Authorized repository owner: $PR_AUTHOR"
+          if [[ "$PR_AUTHOR" == "$REPO_OWNER" || "$PR_AUTHOR" == "dependabot[bot]" ]]; then
+            echo "Authorized PR author: $PR_AUTHOR"
             exit 0
           fi
           if gh api "repos/${REPO}/collaborators/${PR_AUTHOR}" --silent 2>/dev/null; then
