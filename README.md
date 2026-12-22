@@ -6,6 +6,12 @@
 
 > Current release: **`v4.3`** — see [VERSIONS.md](./VERSIONS.md) and [GitHub Releases](https://github.com/kanniep/pi-sawtooth/releases).
 
+## Results at a Glance
+
+- **Lower cost:** **−21.8%** vs no compaction on multi-block Gemini 4 Neon sessions (`$4.32` vs `$5.52`), and **−3.0% to −5.2%** vs `v4.2` across 47 held-out real sessions on 5 provider cache regimes (Qwen `p<0.001`, Claude `p=0.004`).
+- **Fewer turns / faster sessions:** **8.2 fewer turns** than built-in compaction at 15% (`93.8` vs `102.0`) and **26 fewer turns** than per-turn masking (`93.8` vs `120.0`), with **zero extra summarizer calls**.
+- **Tool-heavy workloads:** programmatic paging alone cuts offline 120-step coding cost by **−28% to −56%** depending on provider.
+
 ---
 
 ## Why Use It
