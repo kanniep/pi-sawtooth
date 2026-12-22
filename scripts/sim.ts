@@ -534,7 +534,7 @@ function parseSuggestedCallFromMeter(text: string): {
 } {
 	const idx = text.lastIndexOf("[m] t");
 	const tail = idx >= 0 ? text.slice(idx) : text;
-	const overSoft = tail.includes("[m] OVER 15%");
+	const overSoft = /\[m\] OVER \d+(?:\.\d+)?%/.test(tail);
 	const gateActive = tail.includes("[m] CURATE GATE");
 	const opportunistic = tail.includes("[m] opportunistic");
 	const coldCacheOpp = tail.includes("cold-cache free-fold window");
