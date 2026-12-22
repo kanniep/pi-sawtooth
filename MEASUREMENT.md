@@ -2,6 +2,8 @@
 
 Companion to `RESEARCH.md` (technique map), `TECHNICAL.md` (architecture/proofs), and `scripts/ab/README.md` (live A/B harness). This file answers one question: **how do we know a change is a real improvement and not noise, luck, or overfitting?**
 
+> **Active spend policy: no further live API spend.** All evaluation uses the zero-live-spend stack in §3.9. Existing live A/B results remain historical evidence; do not run new live arms (`scripts/ab/runner.ts` without `--dry-run`) without an explicit, pre-registered exception. `npm run ab:dry` and all offline replay/hindcast/audit tools remain free.
+
 ---
 
 ## 1. Why agent-harness evaluation is hard (and what the literature says)
@@ -105,15 +107,15 @@ Before a live run, commit `scripts/ab/prereg/<experiment-id>.md` containing:
 - Digital-twin/simulator is for **policy sweeps and counterfactuals**, never sole evidence for a savings claim.
 - Hindcast validation must reproduce real billed context/cost/cache hit within predeclared tolerances (e.g., ctx MAPE <15%, cost error <15%, hit error <5 pp) on **immutable pinned trace fixtures**, not live mutable session logs.
 
-### 3.9 Zero-live-spend measurement stack (default)
-Use this stack for all routine evaluation; reserve live A/B spend for changes that survive it and clear the live MDE bar (§3.2).
+### 3.9 Zero-live-spend measurement stack (default — active policy)
+Use this stack for all evaluation. Live A/B spend is frozen; only re-enable it with an explicit pre-registered exception and a spend cap, for changes that survive offline replay and clear the live MDE bar (§3.2).
 - **Offline counterfactual replay** (`scripts/replay-lazysweep.ts --corpus <dir>`; immutable fixture `test/fixtures/hindcast-real-v3.jsonl`): compare `none` / `fixed_horizon` / `lazysweep` / exact DP `OPT` across provider cache regimes. Report input-equivalent cost, `optimality_gap_pct`, `rewriteSpendSharePct` (`rw$%`), quadratic prefill/decode proxies, flushes, sign test, and P10/P90.
 - **Hindcast validation** (`scripts/sim.ts` hindcast / `--real <sid8>`): check the calibrated digital twin against real provider invoices on pinned fixtures before trusting simulator sweeps.
 - **Deterministic fold audits**: `auditSummaryIdentifierHallucinations` against archived `#start..#end` entries; F2 4-anchor checks (verified vs open, verbatim IDs, architectural `why`); frozen pre-fold fork continuity when snapshots exist.
 - **Re-analysis of existing live results**: run `scripts/ab/analyze.ts` on `scripts/ab/results-*.jsonl` for paired deltas, exact sign-flip p, paired-t/Hodges-Lehmann CIs, MDE, Holm correction, `$/solved`, unbiased `pass@k`/`pass^k`, and non-inferiority bounds — zero new spend.
 - **Simulator policy sweeps** (`scripts/sim.ts`, `PI_AB_SOFT_BUDGET` env override): sensitivity and mechanism gating only, never sole evidence for a savings claim (§3.8).
 - **Trace-derived process metrics**: token-turn area, fold landing/break-even, rewrite spend share, re-reads, tool errors, `thinkingTokens` vs visible output, clustered at session/block level.
-- **Promotion rule**: freeze candidate, replay offline first; only spend live A/B when the offline effect exceeds the pre-registered live MDE (e.g. 13.6% vs baseline at `N = 5` on `platform-evolution`), and pre-register the run.
+- **Promotion rule**: freeze candidate and replay offline first. Live A/B is currently frozen; if explicitly re-enabled, only spend when the offline effect exceeds the pre-registered live MDE (e.g. 13.6% vs baseline at `N = 5` on `platform-evolution`) and a prereg + spend cap are in place.
 
 ---
 
