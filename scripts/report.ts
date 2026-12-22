@@ -20,6 +20,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { computeFramesCacheAttribution, type CallCacheSample } from "./metrics.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -90,6 +91,7 @@ interface SessionReport {
 	peakCtx: number;
 	pctOfWindowAtPeak: number | null;
 	cacheHitPct: number | null;
+	rewriteSpendSharePct?: number | null;
 	avgUTurnRecent: number | null;
 	folds: number;
 	charsSavedEst: number;
@@ -288,6 +290,7 @@ export function scanNativeV2File(filePath: string): SessionReport | null {
 	let cacheReadTokens = 0;
 	let costUsd = 0;
 	let lastProviderCtx = 0;
+	const callSamples: CallCacheSample[] = [];
 	const meters: MeterSample[] = [];
 	const foldSpans = new Map<string, [number, number]>();
 	const noteEvents: Array<{ turn: number; type: string }> = [];
@@ -308,7 +311,7 @@ export function scanNativeV2File(filePath: string): SessionReport | null {
 		if (line.includes('"customType":"sawtooth-edit"')) edits += 1;
 		if (line.includes('"role":"assistant"') && line.includes('"usage":{')) {
 			try {
-				const rec = JSON.parse(line) as { message?: { usage?: { input?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } } } };
+				const rec = JSON.parse(line) as { message?: { usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { input?: number; cacheRead?: number; cacheWrite?: number; total?: number } } } };
 				const u = rec.message?.usage;
 				if (u) {
 					const callCtx = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
@@ -316,6 +319,15 @@ export function scanNativeV2File(filePath: string): SessionReport | null {
 					inputTokens += callCtx;
 					cacheReadTokens += u.cacheRead ?? 0;
 					costUsd += u.cost?.total ?? 0;
+					callSamples.push({
+						input: u.input ?? 0,
+						cacheRead: u.cacheRead ?? 0,
+						cacheWrite: u.cacheWrite ?? 0,
+						output: u.output ?? 0,
+						costInputUsd: u.cost?.input,
+						costCacheReadUsd: u.cost?.cacheRead,
+						costCacheWriteUsd: u.cost?.cacheWrite,
+					});
 				}
 			} catch {
 				// ignore malformed line
@@ -381,6 +393,7 @@ export function scanNativeV2File(filePath: string): SessionReport | null {
 	const recent = meters.slice(-20);
 	const avgU = recent.length > 0 ? Math.round(recent.reduce((s, x) => s + x.u, 0) / recent.length) : null;
 	const cacheHitPct = inputTokens > 0 ? Math.round((cacheReadTokens / inputTokens) * 100) : null;
+	const framesAttr = computeFramesCacheAttribution(callSamples);
 	const totalCost = Math.round(costUsd * 1000) / 1000;
 	const noteCounts: Record<string, number> = {};
 	for (const n of noteEvents) noteCounts[n.type] = (noteCounts[n.type] ?? 0) + 1;
@@ -410,6 +423,7 @@ export function scanNativeV2File(filePath: string): SessionReport | null {
 		peakCtx: peak,
 		pctOfWindowAtPeak: peakWindow?.pct ?? null,
 		cacheHitPct,
+		rewriteSpendSharePct: framesAttr.rewriteSpendSharePct,
 		avgUTurnRecent: avgU,
 		folds: foldSpans.size,
 		charsSavedEst: Array.from(foldSpans.values()).reduce((s, [a, b]) => s + Math.max(0, a - b), 0),
@@ -468,7 +482,7 @@ function main(): void {
 		return;
 	}
 
-	const head = ["session", "store", "turns", "edits", "rev", "ctx", "bud%", "win%", "peak", "hit%", "u/t", "folds", "saved", "$/t", "gates", "anomalies"];
+	const head = ["session", "store", "turns", "edits", "rev", "ctx", "bud%", "win%", "peak", "hit%", "rw$%", "u/t", "folds", "saved", "$/t", "gates", "anomalies"];
 	const rows = reports.map((r) => [
 		r.id.slice(0, 8),
 		r.store,
@@ -480,6 +494,7 @@ function main(): void {
 		fmt(r.pctOfWindowNow, "%"),
 		Math.round(r.peakCtx / 1000) + "k" + (r.pctOfWindowAtPeak != null ? " (" + Math.round(r.pctOfWindowAtPeak) + "%)" : ""),
 		fmt(r.cacheHitPct, "%"),
+		fmt(r.rewriteSpendSharePct ?? null, "%"),
 		r.avgUTurnRecent != null ? String(Math.round(r.avgUTurnRecent / 100) / 10) + "k" : "-",
 		String(r.folds),
 		Math.round(r.charsSavedEst / 1000) + "kc",
