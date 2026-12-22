@@ -261,34 +261,59 @@ function replayPolicy(
 	}
 }
 
-function runScenario(label: string, turns: readonly ReplayTurn[]): void {
-	console.log(`\n=== ${label} (${turns.length} turns) ===`);
-	console.log(
-		["Regime", "None $", "v4.2 $", "v4.3 $", "v4.3 vs v4.2", "v4.3 vs None", "Flushes(4.2/4.3)", "rw$%(4.2/4.3)", "PrefillQuad Δ", "DecodeKV Δ"].join(" | "),
-	);
+interface ScenarioRegimeMetric {
+	regime: string;
+	none: PolicyReplayResult;
+	v42: PolicyReplayResult;
+	v43: PolicyReplayResult;
+	delta42Pct: number;
+	deltaNonePct: number;
+	prefillDeltaPct: number;
+	decodeDeltaPct: number;
+}
+
+interface ScenarioMetric {
+	label: string;
+	turns: number;
+	regimes: ScenarioRegimeMetric[];
+}
+
+function runScenario(label: string, turns: readonly ReplayTurn[], emitText = true): ScenarioMetric {
+	if (emitText) {
+		console.log(`\n=== ${label} (${turns.length} turns) ===`);
+		console.log(
+			["Regime", "None $", "v4.2 $", "v4.3 $", "v4.3 vs v4.2", "v4.3 vs None", "Flushes(4.2/4.3)", "rw$%(4.2/4.3)", "PrefillQuad Δ", "DecodeKV Δ"].join(" | "),
+		);
+	}
+	const regimes: ScenarioRegimeMetric[] = [];
 	for (const reg of REGIMES) {
 		const rNone = replayPolicy(turns, reg, "none");
 		const r42 = replayPolicy(turns, reg, "fixed_horizon");
 		const r43 = replayPolicy(turns, reg, "lazysweep");
-		const d42 = r42.inputEquivTokens > 0 ? ((r43.inputEquivTokens / r42.inputEquivTokens - 1) * 100).toFixed(1) + "%" : "0.0%";
-		const dNone = rNone.inputEquivTokens > 0 ? ((r43.inputEquivTokens / rNone.inputEquivTokens - 1) * 100).toFixed(1) + "%" : "0.0%";
-		const dQuad = r42.prefillQuadWorkB > 0 ? ((r43.prefillQuadWorkB / r42.prefillQuadWorkB - 1) * 100).toFixed(1) + "%" : "0.0%";
-		const dDec = r42.decodeKvAreaB > 0 ? ((r43.decodeKvAreaB / r42.decodeKvAreaB - 1) * 100).toFixed(1) + "%" : "0.0%";
-		console.log(
-			[
-				reg.name.padEnd(36),
-				"$" + rNone.inputCostUsd.toFixed(3),
-				"$" + r42.inputCostUsd.toFixed(3),
-				"$" + r43.inputCostUsd.toFixed(3),
-				d42.padStart(8),
-				dNone.padStart(8),
-				`${r42.flushes}/${r43.flushes}`.padStart(7),
-				`${r42.rewriteSpendSharePct}%/${r43.rewriteSpendSharePct}%`,
-				dQuad.padStart(7),
-				dDec.padStart(7),
-			].join(" | "),
-		);
+		const pct = (a: number, b: number): number => (b > 0 ? ((a / b - 1) * 100) : 0);
+		const delta42Pct = pct(r43.inputEquivTokens, r42.inputEquivTokens);
+		const deltaNonePct = pct(r43.inputEquivTokens, rNone.inputEquivTokens);
+		const prefillDeltaPct = pct(r43.prefillQuadWorkB, r42.prefillQuadWorkB);
+		const decodeDeltaPct = pct(r43.decodeKvAreaB, r42.decodeKvAreaB);
+		regimes.push({ regime: reg.name, none: rNone, v42: r42, v43: r43, delta42Pct, deltaNonePct, prefillDeltaPct, decodeDeltaPct });
+		if (emitText) {
+			console.log(
+				[
+					reg.name.padEnd(36),
+					"$" + rNone.inputCostUsd.toFixed(3),
+					"$" + r42.inputCostUsd.toFixed(3),
+					"$" + r43.inputCostUsd.toFixed(3),
+					delta42Pct.toFixed(1) + "%",
+					deltaNonePct.toFixed(1) + "%",
+					`${r42.flushes}/${r43.flushes}`.padStart(7),
+					`${r42.rewriteSpendSharePct}%/${r43.rewriteSpendSharePct}%`,
+					prefillDeltaPct.toFixed(1) + "%",
+					decodeDeltaPct.toFixed(1) + "%",
+				].join(" | "),
+			);
+		}
 	}
+	return { label, turns: turns.length, regimes };
 }
 
 function collectJsonlFiles(dir: string, out: Array<{ path: string; size: number; mtimeMs: number }> = []): Array<{ path: string; size: number; mtimeMs: number }> {
@@ -407,13 +432,16 @@ if (corpusIdx >= 0 && process.argv[corpusIdx + 1]) {
 	process.exit(0);
 }
 
+const asJson = process.argv.includes("--json");
 const realTurns = loadRealHindcastTurns("test/fixtures/hindcast-real-v3.jsonl");
 const toolHeavy120 = buildToolHeavyCodingTurns(120, 42);
 const toolHeavy40 = buildToolHeavyCodingTurns(40, 7);
 
-runScenario("1. Real Recorded Trace (test/fixtures/hindcast-real-v3.jsonl)", realTurns);
-runScenario("2. Tool-Heavy Coding (120 turns, seed=42)", toolHeavy120);
-runScenario("3. Medium Coding Session (40 turns, seed=7)", toolHeavy40);
+const scenarios = [
+	runScenario("1. Real Recorded Trace (test/fixtures/hindcast-real-v3.jsonl)", realTurns, !asJson),
+	runScenario("2. Tool-Heavy Coding (120 turns, seed=42)", toolHeavy120, !asJson),
+	runScenario("3. Medium Coding Session (40 turns, seed=7)", toolHeavy40, !asJson),
+];
 
 // Also report exact O(T^2) DP OPT optimality gap on the 120-turn trace dead-segment stream
 const dpSteps: DeadSegmentStep[] = [];
@@ -426,11 +454,23 @@ for (const turn of toolHeavy120) {
 	}
 	dpSteps.push({ newDeadTokens: deadTok, liveTokens: liveAcc });
 }
-console.log("\n=== 4. Exact O(T^2) Hindsight DP Optimality Gap (120-turn dead-segment stream) ===");
-for (const reg of REGIMES) {
+if (!asJson) console.log("\n=== 4. Exact O(T^2) Hindsight DP Optimality Gap (120-turn dead-segment stream) ===");
+const dpMetrics = REGIMES.map((reg) => {
 	const dp = computeHindsightOptimalFullSweepDP(dpSteps, { cacheReadRatio: reg.cacheReadRatio, cacheWriteMultiplier: reg.cacheWriteMultiplier });
-	const savingsVsNever = ((1 - dp.lazySweepCostTokens / dp.neverSweepCostTokens) * 100).toFixed(1);
-	console.log(
-		`${reg.name.padEnd(36)} | OPT=${Math.round(dp.optCostTokens / 1e3)}k | LazySweep=${Math.round(dp.lazySweepCostTokens / 1e3)}k (gap +${dp.lazySweepOptimalityGapPct}%, ${dp.lazySweepTurns.length} sweeps vs OPT ${dp.optSweepTurns.length}) | vs NeverSweep: -${savingsVsNever}%`,
-	);
-}
+	const savingsVsNeverPct = (1 - dp.lazySweepCostTokens / dp.neverSweepCostTokens) * 100;
+	if (!asJson) {
+		console.log(
+			`${reg.name.padEnd(36)} | OPT=${Math.round(dp.optCostTokens / 1e3)}k | LazySweep=${Math.round(dp.lazySweepCostTokens / 1e3)}k (gap +${dp.lazySweepOptimalityGapPct}%, ${dp.lazySweepTurns.length} sweeps vs OPT ${dp.optSweepTurns.length}) | vs NeverSweep: -${savingsVsNeverPct.toFixed(1)}%`,
+		);
+	}
+	return {
+		regime: reg.name,
+		optCostTokens: dp.optCostTokens,
+		lazySweepCostTokens: dp.lazySweepCostTokens,
+		lazySweepOptimalityGapPct: dp.lazySweepOptimalityGapPct,
+		sweeps43: dp.lazySweepTurns.length,
+		sweepsOpt: dp.optSweepTurns.length,
+		savingsVsNeverPct: Math.round(savingsVsNeverPct * 100) / 100,
+	};
+});
+if (asJson) console.log(JSON.stringify({ scenarios, dp: dpMetrics }, null, 2));

@@ -45,6 +45,36 @@ jobs:
       - run: bun scripts/report.ts   # smoke: scripts must run on empty stores
       - run: bun scripts/bench.ts
       - run: npm run ab:dry
+      - run: node scripts/replay-lazysweep.ts --json > /dev/null
+
+  offline-perf:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: node scripts/replay-lazysweep.ts --json > /tmp/offline-head.json
+      - run: node scripts/offline-diff.ts --base scripts/offline-baseline.json --head /tmp/offline-head.json > /tmp/offline-report.md
+      - run: cat /tmp/offline-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Post advisory PR comment
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr comment "$PR_NUMBER" --body-file /tmp/offline-report.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offline-perf
+          path: |
+            /tmp/offline-head.json
+            /tmp/offline-report.md
 
   dependency-review:
     if: github.event_name == 'pull_request'

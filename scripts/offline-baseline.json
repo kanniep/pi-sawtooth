@@ -1,0 +1,714 @@
+{
+  "scenarios": [
+    {
+      "label": "1. Real Recorded Trace (test/fixtures/hindcast-real-v3.jsonl)",
+      "turns": 94,
+      "regimes": [
+        {
+          "regime": "Claude-5m (LCP 0.10x/1.25x, 200k)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 5.259,
+            "inputEquivTokens": 1753038,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 97.9,
+            "rewriteSpendSharePct": 20.9,
+            "prefillQuadWorkB": 42.8,
+            "decodeKvAreaB": 18.55,
+            "peakCtxK": 292.6
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 4.735,
+            "inputEquivTokens": 1578498,
+            "flushes": 1,
+            "foldedItems": 5,
+            "tokenCacheHitPct": 97.4,
+            "rewriteSpendSharePct": 25.1,
+            "prefillQuadWorkB": 36.69,
+            "decodeKvAreaB": 15.79,
+            "peakCtxK": 266
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 4.502,
+            "inputEquivTokens": 1500510,
+            "flushes": 1,
+            "foldedItems": 7,
+            "tokenCacheHitPct": 97.1,
+            "rewriteSpendSharePct": 27.3,
+            "prefillQuadWorkB": 34.23,
+            "decodeKvAreaB": 14.64,
+            "peakCtxK": 249.6
+          },
+          "delta42Pct": -4.940646107882307,
+          "deltaNonePct": -14.405164063756748,
+          "prefillDeltaPct": -6.704824202780046,
+          "decodeDeltaPct": -7.283090563647865
+        },
+        {
+          "regime": "OpenAI/Sol (LCP 0.05x/1.0x, 200k)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 2.466,
+            "inputEquivTokens": 986238,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 97.9,
+            "rewriteSpendSharePct": 29.7,
+            "prefillQuadWorkB": 42.8,
+            "decodeKvAreaB": 18.55,
+            "peakCtxK": 292.6
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 2.092,
+            "inputEquivTokens": 836985,
+            "flushes": 1,
+            "foldedItems": 13,
+            "tokenCacheHitPct": 96.4,
+            "rewriteSpendSharePct": 42.5,
+            "prefillQuadWorkB": 32.27,
+            "decodeKvAreaB": 13.35,
+            "peakCtxK": 199.4
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 2.109,
+            "inputEquivTokens": 843671,
+            "flushes": 1,
+            "foldedItems": 10,
+            "tokenCacheHitPct": 96.7,
+            "rewriteSpendSharePct": 40.6,
+            "prefillQuadWorkB": 32.31,
+            "decodeKvAreaB": 13.68,
+            "peakCtxK": 224.6
+          },
+          "delta42Pct": 0.7988195726327252,
+          "deltaNonePct": -14.45563849699566,
+          "prefillDeltaPct": 0.12395413696932867,
+          "decodeDeltaPct": 2.4719101123595433
+        },
+        {
+          "regime": "Qwen4-Max (LCP 0.05x/1.0x, 1M)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 1.578,
+            "inputEquivTokens": 986238,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 97.9,
+            "rewriteSpendSharePct": 29.7,
+            "prefillQuadWorkB": 42.8,
+            "decodeKvAreaB": 18.55,
+            "peakCtxK": 292.6
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 1.38,
+            "inputEquivTokens": 862743,
+            "flushes": 1,
+            "foldedItems": 18,
+            "tokenCacheHitPct": 96.4,
+            "rewriteSpendSharePct": 42.9,
+            "prefillQuadWorkB": 34.74,
+            "decodeKvAreaB": 13.54,
+            "peakCtxK": 205.2
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 1.35,
+            "inputEquivTokens": 843671,
+            "flushes": 1,
+            "foldedItems": 10,
+            "tokenCacheHitPct": 96.7,
+            "rewriteSpendSharePct": 40.6,
+            "prefillQuadWorkB": 32.31,
+            "decodeKvAreaB": 13.68,
+            "peakCtxK": 224.6
+          },
+          "delta42Pct": -2.2106235576527467,
+          "deltaNonePct": -14.45563849699566,
+          "prefillDeltaPct": -6.994818652849744,
+          "decodeDeltaPct": 1.0339734121122657
+        },
+        {
+          "regime": "DeepSeek-v4.1 (LCP 0.02x/1.0x, 128k)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 0.16,
+            "inputEquivTokens": 570046,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 97.9,
+            "rewriteSpendSharePct": 51.3,
+            "prefillQuadWorkB": 42.8,
+            "decodeKvAreaB": 18.55,
+            "peakCtxK": 292.6
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 0.147,
+            "inputEquivTokens": 525532,
+            "flushes": 1,
+            "foldedItems": 9,
+            "tokenCacheHitPct": 96.9,
+            "rewriteSpendSharePct": 61.6,
+            "prefillQuadWorkB": 31.33,
+            "decodeKvAreaB": 13.47,
+            "peakCtxK": 232.8
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 0.147,
+            "inputEquivTokens": 525532,
+            "flushes": 1,
+            "foldedItems": 9,
+            "tokenCacheHitPct": 96.9,
+            "rewriteSpendSharePct": 61.6,
+            "prefillQuadWorkB": 31.33,
+            "decodeKvAreaB": 13.47,
+            "peakCtxK": 232.8
+          },
+          "delta42Pct": 0,
+          "deltaNonePct": -7.8088434968406,
+          "prefillDeltaPct": 0,
+          "decodeDeltaPct": 0
+        },
+        {
+          "regime": "Gemini-4-Neon (HeadSnap 0.05x, 1M)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 1.972,
+            "inputEquivTokens": 986238,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 97.9,
+            "rewriteSpendSharePct": 29.7,
+            "prefillQuadWorkB": 42.8,
+            "decodeKvAreaB": 18.55,
+            "peakCtxK": 292.6
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 1.733,
+            "inputEquivTokens": 866681,
+            "flushes": 1,
+            "foldedItems": 19,
+            "tokenCacheHitPct": 96.5,
+            "rewriteSpendSharePct": 42.2,
+            "prefillQuadWorkB": 34.18,
+            "decodeKvAreaB": 13.71,
+            "peakCtxK": 208.9
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 1.689,
+            "inputEquivTokens": 844375,
+            "flushes": 1,
+            "foldedItems": 10,
+            "tokenCacheHitPct": 96.7,
+            "rewriteSpendSharePct": 40.7,
+            "prefillQuadWorkB": 32.31,
+            "decodeKvAreaB": 13.68,
+            "peakCtxK": 224.6
+          },
+          "delta42Pct": -2.573726665289766,
+          "deltaNonePct": -14.384256132900985,
+          "prefillDeltaPct": -5.471035693387938,
+          "decodeDeltaPct": -0.2188183807439903
+        }
+      ]
+    },
+    {
+      "label": "2. Tool-Heavy Coding (120 turns, seed=42)",
+      "turns": 120,
+      "regimes": [
+        {
+          "regime": "Claude-5m (LCP 0.10x/1.25x, 200k)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 8.882,
+            "inputEquivTokens": 2960807,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 98.4,
+            "rewriteSpendSharePct": 17.3,
+            "prefillQuadWorkB": 83.6,
+            "decodeKvAreaB": 23.96,
+            "peakCtxK": 408.9
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 4.047,
+            "inputEquivTokens": 1349014,
+            "flushes": 11,
+            "foldedItems": 100,
+            "tokenCacheHitPct": 88.6,
+            "rewriteSpendSharePct": 61.7,
+            "prefillQuadWorkB": 25.48,
+            "decodeKvAreaB": 5.61,
+            "peakCtxK": 86.7
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 4.136,
+            "inputEquivTokens": 1378729,
+            "flushes": 7,
+            "foldedItems": 97,
+            "tokenCacheHitPct": 91.1,
+            "rewriteSpendSharePct": 55,
+            "prefillQuadWorkB": 28.55,
+            "decodeKvAreaB": 6.56,
+            "peakCtxK": 107.6
+          },
+          "delta42Pct": 2.2027199124694086,
+          "deltaNonePct": -53.43401309170102,
+          "prefillDeltaPct": 12.04866562009419,
+          "decodeDeltaPct": 16.934046345811037
+        },
+        {
+          "regime": "OpenAI/Sol (LCP 0.05x/1.0x, 200k)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 4.084,
+            "inputEquivTokens": 1633738,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 98.4,
+            "rewriteSpendSharePct": 25,
+            "prefillQuadWorkB": 83.6,
+            "decodeKvAreaB": 23.96,
+            "peakCtxK": 408.9
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 2.275,
+            "inputEquivTokens": 910177,
+            "flushes": 7,
+            "foldedItems": 100,
+            "tokenCacheHitPct": 91.4,
+            "rewriteSpendSharePct": 65.2,
+            "prefillQuadWorkB": 28.54,
+            "decodeKvAreaB": 6.68,
+            "peakCtxK": 122.8
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 2.279,
+            "inputEquivTokens": 911764,
+            "flushes": 5,
+            "foldedItems": 91,
+            "tokenCacheHitPct": 92.7,
+            "rewriteSpendSharePct": 61,
+            "prefillQuadWorkB": 30.19,
+            "decodeKvAreaB": 7.39,
+            "peakCtxK": 126.1
+          },
+          "delta42Pct": 0.17436169008884228,
+          "deltaNonePct": -44.191541116139796,
+          "prefillDeltaPct": 5.781359495445004,
+          "decodeDeltaPct": 10.628742514970057
+        },
+        {
+          "regime": "Qwen4-Max (LCP 0.05x/1.0x, 1M)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 2.614,
+            "inputEquivTokens": 1633738,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 98.4,
+            "rewriteSpendSharePct": 25,
+            "prefillQuadWorkB": 83.6,
+            "decodeKvAreaB": 23.96,
+            "peakCtxK": 408.9
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 1.456,
+            "inputEquivTokens": 910177,
+            "flushes": 7,
+            "foldedItems": 100,
+            "tokenCacheHitPct": 91.4,
+            "rewriteSpendSharePct": 65.2,
+            "prefillQuadWorkB": 28.54,
+            "decodeKvAreaB": 6.68,
+            "peakCtxK": 122.8
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 1.459,
+            "inputEquivTokens": 911764,
+            "flushes": 5,
+            "foldedItems": 91,
+            "tokenCacheHitPct": 92.7,
+            "rewriteSpendSharePct": 61,
+            "prefillQuadWorkB": 30.19,
+            "decodeKvAreaB": 7.39,
+            "peakCtxK": 126.1
+          },
+          "delta42Pct": 0.17436169008884228,
+          "deltaNonePct": -44.191541116139796,
+          "prefillDeltaPct": 5.781359495445004,
+          "decodeDeltaPct": 10.628742514970057
+        },
+        {
+          "regime": "DeepSeek-v4.1 (LCP 0.02x/1.0x, 128k)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 0.252,
+            "inputEquivTokens": 898830,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 98.4,
+            "rewriteSpendSharePct": 45.5,
+            "prefillQuadWorkB": 83.6,
+            "decodeKvAreaB": 23.96,
+            "peakCtxK": 408.9
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 0.171,
+            "inputEquivTokens": 611533,
+            "flushes": 4,
+            "foldedItems": 91,
+            "tokenCacheHitPct": 93.7,
+            "rewriteSpendSharePct": 77.2,
+            "prefillQuadWorkB": 25.08,
+            "decodeKvAreaB": 7.19,
+            "peakCtxK": 102
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 0.173,
+            "inputEquivTokens": 617969,
+            "flushes": 5,
+            "foldedItems": 108,
+            "tokenCacheHitPct": 93.3,
+            "rewriteSpendSharePct": 78.2,
+            "prefillQuadWorkB": 24.76,
+            "decodeKvAreaB": 6.95,
+            "peakCtxK": 102
+          },
+          "delta42Pct": 1.052437072079515,
+          "deltaNonePct": -31.24739939699387,
+          "prefillDeltaPct": -1.2759170653907415,
+          "decodeDeltaPct": -3.3379694019471495
+        },
+        {
+          "regime": "Gemini-4-Neon (HeadSnap 0.05x, 1M)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 3.267,
+            "inputEquivTokens": 1633738,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 98.4,
+            "rewriteSpendSharePct": 25,
+            "prefillQuadWorkB": 83.6,
+            "decodeKvAreaB": 23.96,
+            "peakCtxK": 408.9
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 1.851,
+            "inputEquivTokens": 925689,
+            "flushes": 5,
+            "foldedItems": 93,
+            "tokenCacheHitPct": 92.4,
+            "rewriteSpendSharePct": 62.2,
+            "prefillQuadWorkB": 29.6,
+            "decodeKvAreaB": 7.29,
+            "peakCtxK": 141.8
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 1.979,
+            "inputEquivTokens": 989253,
+            "flushes": 5,
+            "foldedItems": 105,
+            "tokenCacheHitPct": 92.8,
+            "rewriteSpendSharePct": 60.8,
+            "prefillQuadWorkB": 32.65,
+            "decodeKvAreaB": 8.11,
+            "peakCtxK": 132.2
+          },
+          "delta42Pct": 6.866669043274798,
+          "deltaNonePct": -39.44849174102579,
+          "prefillDeltaPct": 10.304054054054035,
+          "decodeDeltaPct": 11.248285322359397
+        }
+      ]
+    },
+    {
+      "label": "3. Medium Coding Session (40 turns, seed=7)",
+      "turns": 40,
+      "regimes": [
+        {
+          "regime": "Claude-5m (LCP 0.10x/1.25x, 200k)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 1.501,
+            "inputEquivTokens": 500299,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 94.9,
+            "rewriteSpendSharePct": 40.2,
+            "prefillQuadWorkB": 12.96,
+            "decodeKvAreaB": 3.13,
+            "peakCtxK": 161
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 1.426,
+            "inputEquivTokens": 475482,
+            "flushes": 3,
+            "foldedItems": 28,
+            "tokenCacheHitPct": 86,
+            "rewriteSpendSharePct": 67,
+            "prefillQuadWorkB": 9.22,
+            "decodeKvAreaB": 1.78,
+            "peakCtxK": 80.9
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 1.378,
+            "inputEquivTokens": 459177,
+            "flushes": 2,
+            "foldedItems": 29,
+            "tokenCacheHitPct": 89.4,
+            "rewriteSpendSharePct": 59.8,
+            "prefillQuadWorkB": 9.26,
+            "decodeKvAreaB": 2.04,
+            "peakCtxK": 92.7
+          },
+          "delta42Pct": -3.4291518921851893,
+          "deltaNonePct": -8.219484748120621,
+          "prefillDeltaPct": 0.433839479392617,
+          "decodeDeltaPct": 14.606741573033698
+        },
+        {
+          "regime": "OpenAI/Sol (LCP 0.05x/1.0x, 200k)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 0.776,
+            "inputEquivTokens": 310519,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 94.9,
+            "rewriteSpendSharePct": 51.8,
+            "prefillQuadWorkB": 12.96,
+            "decodeKvAreaB": 3.13,
+            "peakCtxK": 161
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 0.776,
+            "inputEquivTokens": 310395,
+            "flushes": 2,
+            "foldedItems": 27,
+            "tokenCacheHitPct": 88.8,
+            "rewriteSpendSharePct": 71.5,
+            "prefillQuadWorkB": 9.03,
+            "decodeKvAreaB": 1.95,
+            "peakCtxK": 91.1
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 0.761,
+            "inputEquivTokens": 304275,
+            "flushes": 1,
+            "foldedItems": 21,
+            "tokenCacheHitPct": 91.3,
+            "rewriteSpendSharePct": 65.5,
+            "prefillQuadWorkB": 10.49,
+            "decodeKvAreaB": 2.24,
+            "peakCtxK": 123.4
+          },
+          "delta42Pct": -1.9716812448654086,
+          "deltaNonePct": -2.010827034738616,
+          "prefillDeltaPct": 16.168327796234784,
+          "decodeDeltaPct": 14.871794871794886
+        },
+        {
+          "regime": "Qwen4-Max (LCP 0.05x/1.0x, 1M)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 0.497,
+            "inputEquivTokens": 310519,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 94.9,
+            "rewriteSpendSharePct": 51.8,
+            "prefillQuadWorkB": 12.96,
+            "decodeKvAreaB": 3.13,
+            "peakCtxK": 161
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 0.497,
+            "inputEquivTokens": 310395,
+            "flushes": 2,
+            "foldedItems": 27,
+            "tokenCacheHitPct": 88.8,
+            "rewriteSpendSharePct": 71.5,
+            "prefillQuadWorkB": 9.03,
+            "decodeKvAreaB": 1.95,
+            "peakCtxK": 91.1
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 0.487,
+            "inputEquivTokens": 304275,
+            "flushes": 1,
+            "foldedItems": 21,
+            "tokenCacheHitPct": 91.3,
+            "rewriteSpendSharePct": 65.5,
+            "prefillQuadWorkB": 10.49,
+            "decodeKvAreaB": 2.24,
+            "peakCtxK": 123.4
+          },
+          "delta42Pct": -1.9716812448654086,
+          "deltaNonePct": -2.010827034738616,
+          "prefillDeltaPct": 16.168327796234784,
+          "decodeDeltaPct": 14.871794871794886
+        },
+        {
+          "regime": "DeepSeek-v4.1 (LCP 0.02x/1.0x, 128k)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 0.062,
+            "inputEquivTokens": 220799,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 94.9,
+            "rewriteSpendSharePct": 72.9,
+            "prefillQuadWorkB": 12.96,
+            "decodeKvAreaB": 3.13,
+            "peakCtxK": 161
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 0.059,
+            "inputEquivTokens": 209438,
+            "flushes": 1,
+            "foldedItems": 21,
+            "tokenCacheHitPct": 91.1,
+            "rewriteSpendSharePct": 82.9,
+            "prefillQuadWorkB": 7.67,
+            "decodeKvAreaB": 1.93,
+            "peakCtxK": 97.9
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 0.059,
+            "inputEquivTokens": 209438,
+            "flushes": 1,
+            "foldedItems": 21,
+            "tokenCacheHitPct": 91.1,
+            "rewriteSpendSharePct": 82.9,
+            "prefillQuadWorkB": 7.67,
+            "decodeKvAreaB": 1.93,
+            "peakCtxK": 97.9
+          },
+          "delta42Pct": 0,
+          "deltaNonePct": -5.145403738241572,
+          "prefillDeltaPct": 0,
+          "decodeDeltaPct": 0
+        },
+        {
+          "regime": "Gemini-4-Neon (HeadSnap 0.05x, 1M)",
+          "none": {
+            "policy": "none",
+            "inputCostUsd": 0.621,
+            "inputEquivTokens": 310519,
+            "flushes": 0,
+            "foldedItems": 0,
+            "tokenCacheHitPct": 94.9,
+            "rewriteSpendSharePct": 51.8,
+            "prefillQuadWorkB": 12.96,
+            "decodeKvAreaB": 3.13,
+            "peakCtxK": 161
+          },
+          "v42": {
+            "policy": "fixed_horizon",
+            "inputCostUsd": 0.62,
+            "inputEquivTokens": 310145,
+            "flushes": 2,
+            "foldedItems": 28,
+            "tokenCacheHitPct": 89.1,
+            "rewriteSpendSharePct": 71,
+            "prefillQuadWorkB": 8.76,
+            "decodeKvAreaB": 1.99,
+            "peakCtxK": 91.1
+          },
+          "v43": {
+            "policy": "lazysweep",
+            "inputCostUsd": 0.609,
+            "inputEquivTokens": 304377,
+            "flushes": 1,
+            "foldedItems": 21,
+            "tokenCacheHitPct": 91.3,
+            "rewriteSpendSharePct": 65.5,
+            "prefillQuadWorkB": 10.49,
+            "decodeKvAreaB": 2.24,
+            "peakCtxK": 123.4
+          },
+          "delta42Pct": -1.8597752664076483,
+          "deltaNonePct": -1.9779788032294299,
+          "prefillDeltaPct": 19.748858447488594,
+          "decodeDeltaPct": 12.56281407035178
+        }
+      ]
+    }
+  ],
+  "dp": [
+    {
+      "regime": "Claude-5m (LCP 0.10x/1.25x, 200k)",
+      "optCostTokens": 311456.85,
+      "lazySweepCostTokens": 356721.54999999993,
+      "lazySweepOptimalityGapPct": 14.53,
+      "sweeps43": 12,
+      "sweepsOpt": 12,
+      "savingsVsNeverPct": 84.75
+    },
+    {
+      "regime": "OpenAI/Sol (LCP 0.05x/1.0x, 200k)",
+      "optCostTokens": 204790.75,
+      "lazySweepCostTokens": 225917.85000000003,
+      "lazySweepOptimalityGapPct": 10.32,
+      "sweeps43": 9,
+      "sweepsOpt": 10,
+      "savingsVsNeverPct": 80.69
+    },
+    {
+      "regime": "Qwen4-Max (LCP 0.05x/1.0x, 1M)",
+      "optCostTokens": 204790.75,
+      "lazySweepCostTokens": 225917.85000000003,
+      "lazySweepOptimalityGapPct": 10.32,
+      "sweeps43": 9,
+      "sweepsOpt": 10,
+      "savingsVsNeverPct": 80.69
+    },
+    {
+      "regime": "DeepSeek-v4.1 (LCP 0.02x/1.0x, 128k)",
+      "optCostTokens": 129931.04000000001,
+      "lazySweepCostTokens": 132928.71999999997,
+      "lazySweepOptimalityGapPct": 2.31,
+      "sweeps43": 5,
+      "sweepsOpt": 5,
+      "savingsVsNeverPct": 71.59
+    },
+    {
+      "regime": "Gemini-4-Neon (HeadSnap 0.05x, 1M)",
+      "optCostTokens": 204790.75,
+      "lazySweepCostTokens": 225917.85000000003,
+      "lazySweepOptimalityGapPct": 10.32,
+      "sweeps43": 9,
+      "sweepsOpt": 10,
+      "savingsVsNeverPct": 80.69
+    }
+  ]
+}

@@ -116,6 +116,7 @@ Use this stack for all evaluation. Live A/B spend is frozen; only re-enable it w
 - **Simulator policy sweeps** (`scripts/sim.ts`, `PI_AB_SOFT_BUDGET` env override): sensitivity and mechanism gating only, never sole evidence for a savings claim (§3.8).
 - **Trace-derived process metrics**: token-turn area, fold landing/break-even, rewrite spend share, re-reads, tool errors, `thinkingTokens` vs visible output, clustered at session/block level.
 - **Promotion rule**: freeze candidate and replay offline first. Live A/B is currently frozen; if explicitly re-enabled, only spend when the offline effect exceeds the pre-registered live MDE (e.g. 13.6% vs baseline at `N = 5` on `platform-evolution`) and a prereg + spend cap are in place.
+- **CI**: `.github/workflows/ci.yml` runs `node scripts/replay-lazysweep.ts --json` as a free smoke in the `scripts` job and an advisory `offline-perf` PR job that compares the current run to `scripts/offline-baseline.json` via `scripts/offline-diff.ts` (step summary + optional PR comment + artifact; non-blocking, warns only on >2% v4.3 cost regression).
 
 ---
 
