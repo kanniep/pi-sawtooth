@@ -963,6 +963,11 @@ function supportsNativeSessionBridge(ctx: ExtensionContext, sessionDir: string):
 }
 
 export default function sawtoothExtension(pi: ExtensionAPI): void {
+	// Pi-Bolt: declare that this extension never modifies message objects in place, which
+	// keeps Pi's request cache on and skips the per-request copy of the whole conversation.
+	// The optional call is a no-op on Pi versions without registerCapabilities.
+	(pi as unknown as { registerCapabilities?: (capabilities: { messagesReadOnly: boolean }) => void })
+		.registerCapabilities?.({ messagesReadOnly: true });
 	let manager: SawtoothBackend | null = null;
 	let pagingEngine: VirtualPagingEngine | null = null;
 	let footerEnabled = true;

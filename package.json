@@ -25,7 +25,8 @@
   "pi": {
     "extensions": [
       "./extensions/index.ts"
-    ]
+    ],
+    "messages": "read-only"
   },
   "engines": {
     "node": ">=22.19.0"
