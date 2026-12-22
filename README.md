@@ -2,7 +2,7 @@
 
 **Cache-aware working memory for long Pi sessions.**
 
-`pi-sawtooth` is a self-managed context extension for [Pi](https://github.com/earendil-works/pi-mono). It keeps long coding sessions under a clean **15% working-memory budget** while protecting your provider's prompt cache — so compacting context actually *saves* money and turns instead of quietly costing more.
+`pi-sawtooth` is a self-managed context extension for [Pi](https://github.com/earendil-works/pi-mono). It keeps long coding sessions on a **15% working-memory budget floor** (EOQ may raise it on 1M/200k windows when cheaper) while protecting your provider's prompt cache — so compacting context actually *saves* money and turns instead of quietly costing more.
 
 > See [VERSIONS.md](./VERSIONS.md) and [GitHub Releases](https://github.com/kanniep/pi-sawtooth/releases) for release history.
 
@@ -12,7 +12,7 @@ Live paired benchmark on Gemini 4 Neon (5 blocks × 22-milestone coding sessions
 
 | Setup | Avg Cost / Session | Avg Turns | Peak Context | Extra Summarizer Bill |
 |---|---:|---:|---:|---:|
-| **pi-sawtooth** *(15% budget)* | **$4.32** | **93.8** | **162k** | **$0.00** |
+| **pi-sawtooth** *(v2 baseline, 15% budget)* | **$4.32** | **93.8** | **162k** | **$0.00** |
 | Stock Pi — built-in compaction @ 15% | $5.28 | 102.0 | 167k | $0.46 |
 | Stock Pi — default no compaction (1M) | $5.52 | 88.8 | 306k | $0.00 |
 
@@ -45,7 +45,7 @@ Standard compaction on long sessions usually falls into one of three traps:
 ## How It Works
 
 - **LazySweep scheduling (`v4.3`)** — parameter-free rent-or-buy scheduler. It waits until keeping old tool output costs more than rewriting the cache, then folds the oldest profitable suffix in one sweep.
-- **Inline self-compaction** — when context hits the 15% budget, the agent calls `compact_context(...)` itself. No separate model call, no extra turn.
+- **Inline self-compaction** — when context hits the active budget (15% floor, EOQ-adjusted), the agent calls `compact_context(...)` itself. No separate model call, no extra turn.
 - **Protected hot tail** — recent turns and active tool calls are never compacted.
 - **4-anchor handoff summaries** — folds preserve file paths/symbols, decisions + rationale, verified vs open status, and the next step + standing rules.
 - **Programmatic tool paging** — bulky non-error tool outputs move to `refs/` and can be fetched back with `read_ref`; errors and hot outputs are exempt.
@@ -102,7 +102,7 @@ npm run sim -- --fast             # calibrated prefix-cache simulation
   - **⟲ folds** — times old conversation was compressed into a summary.
   - **✎ edits** — total history rewrites (folds + smaller trims).
   - **⚑ pins** — archived outputs kept readily available.
-- **`22%/150k-bud`** — working-memory fill against the 15% budget; yellow at 60%, red at 100%; `!` = fold now, `!!` = hard gate active.
+- **`22%/150k-bud`** — working-memory fill against the active budget (15% floor, EOQ-adjusted); yellow at 60%, red at 100%; `!` = fold now, `!!` = hard gate active.
 - **`(main* ↑2 ↓1)`** — git status: `*` dirty, `↑n ↓n` ahead/behind, `✗n` conflicts.
 - **`⚠pending`** — a history rewrite is waiting for provider acceptance.
 
