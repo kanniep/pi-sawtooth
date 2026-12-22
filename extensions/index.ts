@@ -73,6 +73,7 @@ import {
 	computeAdaptiveMinBatchTokens,
 	computeHotStartIndex,
 	evaluateBatchPagingGate,
+	evaluateLazySweepGate,
 	OwnCacheLcpMeter,
 	VirtualPagingEngine,
 } from "./v4-paging.ts";
@@ -86,6 +87,7 @@ export {
 	enrichSummaryWithFolioL2,
 	estimateLandingTokens,
 	evaluateBatchPagingGate,
+	evaluateLazySweepGate,
 	extractFolioL2Manifest,
 	hasNativeBranchEdits,
 	NativeSessionBridge,
@@ -794,7 +796,7 @@ export function buildTranscriptSection(transcriptPath: string): string {
 	return [
 		`Working-memory budget: target <=${SOFT_PCT_LABEL} of window (shown in [m] as ctx X/Y-bud). Transcript edits invalidate cached prefix state:`,
 		`- Sawtooth batch discipline: do NOT run warm below-budget [id,id] nibbles unless [m] explicitly recommends one; wait until >=${SOFT_PCT_LABEL} (!) and fold completed prefix work up to the hot tail in ONE batch following [m]'s suggested call.`,
-		"- Summaries must keep 4 anchors: file paths/symbols, decisions/findings, verified test/exit status, and next step (including any standing session rules). Raw entries stay archived on disk; recall losslessly anytime via compact_context({recall:[start,end], grep?}).",
+		"- Summaries must keep 4 anchors: exact verbatim file paths/symbols (never invent identifiers), decisions + architectural rationale (why, not just what), VERIFIED test/exit status strictly separated from OPEN/UNVERIFIED hypotheses, and next step (including any standing session rules). Raw entries stay archived on disk; recall losslessly anytime via compact_context({recall:[start,end], grep?}).",
 		`- At ! (>=${SOFT_PCT_LABEL}), prepend await tools.compact_context(...) in your next codemode call (0 extra turns); after 3 uncurated turns >=${SOFT_PCT_LABEL} (or >=${HARD_PCT_LABEL} !!), non-curating calls pause.`,
 		`Backing log (JSONL, integer "id" per line): ${transcriptPath}`,
 	].join("\n");
@@ -906,7 +908,7 @@ const CompactContextParams = Type.Object({
 	summary: Type.Optional(
 		Type.String({
 			description:
-				"Actionable handoff summary (paths/symbols, findings/decisions, verified test/exit status, next step). Omit to drop.",
+				"Actionable handoff summary: exact verbatim paths/symbols, decisions + why, VERIFIED status separated from OPEN/UNVERIFIED hypotheses, next step + standing rules. Omit to drop.",
 		}),
 	),
 	edits: Type.Optional(

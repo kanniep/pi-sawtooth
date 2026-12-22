@@ -8,6 +8,7 @@ import {
 	computeAdaptiveMinBatchTokens,
 	computeHotStartIndex,
 	evaluateBatchPagingGate,
+	evaluateLazySweepGate,
 	OwnCacheLcpMeter,
 	VirtualPagingEngine,
 	type PagingMessageLike,
@@ -99,6 +100,7 @@ describe("v4 Hybrid: L3/L2 Tool Paging, Error Exemption, Monotonic Fold & Fault 
 		const dir = mkdtempSync(join(tmpdir(), "v4-paging-test-"));
 		try {
 			const eng = new VirtualPagingEngine(dir, {
+				schedulingPolicy: "fixed_horizon",
 				hotWindowTurns: 2,
 				minHotWindowTurns: 2,
 				minBatchTokens: 4_000,
@@ -255,5 +257,90 @@ describe("v4 Hybrid: HSA Empty-Result Envelopes & Own-Cache LCP Meter", () => {
 		const h2 = mHead.measure([m1, { role: "assistant", content: "short" }, m3], { headSnapshotCache: true });
 		assert.equal(h2.prefixBroken, true);
 		assert.equal(h2.lcpTokens, 0);
+	});
+});
+
+describe("v4.3 LazySweep: Parameter-Free Rent-or-Buy Scheduler (arXiv:2612.28038)", () => {
+	it("sweeps deepest qualifying suffix on LCP and collapses to full batch on head-snapshot", () => {
+		const partial = evaluateLazySweepGate({
+			candidates: [
+				{ toolCallId: "c0", savingsTokens: 1_000, paidRentTokens: 0, retainedAfterTokens: 50_000 },
+				{ toolCallId: "c1", savingsTokens: 10_000, paidRentTokens: 0, retainedAfterTokens: 1_000 },
+			],
+			totalTokens: 61_000,
+			contextWindow: 1_000_000,
+			cachePriceRatio: 0.10,
+			cacheWriteMultiplier: 1.0,
+			hardCeilingRatio: 0.80,
+		});
+		assert.equal(partial.shouldFlush, true);
+		assert.equal(partial.reason, "lazysweep_rent");
+		assert.equal(partial.sweepStartCandidateIdx, 1);
+		assert.equal(partial.coldTokensB, 10_000);
+
+		const headSnap = evaluateLazySweepGate({
+			candidates: [
+				{ toolCallId: "c0", savingsTokens: 1_000, paidRentTokens: 0, retainedAfterTokens: 50_000 },
+				{ toolCallId: "c1", savingsTokens: 10_000, paidRentTokens: 0, retainedAfterTokens: 50_000 },
+			],
+			totalTokens: 61_000,
+			contextWindow: 1_000_000,
+			cachePriceRatio: 0.10,
+			cacheWriteMultiplier: 1.0,
+			hardCeilingRatio: 0.80,
+		});
+		assert.equal(headSnap.shouldFlush, false);
+		assert.equal(headSnap.reason, "rent_accruing");
+	});
+
+	it("accrues rent across turns in VirtualPagingEngine, persists paidRent, and sweeps once R_t >= K_t", () => {
+		const dir = mkdtempSync(join(tmpdir(), "v43-lazysweep-"));
+		try {
+			const eng = new VirtualPagingEngine(dir, { hotWindowTurns: 1, minHotWindowTurns: 1 });
+			assert.equal(eng.config.schedulingPolicy, "lazysweep");
+
+			const bigPayload = "export const line = 'payload_data_block_0123456789';\n".repeat(250);
+			const hotPayload = "hot context token ".repeat(400);
+			eng.recordAndWrapToolResult({
+				toolCallId: "tc_dead",
+				toolName: "read",
+				input: { path: "src/big.ts" },
+				content: [{ type: "text", text: bigPayload }],
+			});
+			eng.recordAndWrapToolResult({
+				toolCallId: "tc_hot",
+				toolName: "read",
+				input: { path: "src/hot.ts" },
+				content: [{ type: "text", text: hotPayload }],
+			});
+
+			const msgs: PagingMessageLike[] = [
+				{ role: "user", content: "Refactor" },
+				{ role: "assistant", content: "read big" },
+				{ role: "toolResult", toolCallId: "tc_dead", toolName: "read", content: [{ type: "text", text: bigPayload }] },
+				{ role: "assistant", content: "read hot" },
+				{ role: "toolResult", toolCallId: "tc_hot", toolName: "read", content: [{ type: "text", text: hotPayload }] },
+			];
+
+			const runtime = { contextWindow: 200_000, cachePriceRatio: 0.10, cacheWriteMultiplier: 1.0, headSnapshotCache: false };
+			const first = eng.projectMessages(msgs, runtime);
+			assert.equal(first.didFlush, false);
+			assert.equal(first.gateDecision.reason, "rent_accruing");
+
+			const eng2 = new VirtualPagingEngine(dir, { hotWindowTurns: 1, minHotWindowTurns: 1 });
+			let flushedTurn = -1;
+			for (let t = 2; t <= 12; t++) {
+				const res = eng2.projectMessages(msgs, runtime);
+				if (res.didFlush) {
+					flushedTurn = t;
+					assert.equal(res.gateDecision.reason, "lazysweep_rent");
+					assert.equal(res.foldedInBatch, 1);
+					break;
+				}
+			}
+			assert.ok(flushedTurn >= 2 && flushedTurn <= 12, `expected LazySweep to fire once rent>=price, got turn ${flushedTurn}`);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

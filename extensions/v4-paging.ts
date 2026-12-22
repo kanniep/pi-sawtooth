@@ -59,7 +59,10 @@ export interface ManifestEntry {
 	timestamp: string;
 }
 
+export type PagingSchedulingPolicy = "lazysweep" | "fixed_horizon";
+
 export interface PagingConfig {
+	schedulingPolicy: PagingSchedulingPolicy;
 	hotWindowTurns: number;
 	minHotWindowTurns: number;
 	hotWindowMaxRatio: number;
@@ -71,6 +74,7 @@ export interface PagingConfig {
 }
 
 export const DEFAULT_PAGING_CONFIG: PagingConfig = {
+	schedulingPolicy: "lazysweep",
 	hotWindowTurns: 8,
 	minHotWindowTurns: 2,
 	hotWindowMaxRatio: 0.30,
@@ -97,13 +101,35 @@ export interface BatchGateInput {
 
 export interface BatchGateDecision {
 	shouldFlush: boolean;
-	reason: "no_candidates" | "below_min_batch" | "hard_ceiling" | "break_even" | "not_profitable";
+	reason: "no_candidates" | "below_min_batch" | "hard_ceiling" | "break_even" | "not_profitable" | "lazysweep_rent" | "rent_accruing";
 	coldTokensB: number;
 	suffixTokensS: number;
 	totalTokens: number;
 	contextWindow: number;
 	expectedSavings: number;
 	recomputePenalty: number;
+	/** Index into ordered candidates where LazySweep cuts (undefined unless lazysweep_rent/hard_ceiling). */
+	sweepStartCandidateIdx?: number;
+}
+
+export interface LazySweepCandidateInput {
+	toolCallId: string;
+	savingsTokens: number;
+	/** Accumulated cache-read rent p_i already paid by this unswept dead segment on prior calls. */
+	paidRentTokens: number;
+	/** Retained tokens A_t(c) after this candidate (full retained prompt on head-snapshot caches). */
+	retainedAfterTokens: number;
+}
+
+export interface LazySweepGateInput {
+	candidates: readonly LazySweepCandidateInput[];
+	totalTokens: number;
+	contextWindow: number;
+	/** Effective cache read ratio r = cacheRead / input. */
+	cachePriceRatio: number;
+	/** Effective cache write multiplier w = cacheWrite / input (>= 1.0). */
+	cacheWriteMultiplier: number;
+	hardCeilingRatio: number;
 }
 
 export interface PagingRuntimeInfo {
@@ -162,6 +188,8 @@ export interface PagingCheckpoint {
 	flushCount: number;
 	faultCount: number;
 	tokensSavedTotal: number;
+	/** Accumulated LazySweep rent p_i (input-token-equivalent) per unswept toolCallId. */
+	paidRent?: Record<string, number>;
 }
 
 // ---- Token & Text Helpers ---- //
@@ -339,6 +367,94 @@ export function evaluateBatchPagingGate(input: BatchGateInput): BatchGateDecisio
 	};
 }
 
+/**
+ * Parameter-free LazySweep scheduler (Jia, Yang, Liu & Luo, arXiv:2612.28038 Algorithm 1).
+ * Scans ordered unswept dead segments c_1 < ... < c_k deepest-first and sweeps the deepest
+ * suffix c_j satisfying R_t(c_j) = sum_{i>=j}(p_i + r*g_i) >= K_t(c_j) = (w - r) * A_t(c_j).
+ * On head-snapshot caches, callers pass A_t(c_j) = A_t(0) (all retained tokens), collapsing
+ * cleanly to full-batch sweeping.
+ */
+export function evaluateLazySweepGate(input: LazySweepGateInput): BatchGateDecision {
+	const cands = input.candidates;
+	if (cands.length === 0) {
+		return {
+			shouldFlush: false,
+			reason: "no_candidates",
+			coldTokensB: 0,
+			suffixTokensS: 0,
+			totalTokens: input.totalTokens,
+			contextWindow: input.contextWindow,
+			expectedSavings: 0,
+			recomputePenalty: 0,
+		};
+	}
+
+	const r = Math.max(0.005, Math.min(1, Number.isFinite(input.cachePriceRatio) ? input.cachePriceRatio : 0.05));
+	const w = Math.max(1.0, Number.isFinite(input.cacheWriteMultiplier) ? input.cacheWriteMultiplier : 1.0);
+	const rewriteRate = Math.max(0, w - r);
+
+	const n = cands.length;
+	const suffixRent = new Array<number>(n);
+	const suffixCold = new Array<number>(n);
+	let accRent = 0;
+	let accCold = 0;
+	for (let i = n - 1; i >= 0; i--) {
+		const cand = cands[i]!;
+		const g = Math.max(0, cand.savingsTokens);
+		const p = Math.max(0, cand.paidRentTokens);
+		accRent += p + r * g;
+		accCold += g;
+		suffixRent[i] = accRent;
+		suffixCold[i] = accCold;
+	}
+
+	const fullPenalty = rewriteRate * Math.max(0, cands[0]!.retainedAfterTokens);
+	if (input.contextWindow > 0 && input.totalTokens >= input.contextWindow * Math.min(0.95, input.hardCeilingRatio)) {
+		return {
+			shouldFlush: true,
+			reason: "hard_ceiling",
+			coldTokensB: suffixCold[0]!,
+			suffixTokensS: Math.max(0, cands[0]!.retainedAfterTokens),
+			totalTokens: input.totalTokens,
+			contextWindow: input.contextWindow,
+			expectedSavings: suffixRent[0]!,
+			recomputePenalty: fullPenalty,
+			sweepStartCandidateIdx: 0,
+		};
+	}
+
+	for (let j = 0; j < n; j++) {
+		const R = suffixRent[j]!;
+		const A = Math.max(0, cands[j]!.retainedAfterTokens);
+		const K = rewriteRate * A;
+		const tol = Math.max(1e-9, K * 1e-9);
+		if (R + tol >= K) {
+			return {
+				shouldFlush: true,
+				reason: "lazysweep_rent",
+				coldTokensB: suffixCold[j]!,
+				suffixTokensS: A,
+				totalTokens: input.totalTokens,
+				contextWindow: input.contextWindow,
+				expectedSavings: R,
+				recomputePenalty: K,
+				sweepStartCandidateIdx: j,
+			};
+		}
+	}
+
+	return {
+		shouldFlush: false,
+		reason: "rent_accruing",
+		coldTokensB: suffixCold[0]!,
+		suffixTokensS: Math.max(0, cands[0]!.retainedAfterTokens),
+		totalTokens: input.totalTokens,
+		contextWindow: input.contextWindow,
+		expectedSavings: suffixRent[0]!,
+		recomputePenalty: fullPenalty,
+	};
+}
+
 // ---- Hot Recency Window ---- //
 
 export function computeHotStartIndex(
@@ -426,6 +542,7 @@ interface ColdCandidate {
 	toolCallId: string;
 	ref: RefRecord;
 	savingsTokens: number;
+	retainedAfterTokens: number;
 }
 
 export class VirtualPagingEngine {
@@ -441,6 +558,7 @@ export class VirtualPagingEngine {
 	private flushCount = 0;
 	private faultCount = 0;
 	private tokensSavedTotal = 0;
+	private paidRent: Record<string, number> = {};
 
 	public constructor(sessionDir: string, configInput: Partial<PagingConfig> = {}) {
 		this.config = { ...DEFAULT_PAGING_CONFIG, ...configInput };
@@ -477,6 +595,7 @@ export class VirtualPagingEngine {
 			this.flushCount = typeof raw.flushCount === "number" ? raw.flushCount : 0;
 			this.faultCount = typeof raw.faultCount === "number" ? raw.faultCount : 0;
 			this.tokensSavedTotal = typeof raw.tokensSavedTotal === "number" ? raw.tokensSavedTotal : 0;
+			this.paidRent = raw.paidRent && typeof raw.paidRent === "object" ? { ...raw.paidRent } : {};
 			return true;
 		} catch {
 			return false;
@@ -495,6 +614,7 @@ export class VirtualPagingEngine {
 			flushCount: this.flushCount,
 			faultCount: this.faultCount,
 			tokensSavedTotal: this.tokensSavedTotal,
+			paidRent: { ...this.paidRent },
 		};
 		try {
 			mkdirSync(this.refsDir, { recursive: true });
@@ -670,7 +790,7 @@ export class VirtualPagingEngine {
 			const savingsTokens = Math.max(0, curTok - handleTok);
 			if (savingsTokens <= 0) continue;
 
-			candidates.push({ index: i, toolCallId: msg.toolCallId, ref, savingsTokens });
+			candidates.push({ index: i, toolCallId: msg.toolCallId, ref, savingsTokens, retainedAfterTokens: 0 });
 			coldTokensB += savingsTokens;
 			if (earliestIdx < 0) earliestIdx = i;
 		}
@@ -680,13 +800,20 @@ export class VirtualPagingEngine {
 			if (runtime.headSnapshotCache) {
 				// Head-snapshot implicit caches (Gemini): any mutation behind head recomputes the entire remaining prompt.
 				suffixTokensS = Math.max(0, totalTokens - coldTokensB);
+				for (const c of candidates) c.retainedAfterTokens = suffixTokensS;
 			} else {
-				// LCP caches (Qwen, Claude, OpenAI): only messages from earliest mutated entry onward recompute.
-				let suffixRaw = 0;
-				for (let i = earliestIdx; i < messages.length; i++) {
-					suffixRaw += projectedTokensPerMessage[i]!;
+				// LCP caches (Qwen, Claude, OpenAI): compute exact retained suffix A_t(c_j) from each candidate onward.
+				const suffixRawFrom = new Array<number>(messages.length + 1).fill(0);
+				for (let i = messages.length - 1; i >= earliestIdx; i--) {
+					suffixRawFrom[i] = suffixRawFrom[i + 1]! + projectedTokensPerMessage[i]!;
 				}
-				suffixTokensS = Math.max(0, suffixRaw - coldTokensB);
+				let coldFromJ = 0;
+				for (let j = candidates.length - 1; j >= 0; j--) {
+					const c = candidates[j]!;
+					coldFromJ += c.savingsTokens;
+					c.retainedAfterTokens = Math.max(0, suffixRawFrom[c.index]! - coldFromJ);
+				}
+				suffixTokensS = candidates[0]!.retainedAfterTokens;
 			}
 		}
 
@@ -703,18 +830,37 @@ export class VirtualPagingEngine {
 				? Math.max(0, Math.min(this.config.estimatedRemainingTurns, runtime.estimatedRemainingTurns))
 				: this.config.estimatedRemainingTurns;
 
+		const evaluateGate = (a: ReturnType<VirtualPagingEngine["analyzeColdCandidates"]>): BatchGateDecision => {
+			if (this.config.schedulingPolicy === "lazysweep") {
+				return evaluateLazySweepGate({
+					candidates: a.candidates.map((c) => ({
+						toolCallId: c.toolCallId,
+						savingsTokens: c.savingsTokens,
+						paidRentTokens: this.paidRent[c.toolCallId] ?? 0,
+						retainedAfterTokens: c.retainedAfterTokens,
+					})),
+					totalTokens: a.totalTokens,
+					contextWindow: runtime.contextWindow,
+					cachePriceRatio: runtime.cachePriceRatio,
+					cacheWriteMultiplier: runtime.cacheWriteMultiplier,
+					hardCeilingRatio: this.config.hardCeilingRatio,
+				});
+			}
+			return evaluateBatchPagingGate({
+				coldTokensB: a.coldTokensB,
+				suffixTokensS: a.suffixTokensS,
+				totalTokens: a.totalTokens,
+				contextWindow: runtime.contextWindow,
+				cachePriceRatio: runtime.cachePriceRatio,
+				cacheWriteMultiplier: runtime.cacheWriteMultiplier,
+				estimatedRemainingTurns: remTurns,
+				minBatchTokens,
+				hardCeilingRatio: this.config.hardCeilingRatio,
+			});
+		};
+
 		let analysis = this.analyzeColdCandidates(messages, runtime);
-		let gateDecision = evaluateBatchPagingGate({
-			coldTokensB: analysis.coldTokensB,
-			suffixTokensS: analysis.suffixTokensS,
-			totalTokens: analysis.totalTokens,
-			contextWindow: runtime.contextWindow,
-			cachePriceRatio: runtime.cachePriceRatio,
-			cacheWriteMultiplier: runtime.cacheWriteMultiplier,
-			estimatedRemainingTurns: remTurns,
-			minBatchTokens,
-			hardCeilingRatio: this.config.hardCeilingRatio,
-		});
+		let gateDecision = evaluateGate(analysis);
 
 		// On forced hard ceiling, narrow hot window to 15% (min 2 turns) to take one deep flush instead of bouncing.
 		const deepHotRatio = Math.min(this.config.hotWindowMaxRatio, 0.15);
@@ -727,17 +873,7 @@ export class VirtualPagingEngine {
 
 		if (atForcedCeiling) {
 			const deepAnalysis = this.analyzeColdCandidates(messages, runtime, deepHotRatio);
-			const deepDecision = evaluateBatchPagingGate({
-				coldTokensB: deepAnalysis.coldTokensB,
-				suffixTokensS: deepAnalysis.suffixTokensS,
-				totalTokens: deepAnalysis.totalTokens,
-				contextWindow: runtime.contextWindow,
-				cachePriceRatio: runtime.cachePriceRatio,
-				cacheWriteMultiplier: runtime.cacheWriteMultiplier,
-				estimatedRemainingTurns: remTurns,
-				minBatchTokens,
-				hardCeilingRatio: this.config.hardCeilingRatio,
-			});
+			const deepDecision = evaluateGate(deepAnalysis);
 			if (deepDecision.shouldFlush && deepAnalysis.candidates.length > 0) {
 				analysis = deepAnalysis;
 				gateDecision = deepDecision;
@@ -747,16 +883,32 @@ export class VirtualPagingEngine {
 		let didFlush = false;
 		let foldedInBatch = 0;
 		let reclaimedTokens = 0;
+		const sweepStart = gateDecision.sweepStartCandidateIdx ?? 0;
 		if (gateDecision.shouldFlush && analysis.candidates.length > 0) {
-			for (const c of analysis.candidates) {
+			const toSweep = analysis.candidates.slice(sweepStart);
+			for (const c of toSweep) {
 				this.foldedMap[c.toolCallId] = c.ref.handle;
 				this.updateManifestStatus(c.ref.refId, "folded");
+				delete this.paidRent[c.toolCallId];
 				reclaimedTokens += c.savingsTokens;
 				foldedInBatch += 1;
+			}
+			if (this.config.schedulingPolicy === "lazysweep" && sweepStart > 0) {
+				const r = Math.max(0.005, Math.min(1, Number.isFinite(runtime.cachePriceRatio) ? runtime.cachePriceRatio : 0.05));
+				for (let i = 0; i < sweepStart; i++) {
+					const c = analysis.candidates[i]!;
+					this.paidRent[c.toolCallId] = (this.paidRent[c.toolCallId] ?? 0) + r * c.savingsTokens;
+				}
 			}
 			this.flushCount += 1;
 			this.tokensSavedTotal += reclaimedTokens;
 			didFlush = true;
+			this.saveCheckpoint();
+		} else if (this.config.schedulingPolicy === "lazysweep" && analysis.candidates.length > 0) {
+			const r = Math.max(0.005, Math.min(1, Number.isFinite(runtime.cachePriceRatio) ? runtime.cachePriceRatio : 0.05));
+			for (const c of analysis.candidates) {
+				this.paidRent[c.toolCallId] = (this.paidRent[c.toolCallId] ?? 0) + r * c.savingsTokens;
+			}
 			this.saveCheckpoint();
 		}
 
