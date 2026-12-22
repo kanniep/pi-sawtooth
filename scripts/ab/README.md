@@ -28,18 +28,21 @@ Isolation flags: `-ne -nc -ns -np --no-themes --no-mcp -a --session-dir <store>`
 Built-in read/bash/edit/write tools remain. `--model`/`--thinking` pinned across arms.
 
 ## Run
+> **No-spend policy (MEASUREMENT.md):** live A/B is frozen. Non-dry-run executions refuse unless explicitly enabled with `--allow-live-spend` (or `PI_AB_ALLOW_LIVE_SPEND=1`) for an authorized, pre-registered exception. Use `ab:dry`, offline replay, hindcast, and analysis instead.
+
 ```bash
 npm run ab:dry                       # offline mock pipeline check (NO API spend)
-npm run ab -- --seeds 3              # LIVE: baseline-none vs sawtooth, all tasks, 3 seeds
-npm run ab -- --arms baseline-none,masking-only,summary-only,sawtooth --seeds 5
-npm run ab -- --fork <sid8> --seeds 2   # real-prefix matched blocks (fork a recorded session)
 npm run ab:analyze -- --in scripts/ab/results.jsonl
+# Authorized live exception only:
+npm run ab -- --allow-live-spend --seeds 3
+npm run ab -- --allow-live-spend --arms baseline-none,masking-only,summary-only,sawtooth --seeds 5
+npm run ab -- --allow-live-spend --fork <sid8> --seeds 2
 ```
 Flags: `--model` (default gemini-4-neon / $PI_AB_MODEL), `--thinking` (default medium),
-`--tasks all|long|id,id` (default `platform-evolution`), `--timeout` sec/run (default 2400),
+`--tasks all|long|id,id` (default `platform-evolution`), `--timeout` sec/run (default 4800),
 `--concurrency` (parallel blocks while keeping arms sequential & randomized within each block; default 1),
 `--summary-ratio` (default 0.15), `--milestone-gap-sec` + `--gap-every` (optional inter-milestone idle delay),
-`--soft-budget` (default 0.15), `--keep` (retain task dirs), `--out`, `--no-analyze`.
+`--soft-budget` (default 0.15), `--allow-live-spend` (required for non-dry-run), `--keep` (retain task dirs), `--out`, `--no-analyze`.
 
 Each run appends one RunResult to results.jsonl and saves raw events to runs/<block>/<arm>.jsonl.
 

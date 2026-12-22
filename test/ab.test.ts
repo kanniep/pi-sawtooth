@@ -232,6 +232,18 @@ describe("A/B dry-run end-to-end pipeline", () => {
 	});
 });
 
+describe("A/B live-spend guard", () => {
+	it("blocks non-dry-run experiments unless allowLiveSpend is explicitly set", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "ab-guard-"));
+		try {
+			await assert.rejects(
+				() => runExperiment({ arms: ["baseline-none", "sawtooth"], seeds: 1, seedOffset: 0, taskIds: ["platform-evolution"], model: "mock", thinking: "off", shuffleSeed: 1337, dryRun: false, piBin: "pi", timeoutSec: 10, keep: false, out: join(dir, "results.jsonl"), runsDir: join(dir, "runs"), rootDir: process.cwd() }),
+				/no-spend policy.*--allow-live-spend/s,
+			);
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	});
+});
+
 describe("A/B randomization", () => {
 	it("seeded shuffle is deterministic and permutes arm order", () => {
 		const a = shuffled(["baseline-none", "sawtooth", "masking-only"], createRng(99));

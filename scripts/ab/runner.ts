@@ -33,6 +33,7 @@ export interface RunnerOpts {
 	keep: boolean; out: string; runsDir: string; rootDir: string; summaryRatio?: number; softBudget?: number;
 	milestoneGapSec?: number; gapEvery?: number; concurrency?: number;
 	shippedExt?: string; expectedTurns?: number;
+	allowLiveSpend?: boolean;
 }
 
 // Unique run id prevents a later provider/run from overwriting an earlier run's raw
@@ -463,6 +464,9 @@ function runDryBlockArm(block: Block, arm: ArmName, orderIdx: number, opts: Runn
 }
 
 export async function runExperiment(opts: RunnerOpts): Promise<RunResult[]> {
+	if (!opts.dryRun && !opts.allowLiveSpend) {
+		throw new Error("LIVE A/B run blocked by no-spend policy (see MEASUREMENT.md). Use --dry-run, or pass --allow-live-spend / PI_AB_ALLOW_LIVE_SPEND=1 only for an explicit pre-registered exception.");
+	}
 	const blocks = buildBlocks(opts);
 	const taskIdxOf = new Map(TASKS.map((t, i) => [t.id, i]));
 	mkdirSync(opts.runsDir, { recursive: true });
@@ -522,6 +526,7 @@ function parseArgs(argv: string[]): RunnerOpts {
 		concurrency: Math.max(1, Number(get("--concurrency", "1"))),
 		shippedExt: has("--shipped-ext") ? get("--shipped-ext", "") : process.env.PI_AB_SHIPPED_EXT,
 		expectedTurns: has("--expected-turns") ? Math.max(1, Number(get("--expected-turns", "120"))) : undefined,
+		allowLiveSpend: has("--allow-live-spend") || process.env.PI_AB_ALLOW_LIVE_SPEND === "1",
 	};
 }
 

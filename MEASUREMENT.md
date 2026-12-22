@@ -2,7 +2,7 @@
 
 Companion to `RESEARCH.md` (technique map), `TECHNICAL.md` (architecture/proofs), and `scripts/ab/README.md` (live A/B harness). This file answers one question: **how do we know a change is a real improvement and not noise, luck, or overfitting?**
 
-> **Active spend policy: no further live API spend.** All evaluation uses the zero-live-spend stack in §3.9. Existing live A/B results remain historical evidence; do not run new live arms (`scripts/ab/runner.ts` without `--dry-run`) without an explicit, pre-registered exception. `npm run ab:dry` and all offline replay/hindcast/audit tools remain free.
+> **Active spend policy: no further live API spend.** All evaluation uses the zero-live-spend stack in §3.9. Existing live A/B results remain historical evidence; `scripts/ab/runner.ts` is fail-closed for non-dry-run executions and requires an explicit `--allow-live-spend` (or `PI_AB_ALLOW_LIVE_SPEND=1`) for an authorized, pre-registered exception. `npm run ab:dry` and all offline replay/hindcast/audit tools remain free.
 
 ---
 
@@ -152,6 +152,7 @@ Use this stack for all evaluation. Live A/B spend is frozen; only re-enable it w
 - **Paired randomized complete blocks**: identical task/repo/seed per block, seeded arm-order randomization, arm isolation via `-ne -nc -ns -np --no-themes --no-mcp` + `--session-dir` + `set_auto_compaction: false` on non-sawtooth RPC arms.
 - **Exact small-N sign-flip permutation p-value** (`exactSignFlipPOneSided`, enumerating `2^N` for `N ≤ 16`, fixed in `2d7a848`) and `!isError`-gated `compactCalls`/`recallCalls` counting.
 - **Long-horizon benchmark**: `platform-evolution` 22-milestone persistent RPC session with JIT docs, black-box contract grading (StaminaBench), 3 chat-only ConPACT charters audited late, hygiene check; 5-block Gemini confirmation + Qwen4-Max LCP pilot; offline dry-run tests.
+- **Fail-closed no-spend guard**: `runExperiment` refuses non-dry-run executions unless `allowLiveSpend` (`--allow-live-spend` / `PI_AB_ALLOW_LIVE_SPEND=1`) is explicitly set.
 
 ### 5.2 Concrete bugs & methodological gaps in `scripts/ab` (in priority order)
 0. **Three statistical bugs in `scripts/ab/analyze.ts` — Resolved:** `analyze.ts` now returns `null` for `costPerSolvedUsd` at `0` solves, runs paired ratio inference on `$/solved`, uses paired Student-*t* CIs at `N < 15` (cluster bootstrap at `N ≥ 15`), separates `zeroRegression` from Newcombe/Tango `formalNonInferior`, applies Holm-Bonferroni (`pHolm`), and reports unbiased `pass@k`, `pass^k`, and `mde80Pct`.
@@ -160,28 +161,24 @@ Use this stack for all evaluation. Live A/B spend is frozen; only re-enable it w
 3. **Pseudoreplication risk.** Report milestones/330 as clustered within sessions; primary inference stays session/block level; use hierarchical/cluster bootstrap for milestone/charter/probe rates.
 4. **Single task family / no held-out final set.** Add at least one held-out task family + held-out provider/window for frozen-candidate evaluation; split acceptance vs final like SoL-Pi.
 5. **Missing recurring-detail probes.** Charters cover 3 standing rules; add Compact-Bench-style exact-fact probes introduced in M1–M3 and checked at M15–M22 (silent fact retention).
-6. **Telemetry gaps & edge-case bugs (`protocol.ts`, `runner.ts`):**
-   - Missing aggregates in `RunResult`/`analyze`: `tokenTurnArea` (`Σ promptTokens`), within-turn vs turn-boundary vs post-fold cache hit%, fold latency / turn-time share%, fold landing tokens, realized break-even turns, price-table version, git SHA / task hash, actual model snapshot ID.
-   - `reReadCalls` (`protocol.ts:189`) increments on `tool_execution_start` before checking `!isError`, keys only on `path.replace(/^\.\//, "") + "#" + (offset ?? 1)` (missing `taskDir` absolute-vs-relative path aliases, overlapping line ranges, and `bash` `cat`/`sed` reads).
-   - `wallMs` (`protocol.ts:154, 233`) derives `endedAt` solely from event timestamps rather than process-exit `Date.now()`, undercounting RPC events lacking top-level `timestamp` (e.g. `compaction_end`).
+6. **Telemetry gaps & edge-case bugs (`protocol.ts`, `runner.ts`) — Partially resolved:** `tokenTurnArea`, `cacheHitPostFoldPct`, `gitSha`, `timedOut`, and `wallMs` honoring `meta.endedAt` are implemented; `reReadCalls` now ignores failed reads and normalizes `taskDir`/`file_path`/string offsets. Still missing: within-turn vs turn-boundary hit%, fold latency / turn-time share%, fold landing tokens, realized break-even turns, price-table version, task hash, actual model snapshot ID, `thinkingTokens`, `auxCallCount`/`auxCostUsd` (summarizer cost exists), `failedReason`; `reReadCalls` still misses overlapping line ranges and `bash` `cat`/`sed` reads.
 7. **RPC fork & compaction-trigger asymmetry (`runner.ts:120, 168, 340-358`).** `--fork <sid8>` is only wired into single-prompt `runLiveBlockArm`, not `runLiveRpcBlockArm` (and does not snapshot mid-session fold boundaries for Compact-Bench paired continuations). Also in RPC mode, `runner.ts` triggers `summary-only` `compact` *between* milestones (`runner.ts:340-358`) whereas `sawtooth` folds *intra-turn* via `compact_context` — document or align intra-turn triggering (`arms/summary-only.ts`).
 8. **Auxiliary cost completeness & attrition policy.** Ensure every auxiliary LLM call (summarizer, keep-alive, reducer, judge) is billed into total cost + tokens; define ITT vs per-protocol explicitly and record timeouts/aborts.
 9. **Order/cache contamination checks.** Regress block deltas on `orderIdx`; pin model snapshot/thinking; isolate `--session-dir` per run rather than sharing `runs/sessions` across arms.
 10. **Hindcast fixture fragility (`test/sim.test.ts:189-200`).** **Resolved:** committed immutable anonymized real v3 trace `test/fixtures/hindcast-real-v3.jsonl`; CI now executes deterministically (`calls=94`, `actualHit=91.3%`, `simHit=92.5%`, `ctx MAPE=5.3%`, `cost error=-6.1%`). The earlier synthetic `hindcast-native-v2.jsonl` was removed; real-trace hindcast remains within predeclared tolerances.
-11. **Multiplicity & candidate elimination.** Add Holm correction and predeclare primary contrast; avoid selecting winners from raw p-values.
+11. **Multiplicity & candidate elimination — Resolved (Holm in `analyze.ts`):** `pHolm` adjusts across comparisons; predeclaring one primary contrast remains a prereg process requirement.
 12. **Process / lucky-pass metrics.** Add deterministic checks: final verification test passed, no repeated failed edits, re-read churn; optionally Lucky/Solid/Ideal tiers.
 13. **Latency/UX secondary metrics.** Track wall time per session/milestone and fold overhead % of turn time (CompactionBench metric).
-14. **pass^k reporting.** With k blocks, report both pass@k and pass^k (all k succeed).
+14. **pass^k reporting — Resolved:** `analyze.ts` reports unbiased `pass@k` and `pass^k` (see §5.2 item 0).
 
 ---
 
 ## 6. Upgrade plan for `scripts/ab` (concrete)
 
 ### P0 — statistical validity + pre-registration
-- Add `scripts/ab/prereg/TEMPLATE.md` and one prereg file per live experiment; reference from results report.
-- Add power/MDE calculation + block-variance summary in `analyze.ts` (or helper script); report observed MDE and whether N is adequate.
-- Fix `analyze.ts`: return `null`/`∞` for `$/solved` when `solved === 0`; run paired ratio inference on `$/solved` (and `$/score`) when solve `< 100%`; replace naive small-N percentile bootstrap with paired Student-*t* / Hodges-Lehmann permutation CI (BCa for `N ≥ 15`); replace point-estimate `nonInferior` check with Tango/Newcombe paired score lower bound + explicit small-N zero-regression flag; add Holm correction and unbiased `pass@k` / `pass^k`.
-- Pin immutable trace fixtures for hindcast tests; make CI independent of local `~/.pi/agent/sessions`.
+- `scripts/ab/prereg/TEMPLATE.md` and v3/v3.1/v4 preregs exist; add SHA-256 hash of `analyze.ts` to each prereg before any future authorized run.
+- `analyze.ts` now implements `null` `$/solved` at 0 solves, paired ratio inference, paired Student-*t* CIs for `N < 15` (cluster bootstrap for `N ≥ 15`), Tango/Newcombe paired score lower bound + small-N zero-regression flag, Holm correction, unbiased `pass@k`/`pass^k`, and MDE (see §5.2 item 0).
+- Immutable trace fixture pinned (`test/fixtures/hindcast-real-v3.jsonl`); CI independent of local sessions (see §5.2 item 10).
 
 ### P0 — telemetry for the metrics that matter
 - Extend `RunResult`/`protocol.ts` with: `tokenTurnArea`, `cacheHitWithinTurnPct`, `cacheHitPostFoldPct`, `foldLatencyMs`, `foldTurnTimeSharePct`, `foldLandingTokens`, `realizedBreakEvenTurns`, `auxCallCount`, `auxCostUsd`, `priceTableVersion`, `gitSha`, `taskHash`, `modelId`, `aborted`, `timeout`, `failedReason`.
