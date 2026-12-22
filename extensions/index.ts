@@ -251,6 +251,9 @@ export default function freehandExtension(pi: ExtensionAPI): void {
 				sessionDir,
 				cwd: ctx.cwd,
 				contextWindow: ctx.model?.contextWindow ?? null,
+				onImageUnavailable: () => {
+					if (ctx.hasUI) ctx.ui.notify("Freehand: some saved images are unavailable. Using text placeholders.", "warning");
+				},
 			});
 			if (!loadFromDisk || !manager.loadExistingState(ctx.model)) {
 				manager.resetFromMessages(getBranchMessages(ctx));

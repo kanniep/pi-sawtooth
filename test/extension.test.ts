@@ -3,7 +3,7 @@
  */
 
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -249,6 +249,42 @@ describe("pi-freehand extension lifecycle", () => {
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 			rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	it("keeps sending curated context after screenshot cleanup, even if its snapshot goes missing", async (t) => {
+		const root = mkdtempSync(join(tmpdir(), "pi-freehand-images-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = join(root, "agent-dir");
+		t.after(() => {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			rmSync(root, { recursive: true, force: true });
+		});
+		const h = createMockHarness(root, "image-session");
+		await h.emit("session_start", { type: "session_start", reason: "startup" });
+		const session = join(process.env.PI_CODING_AGENT_DIR, "freehand", "sessions", "image-session");
+		const transcript = join(session, "transcript.jsonl");
+		const original = { role: "user", content: "pruned history", timestamp: 1000 };
+		const context = () => h.emit("context", { type: "context", messages: [original] });
+		await context();
+		const screenshot = join(root, "preview.gif");
+		const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
+		writeFileSync(screenshot, gif);
+		appendFileSync(transcript, '{"replaces":[0,0],"content":"summary"}\n');
+		appendFileSync(transcript, '{"role":"user","content":[{"type":"image","path":"preview.gif"}]}\n');
+		const before = await context();
+		assert.equal(before.messages[0].content[1].type, "image");
+		rmSync(screenshot);
+		assert.deepEqual((await context()).messages[0].content, before.messages[0].content);
+
+		rmSync(join(session, ".state", "images"), { recursive: true });
+		writeFileSync(screenshot, gif); // Reusing the path must not rebind an old attachment.
+		const after = await context();
+		assert.match(after.messages[0].content, /^summary\n\n\[Freehand: image unavailable: preview\.gif\]/);
+		assert.ok(!JSON.stringify(after.messages).includes("pruned history"));
+		assert.equal((await context()).messages[0].content, after.messages[0].content);
+		assert.equal(h.notifications.filter((n) => n.level === "warning").length, 1);
+		assert.deepEqual(await h.emit("session_before_compact", { reason: "threshold" }), { cancel: true });
 	});
 
 	it("respects --no-freehand CLI flag and reverts transcript on API error after pending edit", async () => {

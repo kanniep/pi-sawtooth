@@ -46,6 +46,12 @@ pi --no-freehand   # 启动时保持普通 Pi 模式
 | `/freehand bar [on\|off]` | 开关底部 Freehand 状态栏 |
 | `/freehand prompt` | 查看当前生效的系统提示词 |
 
+### 本地图片
+
+Freehand 接受通过路径添加的图片后，会在会话的 `.state/images/` 目录中保存副本。`transcript.jsonl` 的图片块中仅增加 `snapshot` 引用，不写入图片数据。编辑其他文字时请保留此引用。要查看更新后的图片，请用相同路径追加新条目。
+
+从模型上下文中移除图片不会删除磁盘上的副本。副本随会话保留，供恢复会话和回滚时使用。删除对应的 Freehand 会话目录即可删除这些副本。Freehand 不会打开已移除的图片。如果旧会话中的图片在保存副本前就已被隐藏，撤销该编辑时会显示占位符，不会加载同一路径下的新文件。
+
 ## 配置
 
 在 `~/.pi/agent/settings.json`（或受信任项目的 `.pi/settings.json`）里添加 `"pi-freehand"`：
