@@ -6,11 +6,22 @@
 
 > Current release: **`v4.3`** — see [VERSIONS.md](./VERSIONS.md) and [GitHub Releases](https://github.com/kanniep/pi-sawtooth/releases).
 
-## Results at a Glance
+## Compared to Stock Pi
 
-- **Lower cost:** **−21.8%** vs no compaction on multi-block Gemini 4 Neon sessions (`$4.32` vs `$5.52`), and **−3.0% to −5.2%** vs `v4.2` across 47 held-out real sessions on 5 provider cache regimes (Qwen `p<0.001`, Claude `p=0.004`).
-- **Fewer turns / faster sessions:** **8.2 fewer turns** than built-in compaction at 15% (`93.8` vs `102.0`) and **26 fewer turns** than per-turn masking (`93.8` vs `120.0`), with **zero extra summarizer calls**.
+Live paired benchmark on Gemini 4 Neon (5 blocks × 22-milestone coding sessions, 110 milestones per arm, 100% solved in every arm):
+
+| Setup | Avg Cost / Session | Avg Turns | Peak Context | Extra Summarizer Bill |
+|---|---:|---:|---:|---:|
+| **pi-sawtooth** *(15% budget)* | **$4.32** | **93.8** | **162k** | **$0.00** |
+| Stock Pi — built-in compaction @ 15% | $5.28 | 102.0 | 167k | $0.46 |
+| Stock Pi — default no compaction (1M) | $5.52 | 88.8 | 306k | $0.00 |
+
+- **vs stock default (no compaction):** **−21.8% cost** (`−$1.20/session`, 95% CI `[−$1.71, −$0.85]`, `p = 0.0313`, 5/5 blocks), **half the peak context** (`162k` vs `306k`), and `−44%` cache-read volume.
+- **vs built-in compaction @ 15%:** **−18.3% cost** (`−$0.97/session`, `p = 0.0313`, 5/5 blocks), **8.2 fewer turns**, **37.5% fewer file re-reads**, and no external summarizer call.
+- **LCP provider pilot (Qwen4-Max):** **−52.8% cost** vs stock default (`$2.70` vs `$5.71`); stock built-in compaction dropped a standing-rule charter (2/3 rules kept) while pi-sawtooth kept 3/3.
 - **Tool-heavy workloads:** programmatic paging alone cuts offline 120-step coding cost by **−28% to −56%** depending on provider.
+
+*Live multi-block table is the v2 baseline; v4.3 adds a further **−3.0% to −5.2%** savings vs v4.2 across 47 held-out real sessions on 5 provider cache regimes.*
 
 ---
 
