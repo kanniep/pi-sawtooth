@@ -11,14 +11,14 @@ permissions:
 jobs:
   collaborator-check:
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
-      PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      REPO: ${{ github.repository }}
-      REPO_OWNER: ${{ github.repository_owner }}
     steps:
       - name: Verify PR author is a collaborator
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
           if [[ "$PR_AUTHOR" == "$REPO_OWNER" || "$PR_AUTHOR" == "dependabot[bot]" ]]; then
