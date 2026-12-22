@@ -7,7 +7,7 @@
  *
  * Cost = $0, LLM variance = 0%.
  */
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -150,7 +150,19 @@ function replayPolicy(
 	const dir = mkdtempSync(join(tmpdir(), `replay-${mode}-`));
 	try {
 		const eng = mode === "none" ? null : new VirtualPagingEngine(dir, { schedulingPolicy: mode });
-		const lcp = new OwnCacheLcpMeter();
+		const sigCache = new WeakMap<PagingMessageLike, { sig: string; tokens: number }>();
+		const getSig = (m: PagingMessageLike) => {
+			let e = sigCache.get(m);
+			if (!e) {
+				e = {
+					sig: JSON.stringify({ role: m.role, toolCallId: m.toolCallId, content: m.content }),
+					tokens: estimateMessageTokens(m, 3.8),
+				};
+				sigCache.set(m, e);
+			}
+			return e;
+		};
+		let prevSigs: string[] = [];
 		const history: PagingMessageLike[] = [];
 		const calls: CallCacheSample[] = [];
 		let peakCtx = 0;
@@ -188,10 +200,26 @@ function replayPolicy(
 				}
 			}
 
-			const m = lcp.measure(projected, { headSnapshotCache: regime.headSnapshotCache });
-			const totalTok = m.promptTokens;
+			let totalTok = 0;
+			const curSigs: string[] = new Array(projected.length);
+			const curToks: number[] = new Array(projected.length);
+			for (let i = 0; i < projected.length; i++) {
+				const e = getSig(projected[i]!);
+				curSigs[i] = e.sig;
+				curToks[i] = e.tokens;
+				totalTok += e.tokens;
+			}
+			let matchCount = 0;
+			const lim = Math.min(prevSigs.length, curSigs.length);
+			while (matchCount < lim && prevSigs[matchCount] === curSigs[matchCount]) matchCount += 1;
+			const prefixBroken = prevSigs.length > 0 && matchCount < prevSigs.length;
+			let lcpTok = 0;
+			if (!(regime.headSnapshotCache && prefixBroken)) {
+				for (let i = 0; i < matchCount; i++) lcpTok += curToks[i]!;
+			}
+			prevSigs = curSigs;
 			if (totalTok > peakCtx) peakCtx = totalTok;
-			const cacheRead = Math.min(totalTok, m.lcpTokens);
+			const cacheRead = Math.min(totalTok, lcpTok);
 			const uncached = Math.max(0, totalTok - cacheRead);
 			const isExplicit = regime.cacheWriteMultiplier > 1.0;
 			const cacheWrite = isExplicit ? uncached : 0;
@@ -261,6 +289,122 @@ function runScenario(label: string, turns: readonly ReplayTurn[]): void {
 			].join(" | "),
 		);
 	}
+}
+
+function collectJsonlFiles(dir: string, out: Array<{ path: string; size: number; mtimeMs: number }> = []): Array<{ path: string; size: number; mtimeMs: number }> {
+	for (const ent of readdirSync(dir, { withFileTypes: true })) {
+		const p = join(dir, ent.name);
+		if (ent.isDirectory()) collectJsonlFiles(p, out);
+		else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+			const st = statSync(p);
+			if (st.size >= 50_000 && st.size <= 5_000_000) out.push({ path: p, size: st.size, mtimeMs: st.mtimeMs });
+		}
+	}
+	return out;
+}
+
+function quantile(sorted: readonly number[], q: number): number {
+	if (sorted.length === 0) return 0;
+	const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(q * (sorted.length - 1))));
+	return sorted[idx]!;
+}
+
+function twoSidedSignTestP(wins: number, losses: number): number {
+	const n = wins + losses;
+	if (n === 0) return 1;
+	const k = Math.min(wins, losses);
+	// Exact binomial tail sum 2 * sum_{i=0..k} C(n, i) / 2^n
+	let log2Pow = n;
+	let prob = 0;
+	let comb = 1;
+	for (let i = 0; i <= k; i++) {
+		if (i > 0) comb = (comb * (n - i + 1)) / i;
+		prob += comb / 2 ** log2Pow;
+	}
+	return Math.min(1, 2 * prob);
+}
+
+function runCorpusReplay(corpusDir: string, limit: number): void {
+	const files = collectJsonlFiles(corpusDir).sort((a, b) => b.mtimeMs - a.mtimeMs);
+	const sessions: Array<{ name: string; turns: ReplayTurn[]; toolCount: number }> = [];
+	for (const f of files) {
+		if (sessions.length >= limit) break;
+		const turns = loadRealHindcastTurns(f.path);
+		const toolCount = turns.reduce((s, t) => s + t.messages.filter((m) => m.role === "toolResult").length, 0);
+		if (turns.length < 15 || turns.length > 250 || toolCount < 10) continue;
+		sessions.push({ name: f.path.split("/").slice(-2).join("/"), turns, toolCount });
+	}
+	const shortN = sessions.filter((s) => s.turns.length < 40).length;
+	const medN = sessions.filter((s) => s.turns.length >= 40 && s.turns.length < 80).length;
+	const longN = sessions.filter((s) => s.turns.length >= 80).length;
+	console.log(`\n=== Real Session Corpus Replay (${sessions.length} sessions: ${shortN} short <40t, ${medN} med 40-79t, ${longN} long 80+t) ===`);
+	console.log(["Regime", "Tot None", "Tot v4.2", "Tot v4.3", "Weighted Δ", "Median Δ", "P10 / P90", "W / T / L", "Sign p", "Active(4.2/4.3)"].join(" | "));
+	for (const reg of REGIMES) {
+		let totNone = 0, tot42 = 0, tot43 = 0;
+		let wins = 0, ties = 0, losses = 0;
+		let act42 = 0, act43 = 0;
+		const deltas: number[] = [];
+		const byBucket: Record<string, { d42: number; d43: number; n: number; w: number; l: number }> = {
+			short: { d42: 0, d43: 0, n: 0, w: 0, l: 0 },
+			med: { d42: 0, d43: 0, n: 0, w: 0, l: 0 },
+			long: { d42: 0, d43: 0, n: 0, w: 0, l: 0 },
+		};
+		for (const s of sessions) {
+			const rNone = replayPolicy(s.turns, reg, "none");
+			const r42 = replayPolicy(s.turns, reg, "fixed_horizon");
+			const r43 = replayPolicy(s.turns, reg, "lazysweep");
+			totNone += rNone.inputCostUsd;
+			tot42 += r42.inputCostUsd;
+			tot43 += r43.inputCostUsd;
+			if (r42.flushes > 0) act42 += 1;
+			if (r43.flushes > 0) act43 += 1;
+			const pct = r42.inputEquivTokens > 0 ? (r43.inputEquivTokens / r42.inputEquivTokens - 1) * 100 : 0;
+			deltas.push(pct);
+			const b = s.turns.length < 40 ? byBucket.short! : s.turns.length < 80 ? byBucket.med! : byBucket.long!;
+			b.d42 += r42.inputCostUsd;
+			b.d43 += r43.inputCostUsd;
+			b.n += 1;
+			if (pct < -0.05) { wins += 1; b.w += 1; }
+			else if (pct > 0.05) { losses += 1; b.l += 1; }
+			else ties += 1;
+		}
+		const sorted = [...deltas].sort((a, b) => a - b);
+		const wDelta = tot42 > 0 ? ((tot43 / tot42 - 1) * 100).toFixed(2) + "%" : "0.00%";
+		const med = quantile(sorted, 0.5).toFixed(2) + "%";
+		const p10 = quantile(sorted, 0.1).toFixed(1) + "%";
+		const p90 = quantile(sorted, 0.9).toFixed(1) + "%";
+		const pVal = twoSidedSignTestP(wins, losses);
+		console.log(
+			[
+				reg.name.padEnd(36),
+				"$" + totNone.toFixed(2).padStart(6),
+				"$" + tot42.toFixed(2).padStart(6),
+				"$" + tot43.toFixed(2).padStart(6),
+				wDelta.padStart(8),
+				med.padStart(8),
+				`${p10}/${p90}`.padStart(12),
+				`${wins}/${ties}/${losses}`.padStart(9),
+				(pVal < 0.001 ? "<0.001" : pVal.toFixed(3)).padStart(6),
+				`${act42}/${act43}`.padStart(7),
+			].join(" | "),
+		);
+		const bLine = (["short", "med", "long"] as const)
+			.map((k) => {
+				const b = byBucket[k]!;
+				const d = b.d42 > 0 ? ((b.d43 / b.d42 - 1) * 100).toFixed(2) : "0.00";
+				return `${k}(n=${b.n}): ${d}% (${b.w}W/${b.l}L)`;
+			})
+			.join(" | ");
+		console.log(`   └─ ${bLine}`);
+	}
+}
+
+const corpusIdx = process.argv.indexOf("--corpus");
+if (corpusIdx >= 0 && process.argv[corpusIdx + 1]) {
+	const limIdx = process.argv.indexOf("--limit");
+	const limit = limIdx >= 0 ? Math.max(1, Number(process.argv[limIdx + 1]) || 40) : 40;
+	runCorpusReplay(process.argv[corpusIdx + 1]!, limit);
+	process.exit(0);
 }
 
 const realTurns = loadRealHindcastTurns("test/fixtures/hindcast-real-v3.jsonl");
