@@ -105,6 +105,16 @@ Before a live run, commit `scripts/ab/prereg/<experiment-id>.md` containing:
 - Digital-twin/simulator is for **policy sweeps and counterfactuals**, never sole evidence for a savings claim.
 - Hindcast validation must reproduce real billed context/cost/cache hit within predeclared tolerances (e.g., ctx MAPE <15%, cost error <15%, hit error <5 pp) on **immutable pinned trace fixtures**, not live mutable session logs.
 
+### 3.9 Zero-live-spend measurement stack (default)
+Use this stack for all routine evaluation; reserve live A/B spend for changes that survive it and clear the live MDE bar (§3.2).
+- **Offline counterfactual replay** (`scripts/replay-lazysweep.ts --corpus <dir>`; immutable fixture `test/fixtures/hindcast-real-v3.jsonl`): compare `none` / `fixed_horizon` / `lazysweep` / exact DP `OPT` across provider cache regimes. Report input-equivalent cost, `optimality_gap_pct`, `rewriteSpendSharePct` (`rw$%`), quadratic prefill/decode proxies, flushes, sign test, and P10/P90.
+- **Hindcast validation** (`scripts/sim.ts` hindcast / `--real <sid8>`): check the calibrated digital twin against real provider invoices on pinned fixtures before trusting simulator sweeps.
+- **Deterministic fold audits**: `auditSummaryIdentifierHallucinations` against archived `#start..#end` entries; F2 4-anchor checks (verified vs open, verbatim IDs, architectural `why`); frozen pre-fold fork continuity when snapshots exist.
+- **Re-analysis of existing live results**: run `scripts/ab/analyze.ts` on `scripts/ab/results-*.jsonl` for paired deltas, exact sign-flip p, paired-t/Hodges-Lehmann CIs, MDE, Holm correction, `$/solved`, unbiased `pass@k`/`pass^k`, and non-inferiority bounds — zero new spend.
+- **Simulator policy sweeps** (`scripts/sim.ts`, `PI_AB_SOFT_BUDGET` env override): sensitivity and mechanism gating only, never sole evidence for a savings claim (§3.8).
+- **Trace-derived process metrics**: token-turn area, fold landing/break-even, rewrite spend share, re-reads, tool errors, `thinkingTokens` vs visible output, clustered at session/block level.
+- **Promotion rule**: freeze candidate, replay offline first; only spend live A/B when the offline effect exceeds the pre-registered live MDE (e.g. 13.6% vs baseline at `N = 5` on `platform-evolution`), and pre-register the run.
+
 ---
 
 ## 4. Statistical analysis rules
@@ -144,7 +154,7 @@ Before a live run, commit `scripts/ab/prereg/<experiment-id>.md` containing:
 ### 5.2 Concrete bugs & methodological gaps in `scripts/ab` (in priority order)
 0. **Three statistical bugs in `scripts/ab/analyze.ts` — Resolved:** `analyze.ts` now returns `null` for `costPerSolvedUsd` at `0` solves, runs paired ratio inference on `$/solved`, uses paired Student-*t* CIs at `N < 15` (cluster bootstrap at `N ≥ 15`), separates `zeroRegression` from Newcombe/Tango `formalNonInferior`, applies Holm-Bonferroni (`pHolm`), and reports unbiased `pass@k`, `pass^k`, and `mde80Pct`.
 1. **Pre-registration artifacts (`scripts/ab/prereg/`) — Partially resolved:** `TEMPLATE.md` and v3/v3.1/v4 preregs exist; still add **SHA-256 hash of `analyze.ts`** pre-run (`2612.28038` App. E).
-2. **Offline DP hindsight-optimum (`OPT`) & cause-labelled cache replay missing (`sim.ts`, `report.ts`) — Open (`v4.3`):** add `O(T²)` / `O(G·T³)` exact hindsight-optimal sweep DP (`optimality_gap_pct`), `rewrite_spend_share_pct`, infinite-cache byte-LCP oracle (`delta_new` vs `miss_rewrite` vs `miss_eviction`), and deterministic summary identifier-hallucination scanning.
+2. **Offline DP hindsight-optimum (`OPT`) & cause-labelled cache replay — Resolved (`v4.3`):** `scripts/metrics.ts` implements `computeHindsightOptimalFullSweepDP`, `computeFramesCacheAttribution` (`rewriteSpendSharePct`, infinite-cache rewrite-vs-eviction oracle, quadratic prefill/decode proxies), and `auditSummaryIdentifierHallucinations`; wired into `scripts/report.ts` (`rewriteSpendSharePct`) and `scripts/replay-lazysweep.ts`; covered by `test/metrics.test.ts`.
 3. **Pseudoreplication risk.** Report milestones/330 as clustered within sessions; primary inference stays session/block level; use hierarchical/cluster bootstrap for milestone/charter/probe rates.
 4. **Single task family / no held-out final set.** Add at least one held-out task family + held-out provider/window for frozen-candidate evaluation; split acceptance vs final like SoL-Pi.
 5. **Missing recurring-detail probes.** Charters cover 3 standing rules; add Compact-Bench-style exact-fact probes introduced in M1–M3 and checked at M15–M22 (silent fact retention).
