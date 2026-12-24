@@ -21,7 +21,7 @@ Live paired benchmark on Gemini 4 Neon (5 blocks × 22-milestone coding sessions
 - **LCP provider pilot (Qwen4-Max):** **−52.8% cost** vs stock default (`$2.70` vs `$5.71`); stock built-in compaction dropped a standing-rule charter (2/3 rules kept) while pi-sawtooth kept 3/3.
 - **Tool-heavy workloads:** programmatic paging alone cuts offline 120-step coding cost by **−28% to −56%** depending on provider.
 
-*Live multi-block table is the v2 baseline; v4.3 adds a further **−3.0% to −5.2%** savings vs v4.2 across 47 held-out real sessions on 5 provider cache regimes.*
+*Live multi-block table is the v2 baseline; v4.3 adds a further **−3.0% to −5.2%** savings vs v4.2 across 47 held-out real sessions on 5 provider cache regimes. v5.0 keeps token cost flat (`+0.0%` offline delta) while cutting per-turn CPU overhead by **17.9x–25.4x** and checkpoint writes by **−99.2%** vs `v4.4`+hygiene (`f251641`).*
 
 ---
 
@@ -51,6 +51,9 @@ Standard compaction on long sessions usually falls into one of three traps:
 - **Programmatic tool paging** — bulky non-error tool outputs move to `refs/` and can be fetched back with `read_ref`; errors and hot outputs are exempt.
 - **Lossless recall** — folded messages remain on disk and are retrievable by span or grep.
 - **Local image snapshots** — `{"type":"image","path":"..."}` inputs are pinned to session-local snapshots across rewrites, resumes, and reverts; raw JSONL stays free of base64 payloads.
+- **Per-turn fast path (`v5.0`)** — content-verified `WeakMap` message token/fingerprint cache, 3-tier `O(1) / O(Δ) / O(N)` `syncFromSession`, turn-deduped/dirty-gated rent checkpoints, and a `>=92%` overflow emergency sweep.
+- **Two-tier cross-session continuity (`v5.0`)** — zero dynamic startup prompt tokens. Local BM25 session shards (`ProjectRecordStore`) and a repo-verified `LEDGER.md` (`MUST` verbatim check + live SHA-256/`#symbol` staleness verification) are pulled on demand via `read_ref` (`query`, `id:"ledger"`, `id:"handoff"`, `sessionId`) and updated via `compact_context({ledger:[...]})`.
+- **U-curve reset advisor (`v5.0`)** — emits a cooldown-gated `[m]` tip when multi-fold depth, repeated failed commands, or topic shifts indicate a fresh session is cleaner.
 - **`[m]` budget meter** — shows context fill and suggests when to curate; includes a 3-turn grace window and a hard ceiling guard.
 
 ---
@@ -79,12 +82,15 @@ pi update --extensions
 Inside Pi:
 
 - `/transcript` — inspect turn count, context budget, active span, and fold count.
+- `/handoff [next step]` — compile a `<=40`-line repo-verified `HANDOFF.md` baton for a fresh session.
+- `/ledger [search <query>]` — check repo-verified `LEDGER.md` status or search entries.
 - `/footer` — toggle the sawtooth footer (off restores the stock Pi footer).
 
 From a checkout:
 
 ```bash
 npm install && npm run check      # typecheck + test suite
+npm run bench:hotpath             # per-turn CPU & checkpoint I/O microbenchmark
 npm run report                    # cross-session cost, cache-hit%, and fold KPIs
 npm run bench                     # counterfactual replay benchmark
 npm run sim -- --fast             # calibrated prefix-cache simulation
@@ -113,6 +119,7 @@ npm run sim -- --fast             # calibrated prefix-cache simulation
 
 - **[VERSIONS.md](./VERSIONS.md)** — tagged release history and test status.
 - **[TECHNICAL.md](./TECHNICAL.md)** — cache-economics equations, architecture, and benchmark tables.
+- **[PLAN.md](./PLAN.md)** — v5.0 architecture spec (fast path + two-tier cross-session continuity).
 - **[RESEARCH.md](./RESEARCH.md)** — literature survey behind the design.
 - **[MEASUREMENT.md](./MEASUREMENT.md)** — evaluation methodology and metrics.
 - **[COMPARISON.md](./COMPARISON.md)** — comparison with `pi-vctx`.
