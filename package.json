@@ -1,6 +1,6 @@
 {
   "name": "pi-sawtooth",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "description": "Cache-optimal self-managed working memory for standard Pi: append-only editable transcript, two-regime cache-aware compaction planner (tail-surgical + sawtooth fold), lossless recall, [m] budget meter. Hard fork of xiyanzhou/pi-freehand.",
   "type": "module",
   "license": "MIT",
