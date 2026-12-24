@@ -10,6 +10,7 @@
  * - LLM sawtooth folds (compact_context) remain available for assistant prose / decisions.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -559,7 +560,24 @@ export function computeHotStartIndex(
 
 // ---- Artifact Key + Handle Formatting ---- //
 
-function extractArtifactInfo(toolName: string, input?: Record<string, unknown>): { artifactKey: string; summaryTarget: string } {
+function extractCodeSummaryTarget(code: string): string {
+	for (const rawLine of code.split("\n")) {
+		const line = rawLine.trim();
+		if (!line || line.startsWith("//")) continue;
+		return line.replace(/\s+/g, " ").slice(0, 48);
+	}
+	return "script";
+}
+
+function shortStableHash(text: string): string {
+	return createHash("sha256").update(text).digest("hex").slice(0, 12);
+}
+
+function extractArtifactInfo(
+	toolName: string,
+	input?: Record<string, unknown>,
+	toolCallId?: string,
+): { artifactKey: string; summaryTarget: string } {
 	const t = toolName.trim().toLowerCase();
 	if (input && typeof input === "object") {
 		const rawPath =
@@ -581,6 +599,26 @@ function extractArtifactInfo(toolName: string, input?: Record<string, unknown>):
 			const pat = input.pattern.slice(0, 48);
 			return { artifactKey: `search:${t}:${pat}`, summaryTarget: pat };
 		}
+		if (typeof input.code === "string" && input.code.trim().length > 0) {
+			const normCode = input.code.trim();
+			return {
+				artifactKey: `${t}:${shortStableHash(normCode)}`,
+				summaryTarget: extractCodeSummaryTarget(normCode),
+			};
+		}
+		const keys = Object.keys(input).sort();
+		if (keys.length > 0) {
+			let serialized = "";
+			try {
+				serialized = JSON.stringify(input, keys);
+			} catch {
+				serialized = keys.join(",");
+			}
+			return { artifactKey: `${t}:${shortStableHash(serialized)}`, summaryTarget: t };
+		}
+	}
+	if (toolCallId) {
+		return { artifactKey: `call:${t}:${toolCallId}`, summaryTarget: t };
 	}
 	return { artifactKey: `tool:${t}`, summaryTarget: t };
 }
@@ -737,7 +775,7 @@ export class VirtualPagingEngine {
 		}
 
 		const { text: rawText, hasNonText } = extractTextAndMedia(effectiveContent);
-		const { artifactKey, summaryTarget } = extractArtifactInfo(input.toolName, input.input);
+		const { artifactKey, summaryTarget } = extractArtifactInfo(input.toolName, input.input, input.toolCallId);
 
 		// Fault detection: re-reading an already-folded artifact pins it without mutating historical handles.
 		let detectedFault = false;
@@ -834,13 +872,16 @@ export class VirtualPagingEngine {
 		coldTokensB: number;
 		suffixTokensS: number;
 		totalTokens: number;
+		activeToolCallIds: Set<string>;
 	} {
 		const cpt = runtime.charsPerToken ?? 3.8;
 		const len = messages.length;
 		const projectedTokensPerMessage = new Array<number>(len);
+		const activeToolCallIds = new Set<string>();
 		let totalTokens = 0;
 		for (let i = 0; i < len; i++) {
 			const m = messages[i]!;
+			if (m.role === "toolResult" && m.toolCallId) activeToolCallIds.add(m.toolCallId);
 			const tok =
 				m.role === "toolResult" && m.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, m.toolCallId)
 					? MESSAGE_FRAMING_TOKENS + estimateTextTokens(this.foldedMap[m.toolCallId]!, cpt)
@@ -908,7 +949,7 @@ export class VirtualPagingEngine {
 			}
 		}
 
-		return { candidates, coldTokensB, suffixTokensS, totalTokens };
+		return { candidates, coldTokensB, suffixTokensS, totalTokens, activeToolCallIds };
 	}
 
 	public projectMessages<T extends PagingMessageLike>(
@@ -972,6 +1013,15 @@ export class VirtualPagingEngine {
 			}
 		}
 
+		// Prune stale paidRent keys for toolCallIds removed by LLM folds or compactions.
+		let prunedStaleRent = false;
+		for (const tcId of Object.keys(this.paidRent)) {
+			if (!analysis.activeToolCallIds.has(tcId)) {
+				delete this.paidRent[tcId];
+				prunedStaleRent = true;
+			}
+		}
+
 		const shouldAccrueRent = runtime.turn === undefined || this.lastRentTurn !== runtime.turn;
 		let didFlush = false;
 		let foldedInBatch = 0;
@@ -1014,7 +1064,13 @@ export class VirtualPagingEngine {
 				} else {
 					this.saveCheckpoint();
 				}
+			} else if (prunedStaleRent) {
+				if (runtime.deferRentCheckpoint === true) this.checkpointDirty = true;
+				else this.saveCheckpoint();
 			}
+		} else if (prunedStaleRent) {
+			if (runtime.deferRentCheckpoint === true) this.checkpointDirty = true;
+			else this.saveCheckpoint();
 		}
 
 		let didModify = false;

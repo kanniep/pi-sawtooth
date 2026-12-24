@@ -837,3 +837,71 @@ describe("restart survival", () => {
 		}
 	});
 });
+
+describe("ski-rental 15% floor & meter label", () => {
+	it("does not fire skiTriggered or hard gate below 15% soft floor on 1M LCP models", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pfmem-skifloor-"));
+		try {
+			const h = createMockHarness(root, "ski-floor-1m");
+			h.ctx.model = {
+				provider: "deepseek",
+				id: "deepseek-v4.1-flash-1214",
+				api: "openai-completions",
+				contextWindow: 1_048_576,
+				cost: { input: 0.3, output: 0.9, cacheRead: 0.03, cacheWrite: 0.3 },
+			};
+			const meters: string[] = [];
+			h.pi.sendMessage = (msg: { content?: unknown }) => {
+				meters.push(String(msg.content ?? ""));
+			};
+			await h.emit("session_start", { type: "session_start", reason: "startup" });
+			const msgs: AgentMessage[] = [
+				{ role: "user", content: "Long LCP task", timestamp: 1000 },
+				makeAssistantCall("c0", "rg foo", 1100),
+				makeToolRes("c0", "X".repeat(20_000), 1200),
+			];
+			await h.emit("context", { type: "context", messages: msgs });
+
+			// Run 30 warm turns at 120k tokens (~11.4% of 1.05M, below 157k 15% floor).
+			for (let t = 1; t <= 30; t++) {
+				const a: AssistantMessage = {
+					role: "assistant",
+					content: [{ type: "text", text: `step ${t}` }],
+					timestamp: 2000 + t * 100,
+					stopReason: "toolUse",
+					usage: { input: 2_000, cacheRead: 118_000, output: 150 },
+				} as unknown as AssistantMessage;
+				await h.emit("turn_end", { type: "turn_end", message: a, toolResults: [makeToolRes(`c_${t}`, "ok", 2050 + t * 100)] });
+				const gate = await h.emit("tool_call", { type: "tool_call", toolName: "bash", toolCallId: `tc_${t}`, input: { command: "ls" } });
+				assert.equal((gate as { block?: boolean } | undefined)?.block, undefined, `must not block below 15% on turn ${t}`);
+			}
+			assert.ok(meters.every((m) => !m.includes("OVER 15%") && !m.includes("curate in")), "no over-budget nudge below 15%");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("labels forceOverSoft accurately above and below the 15% floor", () => {
+		const meta = createInitialMeta(1_048_576);
+		meta.turn = 10;
+		meta.lastContextTokens = 170_000; // >15% floor (157k), <220k EOQ budget
+		meta.contextWindow = 1_048_576;
+		const aboveFloor = formatMeterWithFill(meta, {
+			nudge: true,
+			turnsOverSoftBudget: 1,
+			effectiveBudgetTokens: 220_000,
+			forceOverSoft: true,
+		});
+		assert.ok(aboveFloor.includes("OVER 15% (ski-rental)"), aboveFloor);
+
+		meta.lastContextTokens = 120_000; // <15% floor (157k)
+		const belowFloor = formatMeterWithFill(meta, {
+			nudge: true,
+			turnsOverSoftBudget: 1,
+			effectiveBudgetTokens: 157_286,
+			forceOverSoft: true,
+		});
+		assert.ok(belowFloor.includes("[m] SKI-RENTAL "), belowFloor);
+		assert.ok(!belowFloor.includes("OVER 15%"), belowFloor);
+	});
+});

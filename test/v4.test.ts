@@ -357,4 +357,140 @@ describe("v4.3 LazySweep: Parameter-Free Rent-or-Buy Scheduler (arXiv:2612.28038
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("assigns distinct artifactKeys and readable targets to codemode/generic tools without global pin collapse", () => {
+		const dir = mkdtempSync(join(tmpdir(), "sawtooth-v4-cm-"));
+		try {
+			const eng = new VirtualPagingEngine(dir, {
+				schedulingPolicy: "fixed_horizon",
+				minFoldableTokens: 50,
+				minBatchTokens: 100,
+				hotWindowTurns: 1,
+				minHotWindowTurns: 1,
+			});
+			const bigA = Array.from({ length: 120 }, (_, i) => `A-line-${i}`).join("\n");
+			const bigB = Array.from({ length: 120 }, (_, i) => `B-line-${i}`).join("\n");
+			const hot = "hot-output";
+
+			const rA = eng.recordAndWrapToolResult({
+				toolCallId: "cm_1",
+				toolName: "codemode",
+				input: { code: "// @options: {}\nconst x = await tools.read({ path: 'a.ts' });\nreturn x;" },
+				content: [{ type: "text", text: bigA }],
+			});
+			const rB = eng.recordAndWrapToolResult({
+				toolCallId: "cm_2",
+				toolName: "codemode",
+				input: { code: "const y = await tools.grep({ pattern: 'foo' });\nreturn y;" },
+				content: [{ type: "text", text: bigB }],
+			});
+			const rGen1 = eng.recordAndWrapToolResult({
+				toolCallId: "gen_1",
+				toolName: "custom_tool",
+				input: { query: "alpha" },
+				content: [{ type: "text", text: bigA }],
+			});
+			const rGen2 = eng.recordAndWrapToolResult({
+				toolCallId: "gen_2",
+				toolName: "custom_tool",
+				input: { query: "beta" },
+				content: [{ type: "text", text: bigB }],
+			});
+			eng.recordAndWrapToolResult({
+				toolCallId: "cm_hot",
+				toolName: "codemode",
+				input: { code: "return 'hot';" },
+				content: [{ type: "text", text: hot }],
+			});
+
+			assert.notEqual(rA.refRecord?.artifactKey, rB.refRecord?.artifactKey);
+			assert.notEqual(rA.refRecord?.artifactKey, "tool:codemode");
+			assert.ok(rA.refRecord?.summaryTarget.includes("tools.read"), rA.refRecord?.summaryTarget);
+			assert.notEqual(rGen1.refRecord?.artifactKey, rGen2.refRecord?.artifactKey);
+
+			// Pinning cm_1 via read_ref must NOT pin cm_2.
+			eng.pageInAndPin(rA.refRecord!.refId, 1, 5);
+			const msgs: PagingMessageLike[] = [
+				{ role: "user", content: "Run scripts" },
+				{ role: "assistant", content: "call A" },
+				{ role: "toolResult", toolCallId: "cm_1", toolName: "codemode", content: [{ type: "text", text: bigA }] },
+				{ role: "assistant", content: "call B" },
+				{ role: "toolResult", toolCallId: "cm_2", toolName: "codemode", content: [{ type: "text", text: bigB }] },
+				{ role: "assistant", content: "call hot" },
+				{ role: "toolResult", toolCallId: "cm_hot", toolName: "codemode", content: [{ type: "text", text: hot }] },
+			];
+			const proj = eng.projectMessages(msgs, {
+				contextWindow: 200_000,
+				cachePriceRatio: 0.1,
+				cacheWriteMultiplier: 1.0,
+				headSnapshotCache: false,
+			});
+			assert.equal(proj.didFlush, true);
+			assert.equal(proj.foldedInBatch, 1, "cm_2 must fold even though cm_1 was pinned");
+
+			// Re-running the EXACT same folded script B must trigger a fault; a brand-new script C must NOT.
+			const rC = eng.recordAndWrapToolResult({
+				toolCallId: "cm_3",
+				toolName: "codemode",
+				input: { code: "return await tools.ls({ path: '.' });" },
+				content: [{ type: "text", text: bigB }],
+			});
+			assert.equal(rC.detectedFault, false);
+			const rBRepeat = eng.recordAndWrapToolResult({
+				toolCallId: "cm_2_repeat",
+				toolName: "codemode",
+				input: { code: "const y = await tools.grep({ pattern: 'foo' });\nreturn y;" },
+				content: [{ type: "text", text: bigB }],
+			});
+			assert.equal(rBRepeat.detectedFault, true);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("prunes stale paidRent entries when toolCallIds disappear after LLM folds/compaction", () => {
+		const dir = mkdtempSync(join(tmpdir(), "sawtooth-v4-rentprune-"));
+		try {
+			const eng = new VirtualPagingEngine(dir, { hotWindowTurns: 1, minHotWindowTurns: 1 });
+			const bigPayload = Array.from({ length: 180 }, (_, i) => `line ${i} ${"x".repeat(40)}`).join("\n");
+			const hotPayload = Array.from({ length: 400 }, (_, i) => `hot ${i} ${"h".repeat(36)}`).join("\n");
+			eng.recordAndWrapToolResult({
+				toolCallId: "tc_folded_by_llm",
+				toolName: "read",
+				input: { path: "src/old.ts" },
+				content: [{ type: "text", text: bigPayload }],
+			});
+			eng.recordAndWrapToolResult({
+				toolCallId: "tc_hot",
+				toolName: "read",
+				input: { path: "src/hot.ts" },
+				content: [{ type: "text", text: hotPayload }],
+			});
+			const msgsBefore: PagingMessageLike[] = [
+				{ role: "user", content: "Inspect" },
+				{ role: "assistant", content: "read old" },
+				{ role: "toolResult", toolCallId: "tc_folded_by_llm", toolName: "read", content: [{ type: "text", text: bigPayload }] },
+				{ role: "assistant", content: "read hot" },
+				{ role: "toolResult", toolCallId: "tc_hot", toolName: "read", content: [{ type: "text", text: hotPayload }] },
+			];
+			const runtime = { contextWindow: 200_000, cachePriceRatio: 0.05, cacheWriteMultiplier: 1.0, headSnapshotCache: false, turn: 1, deferRentCheckpoint: true };
+			eng.projectMessages(msgsBefore, runtime);
+			assert.equal(eng.flushCheckpointIfDirty(), true);
+			const cp1 = JSON.parse(readFileSync(join(dir, "v4-paging.json"), "utf8"));
+			assert.ok(cp1.paidRent.tc_folded_by_llm > 0, "rent should accrue while message is live");
+
+			// Simulate LLM fold removing tc_folded_by_llm from messages.
+			const msgsAfter: PagingMessageLike[] = [
+				{ role: "user", content: "[Summary of old work]" },
+				{ role: "assistant", content: "read hot" },
+				{ role: "toolResult", toolCallId: "tc_hot", toolName: "read", content: [{ type: "text", text: hotPayload }] },
+			];
+			eng.projectMessages(msgsAfter, { ...runtime, turn: 2 });
+			assert.equal(eng.flushCheckpointIfDirty(), true, "pruning stale rent must mark checkpoint dirty");
+			const cp2 = JSON.parse(readFileSync(join(dir, "v4-paging.json"), "utf8"));
+			assert.equal(cp2.paidRent.tc_folded_by_llm, undefined, "stale paidRent key must be pruned");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

@@ -916,7 +916,14 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 	if (gateActive) {
 		return `${line}\n[m] CURATE GATE (target <${SOFT_PCT_LABEL}, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) first${esc}`;
 	}
-	return `${line}\n[m] OVER ${SOFT_PCT_LABEL} (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) in next call (0 extra turns)${esc}`;
+	const softFloorTok = Math.round(meta.contextWindow * SOFT_BUDGET_RATIO);
+	const overLabel =
+		ctxTok >= budTok
+			? `OVER ${SOFT_PCT_LABEL}`
+			: ctxTok >= softFloorTok
+				? `OVER ${SOFT_PCT_LABEL} (ski-rental)`
+				: "SKI-RENTAL";
+	return `${line}\n[m] ${overLabel} (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) in next call (0 extra turns)${esc}`;
 }
 
 const SingleEditSchema = Type.Object({
@@ -1400,9 +1407,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			}
 		}
 
+		const softFloorTokens = Math.round((meta.contextWindow ?? 0) * SOFT_BUDGET_RATIO);
 		const skiTriggered =
 			SOFT_OVERRIDE == null &&
 			(meta.contextWindow ?? 0) >= 400_000 &&
+			ctxTok >= softFloorTokens &&
 			!useHeadSnapshotCache(model) &&
 			shouldTriggerSkiRental({
 				accumulatedExcessRentTokens,
@@ -2078,9 +2087,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const activeForGate = m.getActiveEntries(ctx.model);
 		const bud = computeEffectiveBudget(m.meta, activeForGate, ctx.model);
 		const ctxTokGate = m.meta.contextEstimate ?? m.meta.lastContextTokens;
+		const softFloorTokens = Math.round((m.meta.contextWindow ?? 0) * SOFT_BUDGET_RATIO);
 		const skiTriggered =
 			SOFT_OVERRIDE == null &&
 			(m.meta.contextWindow ?? 0) >= 400_000 &&
+			ctxTokGate >= softFloorTokens &&
 			!useHeadSnapshotCache(ctx.model) &&
 			shouldTriggerSkiRental({
 				accumulatedExcessRentTokens,
@@ -2295,7 +2306,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		// Grant 1 turn of grace on model downsize (e.g. 1M -> 200k) so the agent receives
 		// an updated [m] meter & suggestedCallArg before CURATE GATE blocks tool calls.
 		if (manager) {
-			graceUntilTurn = Math.max(graceUntilTurn ?? 0, manager.meta.turn + 1);
+			// On NativeSessionBridge, syncFromSession() increments meta.turn when the next
+			// assistant message is appended (before tool_call), so 1 grace turn needs turn + 2.
+			const graceOffset = isNativeBridge(manager) ? 2 : 1;
+			graceUntilTurn = Math.max(graceUntilTurn ?? 0, manager.meta.turn + graceOffset);
 		}
 		manager?.configure({ contextWindow: event.model.contextWindow });
 		if (manager && !isNativeBridge(manager)) manager.saveState();
