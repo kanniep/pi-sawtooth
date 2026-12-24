@@ -43,6 +43,7 @@ import {
 	type TranscriptRevertEvent,
 } from "./meter.ts";
 import { parseGitStatus, renderSawtoothFooter, type FooterGitStatus, type FooterPaint } from "./footer.ts";
+import { formatSessionDate, installCodemodeSectionCompactor } from "./prompt-hygiene.ts";
 import {
 	hasNativeBranchEdits,
 	NATIVE_METER_CUSTOM_TYPE,
@@ -794,11 +795,10 @@ export function isCompactingToolCall(toolName: string, input: unknown): boolean 
  */
 export function buildTranscriptSection(transcriptPath: string): string {
 	return [
-		`Working-memory budget: target <=${SOFT_PCT_LABEL} of window (shown in [m] as ctx X/Y-bud). Transcript edits invalidate cached prefix state:`,
-		`- Sawtooth batch discipline: do NOT run warm below-budget [id,id] nibbles unless [m] explicitly recommends one; wait until >=${SOFT_PCT_LABEL} (!) and fold completed prefix work up to the hot tail in ONE batch following [m]'s suggested call.`,
-		"- Summaries must keep 4 anchors: exact verbatim file paths/symbols (never invent identifiers), decisions + architectural rationale (why, not just what), VERIFIED test/exit status strictly separated from OPEN/UNVERIFIED hypotheses, and next step (including any standing session rules). Raw entries stay archived on disk; recall losslessly anytime via compact_context({recall:[start,end], grep?}).",
-		`- At ! (>=${SOFT_PCT_LABEL}), prepend await tools.compact_context(...) in your next codemode call (0 extra turns); after 3 uncurated turns >=${SOFT_PCT_LABEL} (or >=${HARD_PCT_LABEL} !!), non-curating calls pause.`,
-		`Backing log (JSONL, integer "id" per line): ${transcriptPath}`,
+		`Working-memory compaction target: <=${SOFT_PCT_LABEL} of window (ctx X/Y-bud in [m]). Fold trigger only, never a task limit—continue working after folding.`,
+		`- Sawtooth batching: skip warm below-budget [id,id] trims unless [m] suggests one; at >=${SOFT_PCT_LABEL} (!), fold completed prefix work via await tools.compact_context(...) prepended to your next codemode call (0 extra turns). After 3 uncurated turns >=${SOFT_PCT_LABEL} (or >=${HARD_PCT_LABEL} !!), non-curating calls pause.`,
+		"- Keep 4 anchors in summaries: verbatim file paths/symbols, decisions + why, VERIFIED test/exit status separate from OPEN hypotheses, and next step (with standing session rules). Recall archived entries losslessly via compact_context({recall:[start,end], grep?}).",
+		`Backing log (JSONL, integer id per line): ${transcriptPath}`,
 	].join("\n");
 }
 
@@ -879,21 +879,19 @@ const SingleEditSchema = Type.Object({
 	replaces: Type.Array(Type.Integer({ minimum: 0 }), {
 		minItems: 2,
 		maxItems: 2,
-		description: "Inclusive [startId, endId] span. Pass [id, id] to trim one bulky toolResult in-place.",
+		description: "Inclusive [startId, endId] span ([id,id] trims one toolResult).",
 	}),
 	summary: Type.Optional(
 		Type.String({
-			description: "Concise replacement summary retaining paths/symbols, decisions, verified status, next step. Omit on single [id,id] bulky toolResult for 0-token structural stub; omit on [start,end] span to drop.",
+			description: "4-anchor summary; omit to drop span or stub bulky [id,id].",
 		}),
 	),
 });
 
 const ReadRefParams = Type.Object({
-	id: Type.String({
-		description: 'Paged-out reference ID (e.g. "obs_001") or "manifest" to inspect the L2 event ledger.',
-	}),
-	startLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-indexed starting line (optional)." })),
-	endLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-indexed inclusive ending line (optional)." })),
+	id: Type.String({ description: 'Paged-out ref (e.g. "obs_001") or "manifest".' }),
+	startLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-indexed start line." })),
+	endLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-indexed end line." })),
 });
 
 const CompactContextParams = Type.Object({
@@ -901,44 +899,30 @@ const CompactContextParams = Type.Object({
 		Type.Array(Type.Integer({ minimum: 0 }), {
 			minItems: 2,
 			maxItems: 2,
-			description:
-				"Inclusive [startId, endId] span to condense or drop (pass [id, id] for one bulky toolResult, or [start, hotTailCutoff] for a sawtooth fold). Omit when using edits or recall.",
+			description: "Inclusive [startId, endId] span to fold/drop (omit when using edits/recall).",
 		}),
 	),
 	summary: Type.Optional(
 		Type.String({
-			description:
-				"Actionable handoff summary: exact verbatim paths/symbols, decisions + why, VERIFIED status separated from OPEN/UNVERIFIED hypotheses, next step + standing rules. Omit to drop.",
+			description: "4-anchor handoff summary; omit to drop.",
 		}),
 	),
 	edits: Type.Optional(
 		Type.Array(SingleEditSchema, {
 			minItems: 1,
 			maxItems: 12,
-			description:
-				"Batch multiple non-overlapping trims in one call (commits at one shared cache frontier).",
+			description: "Batch non-overlapping trims in one commit.",
 		}),
 	),
 	recall: Type.Optional(
 		Type.Array(Type.Integer({ minimum: 0 }), {
 			minItems: 2,
 			maxItems: 2,
-			description:
-				"Read-only lossless recall: retrieve original raw archived entries [startId, endId] from transcript.jsonl without mutating context.",
+			description: "Read-only lossless recall of archived [startId, endId] from disk.",
 		}),
 	),
-	grep: Type.Optional(
-		Type.String({
-			description: "Optional regex/substring filter when using recall:[startId, endId] (returns matching lines ±1 context line).",
-		}),
-	),
-	maxChars: Type.Optional(
-		Type.Integer({
-			minimum: 500,
-			maximum: 32_000,
-			description: "Max characters returned by recall (default 8000, max 32000).",
-		}),
-	),
+	grep: Type.Optional(Type.String({ description: "Regex/substring filter for recall (±1 line)." })),
+	maxChars: Type.Optional(Type.Integer({ minimum: 500, maximum: 32_000, description: "Recall char limit (default 8000)." })),
 });
 
 type SawtoothBackend = NativeSessionBridge | TranscriptManager;
@@ -1364,8 +1348,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "compact_context",
 		label: "Compact or Recall Context",
-		description:
-			"Cache-aware working-memory curation and lossless recall: trim tail bulky outputs ([id,id]), fold completed prefix spans ([start,end]) or batch edits:[...], or pass recall:[start,end] (+ optional grep) to inspect archived raw entries from disk.",
+		description: "Curate working memory (replaces/edits) or losslessly recall archived entries (recall:[start,end]).",
 		parameters: CompactContextParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const m = ensureManager(ctx);
@@ -1494,8 +1477,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "read_ref",
 		label: "Read Paged-Out Tool Output",
-		description:
-			'Retrieve paged-out raw tool output from disk at the conversation tail (100% cache-safe) and pin its artifact key. Pass id:"manifest" to inspect the L2 event ledger.',
+		description: 'Page in raw paged-out output (#obs_NNN) or L2 "manifest" at tail (cache-safe) and pin its artifact.',
 		parameters: ReadRefParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const m = ensureManager(ctx);
@@ -1725,7 +1707,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			};
 		});
 	}
+	let sessionDate = formatSessionDate();
+
 	pi.on("session_start", (event, ctx) => {
+		sessionDate = formatSessionDate();
 		manager = null;
 		pagingEngine = null;
 		pagingSessionDir = null;
@@ -1800,10 +1785,13 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	pi.on("before_agent_start", (event, ctx) => {
 		const m = ensureManager(ctx);
-		event.systemPromptOptions.sections = {
-			...(event.systemPromptOptions.sections ?? {}),
+		if (!event.systemPromptOptions) return;
+		const prevSections = event.systemPromptOptions.sections ?? {};
+		installCodemodeSectionCompactor(event.systemPromptOptions, {
+			...prevSections,
+			date: sessionDate,
 			transcript: buildTranscriptSection(m.transcriptPath),
-		};
+		});
 	});
 
 	// ---- Adoption: apply the model's transcript edits before each LLM call -------------- //

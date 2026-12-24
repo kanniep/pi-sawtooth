@@ -335,6 +335,7 @@ describe("pi-sawtooth extension lifecycle, compact_context & lossless recall", (
 			});
 
 			assert.equal(res, undefined);
+			assert.ok(typeof options.sections.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(options.sections.date));
 			assert.ok(typeof options.sections.transcript === "string");
 			assert.ok(options.sections.transcript.includes("4 anchors"));
 			assert.ok(options.sections.transcript.includes("recall:[start,end]"));
@@ -748,8 +749,9 @@ describe("break-even advisory & opportunistic nudge", () => {
 		assert.equal(isHeadSnapshotCacheModel(null), false);
 
 		const staticPrompt = buildTranscriptSection("/tmp/t.jsonl");
-		assert.ok(staticPrompt.includes("do NOT run warm below-budget [id,id] nibbles"), staticPrompt);
+		assert.ok(staticPrompt.includes("skip warm below-budget [id,id] trims"), staticPrompt);
 		assert.ok(staticPrompt.includes("standing session rules"), staticPrompt);
+		assert.ok(staticPrompt.includes("never a task limit"), staticPrompt);
 
 		const root = mkdtempSync(join(tmpdir(), "pfmem-hs-"));
 		try {
