@@ -111,6 +111,10 @@ npm run sim -- --fast             # calibrated prefix-cache simulation
   - **⚑ pins** — archived outputs kept readily available.
 - **`22%/150k-bud`** — working-memory fill against the active budget (15% floor, EOQ-adjusted); yellow at 60%, red at 100%; `!` = fold now, `!!` = hard gate active.
 - **`(main* ↑2 ↓1)`** — git status: `*` dirty, `↑n ↓n` ahead/behind, `✗n` conflicts.
+- **`L4` / `L6!1`** — cached `LEDGER.md` entry count; `!<n>` (yellow) marks stale file/symbol entries.
+- **`HO`** — unread handoff baton from a prior session (clears once read via `read_ref({id:"handoff"})`).
+- **`reset?`** — U-curve reset advisor triggered (good point to run `/handoff`).
+- **`EMG:1`** — `>=92%` overflow emergency sweep count.
 - **`⚠pending`** — a history rewrite is waiting for provider acceptance.
 
 ---

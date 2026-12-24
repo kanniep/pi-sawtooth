@@ -1049,6 +1049,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let recentFilesWindow: Array<{ turn: number; files: string[] }> = [];
 	let foldedPrefixFiles = new Set<string>();
 	let lastResetSignalTurn: number | undefined = undefined;
+	let ledgerCountCache = 0;
+	let ledgerStaleCountCache = 0;
+	let handoffPending = false;
+	let resetAdvised = false;
+	let emergencySweepCount = 0;
 	const lcpMeter = new OwnCacheLcpMeter();
 	let stagedThisTurn = false;
 	let turnsOverSoftBudget = 0;
@@ -1082,6 +1087,23 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			pagingSessionDir = sessionDir;
 		}
 		return pagingEngine;
+	}
+
+	function refreshLedgerFooterCache(cwd: string, projectDir: string): { total: number; stale: number } {
+		const ledgerPath = resolveLedgerPath(cwd, projectDir);
+		if (!existsSync(ledgerPath)) {
+			ledgerCountCache = 0;
+			ledgerStaleCountCache = 0;
+			return { total: 0, stale: 0 };
+		}
+		const entries = parseLedger(readFileSync(ledgerPath, "utf8"));
+		let stale = 0;
+		for (const e of entries) {
+			if (verifyLedgerEntry(e, cwd).status === "STALE") stale += 1;
+		}
+		ledgerCountCache = entries.length;
+		ledgerStaleCountCache = stale;
+		return { total: entries.length, stale };
 	}
 
 	function ensureRecordStore(ctx: ExtensionContext): { store: ProjectRecordStore; projectDir: string; sessionId: string } {
@@ -1308,6 +1330,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		recentFilesWindow = [];
 		foldedPrefixFiles = new Set<string>();
 		lastResetSignalTurn = undefined;
+		resetAdvised = false;
 	}
 
 	function recordObservedFold(turn: number, applied: TranscriptEditEvent, assistantOutputTokens: number): void {
@@ -1510,6 +1533,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		});
 		if (resetAdvice.signal && resetAdvice.tip) {
 			lastResetSignalTurn = meta.turn;
+			resetAdvised = true;
 			statusLine += "\n" + resetAdvice.tip;
 		}
 		return statusLine;
@@ -1608,6 +1632,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					};
 				});
 				const res = appendLedgerEntries(ctx.cwd, projectDir, prepared);
+				refreshLedgerFooterCache(ctx.cwd, projectDir);
 				return `Appended ${res.written} ledger entr${res.written === 1 ? "y" : "ies"} to ${res.path}${res.archived > 0 ? ` (archived ${res.archived})` : ""}.`;
 			};
 
@@ -1785,19 +1810,25 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				const { projectDir } = ensureRecordStore(ctx);
 				const ledgerPath = resolveLedgerPath(ctx.cwd, projectDir);
 				if (!existsSync(ledgerPath)) {
+					ledgerCountCache = 0;
+					ledgerStaleCountCache = 0;
 					return {
 						content: [{ type: "text", text: `[Project Ledger | 0 entries | ${ledgerPath}]` }],
 						details: { found: true, entries: 0, path: ledgerPath },
 					};
 				}
 				const entries = parseLedger(readFileSync(ledgerPath, "utf8"));
+				let staleCount = 0;
 				const blocks = entries.map((e) => {
 					const v = verifyLedgerEntry(e, ctx.cwd);
+					if (v.status === "STALE") staleCount += 1;
 					return entryToBlock(e).replace(
 						/^### \[([A-Z_]+)\]/,
 						`### [$1] [${v.status}]`,
 					);
 				});
+				ledgerCountCache = entries.length;
+				ledgerStaleCountCache = staleCount;
 				const allLines = blocks.join("\n\n").split("\n");
 				const total = allLines.length;
 				const s = Math.max(1, Math.floor(params.startLine ?? 1));
@@ -1818,6 +1849,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			if (rawId === "handoff" && !targetSessionId) {
 				const { projectDir } = ensureRecordStore(ctx);
 				const handoff = readHandoffPacket(projectDir);
+				handoffPending = false;
 				if (!handoff.found) {
 					return {
 						content: [{ type: "text", text: "[HANDOFF | none]" }],
@@ -2167,6 +2199,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 						hardRatio: HARD_GATE_RATIO,
 						foldCount: observedFoldCount,
 						pinCount: pagingEngine ? pagingEngine.getStats().pinnedCount : 0,
+						ledgerCount: ledgerCountCache,
+						ledgerStaleCount: ledgerStaleCountCache,
+						handoffPending,
+						resetAdvised,
+						emergencySweeps: emergencySweepCount,
 						modelId: ctx.model?.id ?? null,
 						modelProvider: ctx.model?.provider ?? null,
 						reasoning: Boolean(ctx.model?.reasoning),
@@ -2200,12 +2237,16 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		// the correct fallback there.
 		const m = ensureManager(ctx, true);
 		const { projectDir, sessionId } = ensureRecordStore(ctx);
+		refreshLedgerFooterCache(ctx.cwd, projectDir);
+		emergencySweepCount = 0;
+		handoffPending = false;
 		const handoff = readHandoffPacket(projectDir);
 		if (
 			handoff.found &&
 			(handoff.ageMs ?? Number.POSITIVE_INFINITY) < 24 * 3600 * 1000 &&
 			handoff.previousSessionId !== sessionId
 		) {
+			handoffPending = true;
 			const notice = `[m] handoff baton from ${handoff.previousSessionId ?? "prior session"} available via read_ref({id:"handoff"})`;
 			m.queueNote(notice);
 			if (ctx.hasUI) ctx.ui.notify(notice, "info");
@@ -2228,6 +2269,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		pagingSessionDir = null;
 		recordStore = null;
 		recordStoreKey = null;
+		ledgerCountCache = 0;
+		ledgerStaleCountCache = 0;
+		handoffPending = false;
+		emergencySweepCount = 0;
 		lcpMeter.reset();
 		resetGateState();
 	});
@@ -2333,6 +2378,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				if (estTotal >= Math.floor(win * 0.92)) {
 					const emerg = pe.forceEmergencySweep(proj.messages, pagingRuntime);
 					if (emerg.foldedInBatch > 0) {
+						emergencySweepCount += 1;
 						didEmergencyModify = true;
 						proj = pe.projectMessages(
 							msgs as unknown as Array<AgentMessage & { toolCallId?: string; toolName?: string }>,
@@ -2566,6 +2612,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				deadEnds,
 				nextStep: args.trim() || undefined,
 			});
+			resetAdvised = false;
 			if (ctx.hasUI) {
 				ctx.ui.notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`, "info");
 			}
@@ -2587,20 +2634,14 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				if (ctx.hasUI) ctx.ui.notify(msg, "info");
 				return;
 			}
-			if (!existsSync(ledgerPath)) {
+			const { total, stale } = refreshLedgerFooterCache(ctx.cwd, projectDir);
+			if (total === 0) {
 				if (ctx.hasUI) ctx.ui.notify(`Project ledger (${ledgerPath}): 0 entries.`, "info");
 				return;
 			}
-			const entries = parseLedger(readFileSync(ledgerPath, "utf8"));
-			let verified = 0;
-			let stale = 0;
-			for (const e of entries) {
-				const st = verifyLedgerEntry(e, ctx.cwd).status;
-				if (st === "STALE") stale += 1;
-				else verified += 1;
-			}
+			const verified = total - stale;
 			if (ctx.hasUI) {
-				ctx.ui.notify(`Project ledger (${ledgerPath}): ${entries.length} entries (${verified} current, ${stale} stale).`, "info");
+				ctx.ui.notify(`Project ledger (${ledgerPath}): ${total} entries (${verified} current, ${stale} stale).`, "info");
 			}
 		},
 	});

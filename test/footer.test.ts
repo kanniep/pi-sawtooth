@@ -95,6 +95,41 @@ describe("Sawtooth two-row footer", () => {
 		assert.equal(lines[2], "a1 b2 z1");
 	});
 
+	it("renders v5.0 continuity and emergency badges only when active with proper paint kinds", () => {
+		const painted: Array<{ kind: FooterPaintKind; text: string }> = [];
+		const paint = (kind: FooterPaintKind, text: string) => {
+			painted.push({ kind, text });
+			return text;
+		};
+		const clean = renderSawtoothFooter({
+			...baseInput(baseMeta()),
+			ledgerCount: 4,
+			ledgerStaleCount: 0,
+			handoffPending: true,
+			paint,
+		});
+		assert.ok(clean[0]!.endsWith("🪚 ⟲1 ⚑2 L4 HO"));
+		assert.ok(painted.some((p) => p.kind === "dim" && p.text === "L4"));
+		assert.ok(painted.some((p) => p.kind === "warn" && p.text === "HO"));
+
+		painted.length = 0;
+		const meta = baseMeta();
+		meta.editedPending = true;
+		const alerted = renderSawtoothFooter({
+			...baseInput(meta),
+			ledgerCount: 6,
+			ledgerStaleCount: 1,
+			resetAdvised: true,
+			emergencySweeps: 1,
+			paint,
+		});
+		assert.ok(alerted[0]!.endsWith("🪚 ⟲1 ⚑2 L6!1 reset? EMG:1 ⚠pending"));
+		assert.ok(painted.some((p) => p.kind === "warn" && p.text === "!1"));
+		assert.ok(painted.some((p) => p.kind === "warn" && p.text === "reset?"));
+		assert.ok(painted.some((p) => p.kind === "bad" && p.text === "EMG:1"));
+		assert.ok(visibleWidth(alerted[0]!) <= 120);
+	});
+
 	it("falls back to raw ctx when the window is unknown and formats tokens like stock", () => {
 		const lines = renderSawtoothFooter(baseInput(baseMeta(null)));
 		assert.ok(lines[1]!.includes("ctx 18k"));
