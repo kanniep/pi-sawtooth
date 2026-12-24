@@ -41,7 +41,8 @@
     "ab": "node scripts/ab/runner.ts",
     "ab:dry": "node scripts/ab/runner.ts --dry-run --out /tmp/pi-sawtooth-ab-dry.jsonl",
     "ab:analyze": "node scripts/ab/analyze.ts",
-    "measure:offline": "node scripts/replay-lazysweep.ts --json"
+    "measure:offline": "node scripts/replay-lazysweep.ts --json",
+    "bench:hotpath": "node scripts/bench-hotpath.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",

@@ -142,6 +142,12 @@ export class NativeSessionBridge {
 	private intIdBySessionId = new Map<string, number>();
 	private syncedLeafId: string | null | undefined = undefined;
 	private usageHydratedLeafId: string | null | undefined = undefined;
+	private syncedBranchEntryIds: string[] = [];
+	private contextEstimateDirty = true;
+	private persistedPins: Record<string, number> | null = null;
+	private persistedHeadSnapshot = false;
+	private persistedEditCount = 0;
+	private branchUsageMeta: SawtoothMeta;
 	private pendingBatches: PendingStageBatch[] = [];
 	private pendingPinsDirty = false;
 	private pendingNotes: string[] = [];
@@ -155,7 +161,9 @@ export class NativeSessionBridge {
 		this.sm = options.sessionManager;
 		this.sessionDir = options.sessionDir;
 		this.cwd = options.cwd;
-		this.meta = createInitialMeta(options.contextWindow ?? null);
+		const win = options.contextWindow ?? null;
+		this.meta = createInitialMeta(win);
+		this.branchUsageMeta = createInitialMeta(win);
 		this.syncFromSession(options.sessionManager);
 	}
 
@@ -177,9 +185,17 @@ export class NativeSessionBridge {
 		cwd?: string;
 		contextWindow?: number | null;
 	}): void {
-		if (options.sessionManager) this.sm = options.sessionManager;
+		if (options.sessionManager && options.sessionManager !== this.sm) {
+			this.sm = options.sessionManager;
+			this.syncedLeafId = undefined;
+			this.syncedBranchEntryIds = [];
+			this.contextEstimateDirty = true;
+		}
 		if (options.cwd) this.cwd = options.cwd;
-		if (options.contextWindow !== undefined) this.meta.contextWindow = options.contextWindow;
+		if (options.contextWindow !== undefined) {
+			this.meta.contextWindow = options.contextWindow;
+			this.branchUsageMeta.contextWindow = options.contextWindow;
+		}
 	}
 
 	public getLogRecordCount(): number {
@@ -191,27 +207,179 @@ export class NativeSessionBridge {
 	}
 
 	public discardStaged(): void {
+		const hadBatches = this.pendingBatches.length > 0;
+		const hadPinsDirty = this.pendingPinsDirty;
 		this.pendingBatches = [];
 		this.pendingPinsDirty = false;
+		this.contextEstimateDirty = true;
+		if (hadBatches && this.meta.lastContextTokens > 0) {
+			this.meta.contextEstimate = this.branchUsageMeta.contextEstimate;
+		}
+		if (hadPinsDirty) {
+			this.meta.recallCounts = this.persistedPins ? { ...this.persistedPins } : undefined;
+			this.observedHeadSnapshotCache = this.persistedHeadSnapshot;
+		}
+	}
+
+	private applyBranchUsageToMeta(): void {
+		const u = this.branchUsageMeta;
+		this.meta.startedAt = u.startedAt;
+		this.meta.turn = u.turn;
+		this.meta.inputTokens = u.inputTokens;
+		this.meta.cacheReadTokens = u.cacheReadTokens;
+		this.meta.cacheWriteTokens = u.cacheWriteTokens;
+		this.meta.outputTokens = u.outputTokens;
+		this.meta.costUsd = u.costUsd;
+		this.meta.lastContextTokens = u.lastContextTokens;
+		this.meta.lastCacheReadTokens = u.lastCacheReadTokens;
+		this.meta.lastCacheWriteTokens = u.lastCacheWriteTokens;
+		this.meta.lastUncachedInputTokens = u.lastUncachedInputTokens;
+		this.meta.contextEstimate = u.contextEstimate;
+	}
+
+	private syncPersistedPinsAndEdits(): void {
+		if (!this.pendingPinsDirty) {
+			this.meta.recallCounts = this.persistedPins ? { ...this.persistedPins } : undefined;
+		} else if (this.persistedPins) {
+			const merged: Record<string, number> = { ...this.persistedPins };
+			for (const [k, v] of Object.entries(this.meta.recallCounts ?? {})) {
+				merged[k] = Math.max(merged[k] ?? 0, v);
+			}
+			this.meta.recallCounts = merged;
+		}
+		this.observedHeadSnapshotCache =
+			this.persistedHeadSnapshot || (this.pendingPinsDirty && this.observedHeadSnapshotCache);
+		this.meta.transcriptEdits = this.persistedEditCount;
+	}
+
+	private maybeRecomputeContextEstimate(): void {
+		if (!this.contextEstimateDirty) return;
+		if (this.meta.lastContextTokens === 0 || this.pendingBatches.length > 0) {
+			const active = this.getActiveEntries();
+			const measured = measureTextAndImages(active.map((e) => e.message));
+			this.meta.contextEstimate = estimateTokensFromChars(measured.chars) + measured.images * 1_200;
+		}
+		this.contextEstimateDirty = false;
 	}
 
 	/**
-	 * Rebuild deterministic #intId <-> SessionEntry.id mapping, recall pins,
-	 * edit counts, and (on startup/branch switch) usage telemetry directly from
-	 * SessionManager.getBranch().
+	 * 3-tier incremental sync of deterministic #intId <-> SessionEntry.id mapping,
+	 * recall pins, edit counts, and usage telemetry from SessionManager.getBranch():
+	 * - Tier 1 O(1): unchanged non-null leaf on same SessionManager -> skip branch walk.
+	 * - Tier 2 O(delta): linear descendant append -> process only branch.slice(prevLen).
+	 * - Tier 3 O(N): full rebuild fallback on startup, /reload, /tree branch jump, or compaction.
 	 */
 	public syncFromSession(sm?: ReadonlySessionManager, _activeModel?: Model<any>): void {
-		if (sm) this.sm = sm;
-		const leafId = this.sm.getLeafId();
-		const branch = this.sm.getBranch();
+		const smChanged = Boolean(sm && sm !== this.sm);
+		if (sm && sm !== this.sm) {
+			this.sm = sm;
+			this.syncedLeafId = undefined;
+			this.syncedBranchEntryIds = [];
+			this.contextEstimateDirty = true;
+		}
 
+		const leafId = this.sm.getLeafId?.() ?? null;
+
+		// Tier 1 O(1): unchanged non-null leaf on same SessionManager.
+		if (!smChanged && leafId !== null && leafId === this.syncedLeafId) {
+			if (this.meta.turn !== this.branchUsageMeta.turn) {
+				this.applyBranchUsageToMeta();
+			}
+			this.maybeRecomputeContextEstimate();
+			return;
+		}
+
+		const branch = this.sm.getBranch();
+		const prevLen = this.syncedBranchEntryIds.length;
+		let canIncrementalAppend =
+			!smChanged &&
+			prevLen > 0 &&
+			branch.length >= prevLen &&
+			branch[prevLen - 1]?.id === this.syncedLeafId;
+
+		if (canIncrementalAppend) {
+			for (let i = prevLen; i < branch.length; i++) {
+				if (branch[i]?.type === "compaction") {
+					canIncrementalAppend = false;
+					break;
+				}
+			}
+		}
+
+		// Tier 2 O(delta): linear descendant append.
+		if (canIncrementalAppend) {
+			let usageOrEditEstimateChanged = false;
+			this.branchUsageMeta.contextWindow = this.meta.contextWindow;
+			for (let i = prevLen; i < branch.length; i++) {
+				const entry = branch[i]!;
+				this.syncedBranchEntryIds.push(entry.id);
+				if (isRawIndexableEntry(entry)) {
+					const msg = rawEntryToMessage(entry);
+					if (msg) {
+						const intId = this.rawEntries.length;
+						const { record } = decomposeMessage(intId, msg);
+						this.rawEntries.push({
+							id: intId,
+							sessionEntryId: entry.id,
+							entry,
+							record,
+							editable: isEditableSessionEntry(entry),
+						});
+						this.intIdBySessionId.set(entry.id, intId);
+					}
+					if (entry.type === "message" && entry.message.role === "assistant") {
+						const a = entry.message as AssistantMessage;
+						if (a.stopReason !== "error" && a.stopReason !== "aborted") {
+							recordTurnUsage(this.branchUsageMeta, a.usage, this.meta.contextWindow);
+							usageOrEditEstimateChanged = true;
+						}
+					}
+				} else if (entry.type === "custom" && entry.customType === NATIVE_PINS_CUSTOM_TYPE) {
+					const data = entry.data as { recallCounts?: Record<string, number>; headSnapshotCache?: boolean } | undefined;
+					if (data?.recallCounts && typeof data.recallCounts === "object") {
+						this.persistedPins = { ...data.recallCounts };
+					}
+					if (data?.headSnapshotCache === true) {
+						this.persistedHeadSnapshot = true;
+					}
+				} else if (entry.type === "custom" && entry.customType === NATIVE_EDIT_CUSTOM_TYPE) {
+					this.persistedEditCount += 1;
+					const editData = entry.data as Partial<TranscriptEditEvent> | undefined;
+					if (typeof editData?.tokensAfterEst === "number" && Number.isFinite(editData.tokensAfterEst)) {
+						this.branchUsageMeta.contextEstimate = editData.tokensAfterEst;
+						usageOrEditEstimateChanged = true;
+					}
+				}
+			}
+
+			this.meta.nextEntryId = this.rawEntries.length;
+			this.syncPersistedPinsAndEdits();
+			if (usageOrEditEstimateChanged || this.meta.turn !== this.branchUsageMeta.turn) {
+				this.applyBranchUsageToMeta();
+			}
+			this.syncedLeafId = leafId;
+			this.usageHydratedLeafId = leafId;
+			this.contextEstimateDirty = true;
+			this.maybeRecomputeContextEstimate();
+			return;
+		}
+
+		// Tier 3 O(N): full rebuild fallback (startup, /reload, /tree branch jump, or compaction).
 		const raw: RawIndexedEntry[] = [];
 		const idMap = new Map<string, number>();
+		const branchIds = new Array<string>(branch.length);
 		let persistedPins: Record<string, number> | null = null;
 		let persistedHeadSnapshot = false;
 		let editCount = 0;
 
-		for (const entry of branch) {
+		const win = this.meta.contextWindow;
+		const freshUsage = createInitialMeta(win);
+		const firstTs = branch[0]?.timestamp ? Date.parse(branch[0].timestamp) : NaN;
+		if (Number.isFinite(firstTs)) freshUsage.startedAt = firstTs;
+
+		for (let i = 0; i < branch.length; i++) {
+			const entry = branch[i]!;
+			branchIds[i] = entry.id;
 			if (isRawIndexableEntry(entry)) {
 				const msg = rawEntryToMessage(entry);
 				if (msg) {
@@ -226,6 +394,12 @@ export class NativeSessionBridge {
 					});
 					idMap.set(entry.id, intId);
 				}
+				if (entry.type === "message" && entry.message.role === "assistant") {
+					const a = entry.message as AssistantMessage;
+					if (a.stopReason !== "error" && a.stopReason !== "aborted") {
+						recordTurnUsage(freshUsage, a.usage, win);
+					}
+				}
 			} else if (entry.type === "custom" && entry.customType === NATIVE_PINS_CUSTOM_TYPE) {
 				const data = entry.data as { recallCounts?: Record<string, number>; headSnapshotCache?: boolean } | undefined;
 				if (data?.recallCounts && typeof data.recallCounts === "object") {
@@ -236,67 +410,33 @@ export class NativeSessionBridge {
 				}
 			} else if (entry.type === "custom" && entry.customType === NATIVE_EDIT_CUSTOM_TYPE) {
 				editCount += 1;
+				const editData = entry.data as Partial<TranscriptEditEvent> | undefined;
+				if (typeof editData?.tokensAfterEst === "number" && Number.isFinite(editData.tokensAfterEst)) {
+					freshUsage.contextEstimate = editData.tokensAfterEst;
+				}
 			}
 		}
 
 		this.rawEntries = raw;
 		this.intIdBySessionId = idMap;
+		this.syncedBranchEntryIds = branchIds;
+		this.persistedPins = persistedPins;
+		this.persistedHeadSnapshot = persistedHeadSnapshot;
+		this.persistedEditCount = editCount;
+		this.branchUsageMeta = freshUsage;
 		this.meta.nextEntryId = raw.length;
 
 		if (leafId !== this.syncedLeafId) {
-			if (!this.pendingPinsDirty) {
-				this.meta.recallCounts = persistedPins ?? undefined;
-			} else if (persistedPins) {
-				const merged: Record<string, number> = { ...persistedPins };
-				for (const [k, v] of Object.entries(this.meta.recallCounts ?? {})) {
-					merged[k] = Math.max(merged[k] ?? 0, v);
-				}
-				this.meta.recallCounts = merged;
-			}
-			this.observedHeadSnapshotCache =
-				persistedHeadSnapshot || (this.pendingPinsDirty && this.observedHeadSnapshotCache);
-			this.meta.transcriptEdits = editCount;
-
-			// Hydrate usage counters from branch history on startup, /reload, or /tree jump.
-			if (this.usageHydratedLeafId === undefined || !this.isDescendantContinue(branch)) {
-				this.rehydrateUsageFromBranch(branch);
-			}
+			this.syncPersistedPinsAndEdits();
+			this.applyBranchUsageToMeta();
 			this.syncedLeafId = leafId;
 			this.usageHydratedLeafId = leafId;
+			this.contextEstimateDirty = true;
+		} else if (this.meta.turn !== this.branchUsageMeta.turn) {
+			this.applyBranchUsageToMeta();
 		}
 
-		if (this.meta.lastContextTokens === 0 || this.pendingBatches.length > 0) {
-			const active = this.getActiveEntries();
-			const measured = measureTextAndImages(active.map((e) => e.message));
-			this.meta.contextEstimate = estimateTokensFromChars(measured.chars) + measured.images * 1_200;
-		}
-	}
-
-	private isDescendantContinue(branch: readonly SessionEntry[]): boolean {
-		if (!this.usageHydratedLeafId) return branch.length <= 2;
-		return branch.some((e) => e.id === this.usageHydratedLeafId);
-	}
-
-	private rehydrateUsageFromBranch(branch: readonly SessionEntry[]): void {
-		const win = this.meta.contextWindow;
-		const pins = this.meta.recallCounts;
-		const edits = this.meta.transcriptEdits;
-		const nextId = this.meta.nextEntryId;
-		const fresh = createInitialMeta(win);
-		const firstTs = branch[0]?.timestamp ? Date.parse(branch[0].timestamp) : NaN;
-		if (Number.isFinite(firstTs)) fresh.startedAt = firstTs;
-		for (const entry of branch) {
-			if (entry.type === "message" && entry.message.role === "assistant") {
-				const a = entry.message as AssistantMessage;
-				if (a.stopReason !== "error" && a.stopReason !== "aborted") {
-					recordTurnUsage(fresh, a.usage, win);
-				}
-			}
-		}
-		fresh.recallCounts = pins;
-		fresh.transcriptEdits = edits;
-		fresh.nextEntryId = nextId;
-		this.meta = fresh;
+		this.maybeRecomputeContextEstimate();
 	}
 
 	/**
@@ -622,6 +762,7 @@ export class NativeSessionBridge {
 			entriesBefore: active.length,
 			entriesAfter: simulatedAfter.length,
 		});
+		this.contextEstimateDirty = true;
 
 		return {
 			edits: sortedAsc.map((x) => ({

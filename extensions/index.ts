@@ -70,35 +70,79 @@ import {
 	shouldTriggerSkiRental,
 } from "./v3-mechanisms.ts";
 import {
+	appendLedgerEntries,
+	compileHandoffPacket,
+	computeFileProvenance,
+	entryToBlock,
+	evaluateSessionResetSignal,
+	type LedgerEntry,
+	type LedgerEntryInput,
+	parseLedger,
+	readHandoffPacket,
+	type ResetCommand,
+	resolveLedgerPath,
+	searchLedger,
+	serializeLedger,
+	verifyLedgerEntry,
+	writeHandoffPacket,
+} from "./project-ledger.ts";
+import {
+	extractRepoFileTokens,
+	ProjectRecordStore,
+	resolveProjectStorageDir,
+	sanitizeForIndex,
+	tokenizeCodeQuery,
+} from "./project-record.ts";
+import {
 	applyHsaEmptyWrapper,
 	computeAdaptiveMinBatchTokens,
 	computeHotStartIndex,
 	evaluateBatchPagingGate,
 	evaluateLazySweepGate,
+	getMessageFingerprint,
+	isShellErrorOutput,
 	OwnCacheLcpMeter,
 	VirtualPagingEngine,
 } from "./v4-paging.ts";
 
 export {
+	appendLedgerEntries,
 	applyHsaEmptyWrapper,
 	buildStructuralStub,
+	compileHandoffPacket,
 	computeAdaptiveMinBatchTokens,
+	computeFileProvenance,
 	computeEoqSoftBudget,
 	computeHotStartIndex,
 	enrichSummaryWithFolioL2,
 	estimateLandingTokens,
+	entryToBlock,
 	evaluateBatchPagingGate,
 	evaluateLazySweepGate,
+	evaluateSessionResetSignal,
 	extractFolioL2Manifest,
+	extractRepoFileTokens,
+	getMessageFingerprint,
 	hasNativeBranchEdits,
 	NativeSessionBridge,
 	OwnCacheLcpMeter,
+	parseLedger,
+	ProjectRecordStore,
+	readHandoffPacket,
 	reduceBulkyShellOutput,
+	resolveLedgerPath,
+	resolveProjectStorageDir,
+	sanitizeForIndex,
+	searchLedger,
+	serializeLedger,
 	shouldFoldOnColdCacheWritePremium,
 	shouldTriggerSkiRental,
 	STRUCTURAL_OUTLIER_CHARS,
 	STRUCTURAL_STUB_MIN_CHARS,
+	tokenizeCodeQuery,
+	verifyLedgerEntry,
 	VirtualPagingEngine,
+	writeHandoffPacket,
 };
 
 const EDIT_ENTRY_TYPE = "sawtooth-edit";
@@ -797,7 +841,7 @@ export function buildTranscriptSection(transcriptPath: string): string {
 	return [
 		`Working-memory compaction target: <=${SOFT_PCT_LABEL} of window (ctx X/Y-bud in [m]). Fold trigger only, never a task limit—continue working after folding.`,
 		`- Sawtooth batching: skip warm below-budget [id,id] trims unless [m] suggests one; at >=${SOFT_PCT_LABEL} (!), fold completed prefix work via await tools.compact_context(...) prepended to your next codemode call (0 extra turns). After 3 uncurated turns >=${SOFT_PCT_LABEL} (or >=${HARD_PCT_LABEL} !!), non-curating calls pause.`,
-		"- Keep 4 anchors in summaries: verbatim file paths/symbols, decisions + why, VERIFIED test/exit status separate from OPEN hypotheses, and next step (with standing session rules). Recall archived entries losslessly via compact_context({recall:[start,end], grep?}).",
+		'- Keep 4 anchors in summaries: verbatim file paths/symbols, decisions + why, VERIFIED test/exit status separate from OPEN hypotheses, and next step (with standing session rules). Recall archived entries losslessly via compact_context({recall:[start,end], grep?}); pull prior-session continuity via read_ref({query}) or read_ref({id:"ledger"|"handoff"}).',
 		`Backing log (JSONL, integer id per line): ${transcriptPath}`,
 	].join("\n");
 }
@@ -889,9 +933,39 @@ const SingleEditSchema = Type.Object({
 });
 
 const ReadRefParams = Type.Object({
-	id: Type.String({ description: 'Paged-out ref (e.g. "obs_001") or "manifest".' }),
+	id: Type.Optional(
+		Type.String({
+			description: 'Paged-out ref ("obs_001"), "manifest", "ledger", or "handoff".',
+		}),
+	),
 	startLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-indexed start line." })),
 	endLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-indexed end line." })),
+	query: Type.Optional(
+		Type.String({ description: "Cross-session BM25 + repo-verified LEDGER search query." }),
+	),
+	scope: Type.Optional(
+		Type.Union([Type.Literal("all"), Type.Literal("ledger"), Type.Literal("sessions")], {
+			description: 'Search scope when query is provided (default "all").',
+		}),
+	),
+	sessionId: Type.Optional(
+		Type.String({ description: "Prior sessionId for cross-session #obs_NNN or JSONL span drill-down." }),
+	),
+	limit: Type.Optional(
+		Type.Integer({ minimum: 1, maximum: 15, description: "Max search hits (default 5)." }),
+	),
+});
+
+const LedgerWriteItemSchema = Type.Object({
+	kind: Type.Union([Type.Literal("MUST"), Type.Literal("DECISION"), Type.Literal("DEAD_END")]),
+	quote: Type.Optional(Type.String({ description: "Exact verbatim user constraint quote (MUST)." })),
+	sourceId: Type.Optional(Type.Integer({ minimum: 0, description: "Entry #id containing the verbatim MUST quote." })),
+	files: Type.Optional(Type.Array(Type.String(), { maxItems: 4, description: 'Repo files or "path#symbol" anchors.' })),
+	choice: Type.Optional(Type.String({ description: "Chosen design/invariant (DECISION)." })),
+	why: Type.Optional(Type.String({ description: "Rationale (DECISION)." })),
+	tried: Type.Optional(Type.String({ description: "Rejected approach (DEAD_END)." })),
+	failedBecause: Type.Optional(Type.String({ description: "Root cause / failure metric (DEAD_END)." })),
+	revisitOnlyIf: Type.Optional(Type.String({ description: "Precondition to revisit (DEAD_END)." })),
 });
 
 const CompactContextParams = Type.Object({
@@ -923,6 +997,13 @@ const CompactContextParams = Type.Object({
 	),
 	grep: Type.Optional(Type.String({ description: "Regex/substring filter for recall (±1 line)." })),
 	maxChars: Type.Optional(Type.Integer({ minimum: 500, maximum: 32_000, description: "Recall char limit (default 8000)." })),
+	ledger: Type.Optional(
+		Type.Array(LedgerWriteItemSchema, {
+			minItems: 1,
+			maxItems: 12,
+			description: "Append typed <=10-line repo-verified MUST / DECISION / DEAD_END entries to project LEDGER.md.",
+		}),
+	),
 });
 
 type SawtoothBackend = NativeSessionBridge | TranscriptManager;
@@ -961,6 +1042,13 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let lastGitProbeAt = 0;
 	let footerGitRefresh: (() => void) | null = null;
 	let pagingSessionDir: string | null = null;
+	let recordStore: ProjectRecordStore | null = null;
+	let recordStoreKey: string | null = null;
+	let lastIndexedEntryId = -1;
+	let recentCommands: ResetCommand[] = [];
+	let recentFilesWindow: Array<{ turn: number; files: string[] }> = [];
+	let foldedPrefixFiles = new Set<string>();
+	let lastResetSignalTurn: number | undefined = undefined;
 	const lcpMeter = new OwnCacheLcpMeter();
 	let stagedThisTurn = false;
 	let turnsOverSoftBudget = 0;
@@ -994,6 +1082,104 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			pagingSessionDir = sessionDir;
 		}
 		return pagingEngine;
+	}
+
+	function ensureRecordStore(ctx: ExtensionContext): { store: ProjectRecordStore; projectDir: string; sessionId: string } {
+		const sessionId = ctx.sessionManager.getSessionId() || "ephemeral";
+		const projectDir = resolveProjectStorageDir(ctx.cwd);
+		const key = `${projectDir}::${sessionId}`;
+		if (!recordStore || recordStoreKey !== key) {
+			if (recordStore) recordStore.flushIfDirty();
+			recordStore = new ProjectRecordStore(projectDir, sessionId);
+			recordStoreKey = key;
+			lastIndexedEntryId = -1;
+		}
+		return { store: recordStore, projectDir, sessionId };
+	}
+
+	function recordRecentFiles(turn: number, files: string[]): void {
+		if (files.length === 0) return;
+		const cur = recentFilesWindow.find((w) => w.turn === turn);
+		if (cur) {
+			for (const f of files) if (!cur.files.includes(f)) cur.files.push(f);
+		} else {
+			recentFilesWindow.push({ turn, files: [...new Set(files)] });
+			if (recentFilesWindow.length > 16) recentFilesWindow = recentFilesWindow.slice(-16);
+		}
+	}
+
+	function indexActiveDeltaEntries(ctx: ExtensionContext, m: SawtoothBackend, includeFoldSummaries = false): void {
+		const { store, sessionId } = ensureRecordStore(ctx);
+		const active = m.getActiveEntries(ctx.model);
+		const sessionPath = existsSync(m.transcriptPath) ? m.transcriptPath : undefined;
+		for (const entry of active) {
+			const isFold = isCondensedSummaryEntry(entry);
+			if (!includeFoldSummaries && entry.id <= lastIndexedEntryId) continue;
+			if (includeFoldSummaries && !isFold && entry.id <= lastIndexedEntryId) continue;
+			const { text } = entryTextPreview(entry);
+			if (!text.trim()) continue;
+			if (isFold) {
+				const files = extractRepoFileTokens(text);
+				for (const f of files) foldedPrefixFiles.add(f.split("#")[0]!);
+				store.upsertDoc({
+					docId: `${sessionId}:fold:${entry.id}`,
+					sessionId,
+					sessionPath,
+					entryId: entry.id,
+					kind: "fold_summary",
+					timestamp: Date.now(),
+					files,
+					snippet: text,
+				});
+				const l2Match = /^\[L2 files\]\s*(.+)$/m.exec(text);
+				if (l2Match?.[1]) {
+					const l2Files = extractRepoFileTokens(l2Match[1]);
+					for (const f of l2Files) foldedPrefixFiles.add(f.split("#")[0]!);
+					store.upsertDoc({
+						docId: `${sessionId}:l2:${entry.id}`,
+						sessionId,
+						sessionPath,
+						entryId: entry.id,
+						kind: "l2_manifest",
+						timestamp: Date.now(),
+						files: l2Files,
+						snippet: `[L2 files] ${l2Match[1]}`,
+					});
+				}
+			} else if (entry.record.role === "user") {
+				const files = extractRepoFileTokens(text);
+				recordRecentFiles(m.meta.turn, files.map((f) => f.split("#")[0]!));
+				store.upsertDoc({
+					docId: `${sessionId}#${entry.id}`,
+					sessionId,
+					sessionPath,
+					entryId: entry.id,
+					kind: "user_prompt",
+					timestamp: Date.now(),
+					files,
+					snippet: text,
+				});
+			} else if (entry.record.role === "assistant") {
+				const hasToolCalls =
+					entry.message.role === "assistant" &&
+					Array.isArray((entry.message as AssistantMessage).content) &&
+					(entry.message as AssistantMessage).content.some((b) => b.type === "toolCall");
+				if (!hasToolCalls || text.trim().length >= 80) {
+					const files = extractRepoFileTokens(text);
+					store.upsertDoc({
+						docId: `${sessionId}#${entry.id}`,
+						sessionId,
+						sessionPath,
+						entryId: entry.id,
+						kind: "assistant_conclusion",
+						timestamp: Date.now(),
+						files,
+						snippet: text,
+					});
+				}
+			}
+			if (entry.id > lastIndexedEntryId) lastIndexedEntryId = entry.id;
+		}
 	}
 
 	function appendTelemetry(record: Record<string, unknown>): void {
@@ -1117,6 +1303,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		lastNudgeReason = "voluntary";
 		lastFoldSummaryChars = 0;
 		observedFoldCount = 0;
+		lastIndexedEntryId = -1;
+		recentCommands = [];
+		recentFilesWindow = [];
+		foldedPrefixFiles = new Set<string>();
+		lastResetSignalTurn = undefined;
 	}
 
 	function recordObservedFold(turn: number, applied: TranscriptEditEvent, assistantOutputTokens: number): void {
@@ -1301,6 +1492,26 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		} else if (overSoft || ctxTok < bud.softBudgetTokens * 0.5) {
 			opportunisticNotices = 0;
 		}
+		const recentTouchFiles = [
+			...new Set(
+				recentFilesWindow
+					.filter((w) => w.turn >= meta.turn - 8)
+					.flatMap((w) => w.files),
+			),
+		];
+		const resetAdvice = evaluateSessionResetSignal({
+			turn: meta.turn,
+			transcriptEdits: meta.transcriptEdits,
+			fillRatio: ratio ?? 0,
+			recentCommands,
+			recentFiles: recentTouchFiles,
+			foldedPrefixFiles: [...foldedPrefixFiles],
+			lastSignalTurn: lastResetSignalTurn,
+		});
+		if (resetAdvice.signal && resetAdvice.tip) {
+			lastResetSignalTurn = meta.turn;
+			statusLine += "\n" + resetAdvice.tip;
+		}
 		return statusLine;
 	}
 
@@ -1362,21 +1573,79 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				inputs.push({ start: params.replaces[0]!, end: params.replaces[1]!, summary: params.summary });
 			}
 
-			// Pure read-only lossless recall mode
-			if (inputs.length === 0 && Array.isArray(params.recall) && params.recall.length === 2) {
-				const recalled = m.recallEntries(params.recall[0]!, params.recall[1]!, {
-					grep: params.grep,
-					maxChars: params.maxChars,
+			const hasLedgerWrites = Array.isArray(params.ledger) && params.ledger.length > 0;
+			const commitLedgerWrites = (): string => {
+				if (!hasLedgerWrites) return "";
+				const { projectDir } = ensureRecordStore(ctx);
+				const activeEntries = m.getActiveEntries(ctx.model);
+				const prepared: LedgerEntryInput[] = params.ledger!.map((item) => {
+					let sourceText: string | undefined;
+					if (item.kind === "MUST") {
+						if (item.sourceId != null) {
+							const rec = m.recallEntries(item.sourceId, item.sourceId, { maxChars: 32_000 });
+							sourceText = rec.text;
+						} else {
+							const userTexts = activeEntries
+								.filter((e) => e.record.role === "user" && !isCondensedSummaryEntry(e))
+								.map((e) => entryTextPreview(e).text);
+							const maxId = Math.max(0, m.meta.nextEntryId);
+							const archived = maxId > 0 ? m.recallEntries(0, maxId, { maxChars: 32_000 }).text : "";
+							const combined = [...userTexts, archived].filter(Boolean).join("\n");
+							if (combined) sourceText = combined;
+						}
+					}
+					return {
+						kind: item.kind,
+						quote: item.quote,
+						sourceId: item.sourceId,
+						sourceText,
+						files: item.files,
+						choice: item.choice,
+						why: item.why,
+						tried: item.tried,
+						failedBecause: item.failedBecause,
+						revisitOnlyIf: item.revisitOnlyIf,
+					};
 				});
-				return {
-					content: [{ type: "text", text: recalled.text }],
-					details: recalled,
-				};
+				const res = appendLedgerEntries(ctx.cwd, projectDir, prepared);
+				return `Appended ${res.written} ledger entr${res.written === 1 ? "y" : "ies"} to ${res.path}${res.archived > 0 ? ` (archived ${res.archived})` : ""}.`;
+			};
+
+			// Pure read-only lossless recall mode (and/or standalone ledger append)
+			if (inputs.length === 0 && (hasLedgerWrites || (Array.isArray(params.recall) && params.recall.length === 2))) {
+				try {
+					const parts: string[] = [];
+					let details: Record<string, unknown> = {};
+					if (hasLedgerWrites) {
+						const ledgerMsg = commitLedgerWrites();
+						parts.push(ledgerMsg);
+						details.ledgerWritten = params.ledger!.length;
+					}
+					if (Array.isArray(params.recall) && params.recall.length === 2) {
+						const recalled = m.recallEntries(params.recall[0]!, params.recall[1]!, {
+							grep: params.grep,
+							maxChars: params.maxChars,
+						});
+						parts.push(recalled.text);
+						details = { ...recalled, ...details };
+					}
+					return {
+						content: [{ type: "text", text: parts.join("\n\n") }],
+						details,
+					};
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					return {
+						content: [{ type: "text", text: `compact_context rejected: ${msg}` }],
+						details: { error: msg },
+						isError: true,
+					};
+				}
 			}
 
 			if (inputs.length === 0) {
 				const msg =
-					"Pass replaces:[start,end], edits:[{replaces:[start,end], summary}], or recall:[start,end]";
+					"Pass replaces:[start,end], edits:[{replaces:[start,end], summary}], recall:[start,end], or ledger:[...]";
 				return {
 					content: [{ type: "text", text: `compact_context rejected: ${msg}` }],
 					details: { error: msg },
@@ -1385,12 +1654,32 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			}
 
 			try {
+				const ledgerAck = hasLedgerWrites ? commitLedgerWrites() : "";
 				const entriesBeforeStage = m.getActiveEntries(ctx.model);
 				// Folio L2 deterministic manifest + persistent [Dossier] standing-rule preservation (0 LLM cost)
 				const enrichedInputs: CompactionPatchInput[] = inputs.map((inp) => ({
 					...inp,
 					summary: enrichSummaryWithFolioL2(inp.summary, entriesBeforeStage, [inp.start, inp.end]),
 				}));
+				const { store: foldStore, sessionId: foldSessionId } = ensureRecordStore(ctx);
+				const foldSessionPath = existsSync(m.transcriptPath) ? m.transcriptPath : undefined;
+				for (const inp of enrichedInputs) {
+					if (inp.summary?.trim()) {
+						const files = extractRepoFileTokens(inp.summary);
+						for (const f of files) foldedPrefixFiles.add(f.split("#")[0]!);
+						foldStore.upsertDoc({
+							docId: `${foldSessionId}:fold:${inp.start}-${inp.end}`,
+							sessionId: foldSessionId,
+							sessionPath: foldSessionPath,
+							entryId: inp.start,
+							kind: "fold_summary",
+							timestamp: Date.now(),
+							files,
+							snippet: inp.summary,
+						});
+					}
+				}
+				foldStore.flushIfDirty();
 				lastFoldSummaryChars = enrichedInputs.reduce((s, inp) => s + (inp.summary?.length ?? 0), 0);
 				const staged = m.stageCompactionPatches(enrichedInputs, ctx.model);
 				const earliestStagedId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
@@ -1449,6 +1738,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					);
 					if (advisory) responseText += "\n" + advisory;
 				}
+				if (ledgerAck) {
+					responseText += `\n${ledgerAck}`;
+				}
 				if (Array.isArray(params.recall) && params.recall.length === 2) {
 					const recalled = m.recallEntries(params.recall[0]!, params.recall[1]!, {
 						grep: params.grep,
@@ -1476,13 +1768,158 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	// ---- Lossless On-Demand Paging Tool (v4 hybrid L3/L2 read_ref) -------------------- //
 	pi.registerTool({
 		name: "read_ref",
-		label: "Read Paged-Out Tool Output",
-		description: 'Page in raw paged-out output (#obs_NNN) or L2 "manifest" at tail (cache-safe) and pin its artifact.',
+		label: "Read Paged-Out Output or Project Continuity",
+		description:
+			'Page in #obs_NNN, "manifest", "ledger", or "handoff" at tail (100% prefix-cache-safe), or search/drill into prior project sessions.',
 		parameters: ReadRefParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const m = ensureManager(ctx);
 			const pe = ensurePagingEngine(m.sessionDir);
-			const res = pe.pageInAndPin(params.id, params.startLine, params.endLine);
+			const rawId = typeof params.id === "string" ? params.id.trim() : "";
+			const rawQuery = typeof params.query === "string" ? params.query.trim() : "";
+			const targetSessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
+			const limit = Math.max(1, Math.min(15, Math.floor(params.limit ?? 5)));
+
+			// 1) Repo-verified Project Ledger read
+			if (rawId === "ledger" && !targetSessionId) {
+				const { projectDir } = ensureRecordStore(ctx);
+				const ledgerPath = resolveLedgerPath(ctx.cwd, projectDir);
+				if (!existsSync(ledgerPath)) {
+					return {
+						content: [{ type: "text", text: `[Project Ledger | 0 entries | ${ledgerPath}]` }],
+						details: { found: true, entries: 0, path: ledgerPath },
+					};
+				}
+				const entries = parseLedger(readFileSync(ledgerPath, "utf8"));
+				const blocks = entries.map((e) => {
+					const v = verifyLedgerEntry(e, ctx.cwd);
+					return entryToBlock(e).replace(
+						/^### \[([A-Z_]+)\]/,
+						`### [$1] [${v.status}]`,
+					);
+				});
+				const allLines = blocks.join("\n\n").split("\n");
+				const total = allLines.length;
+				const s = Math.max(1, Math.floor(params.startLine ?? 1));
+				const e = Math.min(total, Math.floor(params.endLine ?? total));
+				const body = entries.length === 0 ? "(empty ledger)" : allLines.slice(s - 1, e).join("\n");
+				return {
+					content: [
+						{
+							type: "text",
+							text: `[Project Ledger | ${entries.length} entries | ${ledgerPath}]\n${body}`,
+						},
+					],
+					details: { found: true, entries: entries.length, path: ledgerPath },
+				};
+			}
+
+			// 2) Explicit /handoff baton read
+			if (rawId === "handoff" && !targetSessionId) {
+				const { projectDir } = ensureRecordStore(ctx);
+				const handoff = readHandoffPacket(projectDir);
+				if (!handoff.found) {
+					return {
+						content: [{ type: "text", text: "[HANDOFF | none]" }],
+						details: { found: false },
+					};
+				}
+				return {
+					content: [
+						{
+							type: "text",
+							text: `[HANDOFF | previous_session=${handoff.previousSessionId ?? "unknown"}]\n${handoff.text.trimEnd()}`,
+						},
+					],
+					details: handoff,
+				};
+			}
+
+			// 3) Cross-session BM25 + repo-verified LEDGER search
+			if (rawQuery) {
+				const { store, projectDir } = ensureRecordStore(ctx);
+				store.flushIfDirty();
+				const scope = params.scope ?? "all";
+				const sections: string[] = [];
+				let ledgerHitCount = 0;
+				let sessionHitCount = 0;
+
+				if (scope === "all" || scope === "ledger") {
+					const lHits = searchLedger(ctx.cwd, projectDir, rawQuery, limit);
+					ledgerHitCount = lHits.length;
+					for (const h of lHits) {
+						sections.push(
+							entryToBlock(h.entry).replace(
+								/^### \[([A-Z_]+)\]/,
+								`[LEDGER:$1] [${h.status}] score=${h.score.toFixed(2)}`,
+							),
+						);
+					}
+				}
+				if (scope === "all" || scope === "sessions") {
+					const rawHits = store.search(rawQuery, {
+						includeCurrent: Boolean(targetSessionId),
+						limit: targetSessionId ? 50 : limit,
+					});
+					const sHits = targetSessionId
+						? rawHits.filter((h) => h.doc.sessionId === targetSessionId).slice(0, limit)
+						: rawHits;
+					sessionHitCount = sHits.length;
+					for (const h of sHits) {
+						const refHint = h.doc.refId ? ` ref=#${h.doc.refId}` : "";
+						const filesHint = h.doc.files.length > 0 ? ` files=[${h.doc.files.slice(0, 5).join(", ")}]` : "";
+						sections.push(
+							`[SESSION:${h.doc.sessionId}#${h.doc.entryId} | ${h.doc.kind} | score=${h.score.toFixed(2)}${refHint}${filesHint}]\n${h.doc.snippet}`,
+						);
+					}
+				}
+
+				const header = `[Project Continuity Search | query=${JSON.stringify(rawQuery)} | scope=${scope} | ledger=${ledgerHitCount} | sessions=${sessionHitCount}]`;
+				const body =
+					sections.length > 0
+						? sections.join("\n\n")
+						: "(no matching ledger notes or prior session records)";
+				appendTelemetry({
+					type: "continuity_search",
+					query: rawQuery,
+					scope,
+					ledgerHitCount,
+					sessionHitCount,
+				});
+				return {
+					content: [{ type: "text", text: `${header}\n${body}` }],
+					details: { found: true, query: rawQuery, scope, ledgerHitCount, sessionHitCount },
+				};
+			}
+
+			// 4) Prior-session drill-down (#obs_NNN or archived JSONL line span)
+			if (targetSessionId) {
+				const { store } = ensureRecordStore(ctx);
+				const prior = store.readPriorSessionSpan({
+					sessionId: targetSessionId,
+					id: rawId || undefined,
+					startLine: params.startLine,
+					endLine: params.endLine,
+					agentDir: getAgentDir(),
+				});
+				return {
+					content: [{ type: "text", text: prior.text }],
+					details: prior,
+					...(prior.found ? {} : { isError: true }),
+				};
+			}
+
+			if (!rawId) {
+				const msg = 'Pass id ("obs_NNN" | "manifest" | "ledger" | "handoff"), query, or sessionId.';
+				return {
+					content: [{ type: "text", text: `read_ref rejected: ${msg}` }],
+					details: { error: msg },
+					isError: true,
+				};
+			}
+
+			// 5) Current-session L3/L2 paging read & cache-safe pin
+			const res = pe.pageInAndPin(rawId, params.startLine, params.endLine);
 			appendTelemetry({
 				type: "paging_read_ref",
 				refId: res.refId,
@@ -1514,6 +1951,41 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 		let currentContent: unknown = event.content;
 		let replacedContent: Array<{ type: "text"; text: string }> | undefined;
+		const tcId = typeof evAny.toolCallId === "string" && evAny.toolCallId ? evAny.toolCallId : `tc_${Date.now()}`;
+		if (typeof evAny.input?.path === "string" && evAny.input.path.trim()) {
+			recordRecentFiles(m.meta.turn, extractRepoFileTokens(evAny.input.path).map((f) => f.split("#")[0]!));
+		}
+		if (event.toolName === "bash" || event.toolName === "powershell") {
+			const cmdStr = typeof evAny.input?.command === "string" ? evAny.input.command.trim() : event.toolName;
+			const outBlocks = Array.isArray(event.content)
+				? event.content
+						.filter(
+							(b): b is { type: "text"; text: string } =>
+								Boolean(b) && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string",
+						)
+						.map((b) => b.text)
+						.join("\n")
+				: typeof event.content === "string"
+					? event.content
+					: "";
+			const failed = Boolean(evAny.isError) || isShellErrorOutput(event.toolName, outBlocks);
+			recentCommands.push({ command: cmdStr, failed, turn: m.meta.turn });
+			if (recentCommands.length > 12) recentCommands = recentCommands.slice(-12);
+			if (failed && cmdStr) {
+				const { store, sessionId } = ensureRecordStore(ctx);
+				const snippet = `${cmdStr}\n${outBlocks}`;
+				store.upsertDoc({
+					docId: `${sessionId}:cmd:${tcId}`,
+					sessionId,
+					sessionPath: existsSync(m.transcriptPath) ? m.transcriptPath : undefined,
+					entryId: m.meta.nextEntryId,
+					kind: "failed_command",
+					timestamp: Date.now(),
+					files: extractRepoFileTokens(snippet),
+					snippet,
+				});
+			}
+		}
 
 		// 1. Pre-insertion EPR-lite for bulky shell logs (>= 4 KiB) before first prompt insertion
 		if ((event.toolName === "bash" || event.toolName === "powershell") && Array.isArray(event.content) && event.content.length > 0) {
@@ -1542,7 +2014,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 		// 2. HSA empty-result envelope + L3 atomic archive + L2 manifest + fault-driven pinning
 		const recorded = pe.recordAndWrapToolResult({
-			toolCallId: typeof evAny.toolCallId === "string" && evAny.toolCallId ? evAny.toolCallId : `tc_${Date.now()}`,
+			toolCallId: tcId,
 			toolName: event.toolName,
 			input: evAny.input,
 			content: currentContent,
@@ -1709,11 +2181,14 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	}
 	let sessionDate = formatSessionDate();
 
-	pi.on("session_start", (event, ctx) => {
+	pi.on("session_start", (_event, ctx) => {
 		sessionDate = formatSessionDate();
+		if (recordStore) recordStore.flushIfDirty();
 		manager = null;
 		pagingEngine = null;
 		pagingSessionDir = null;
+		recordStore = null;
+		recordStoreKey = null;
 		lcpMeter.reset();
 		resetGateState();
 		// Always attempt the persisted-state load: a fresh process continuing a session
@@ -1723,17 +2198,36 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		// the gate at 73% and paying a full uncached re-read). loadExistingState returns
 		// false for genuinely new sessions (no state.json), so resetFromMessages remains
 		// the correct fallback there.
-		ensureManager(ctx, true);
+		const m = ensureManager(ctx, true);
+		const { projectDir, sessionId } = ensureRecordStore(ctx);
+		const handoff = readHandoffPacket(projectDir);
+		if (
+			handoff.found &&
+			(handoff.ageMs ?? Number.POSITIVE_INFINITY) < 24 * 3600 * 1000 &&
+			handoff.previousSessionId !== sessionId
+		) {
+			const notice = `[m] handoff baton from ${handoff.previousSessionId ?? "prior session"} available via read_ref({id:"handoff"})`;
+			m.queueNote(notice);
+			if (ctx.hasUI) ctx.ui.notify(notice, "info");
+		}
 		if (footerEnabled) installSawtoothFooter(ctx);
+	});
+
+	pi.on("agent_end", () => {
+		pagingEngine?.flushCheckpointIfDirty();
+		recordStore?.flushIfDirty();
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		if (ctx.hasUI && typeof ctx.ui.setFooter === "function") ctx.ui.setFooter(undefined);
 		if (manager && !isNativeBridge(manager)) manager.saveState();
 		if (pagingEngine) pagingEngine.saveCheckpoint();
+		if (recordStore) recordStore.flushIfDirty();
 		manager = null;
 		pagingEngine = null;
 		pagingSessionDir = null;
+		recordStore = null;
+		recordStoreKey = null;
 		lcpMeter.reset();
 		resetGateState();
 	});
@@ -1805,13 +2299,20 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const remTurns = remainingCalls(m.meta);
 
 		const runPagingAndLcp = (msgs: AgentMessage[]): { messages: AgentMessage[]; changed: boolean } => {
-			const proj = pe.projectMessages(msgs as unknown as Array<AgentMessage & { toolCallId?: string; toolName?: string }>, {
-				contextWindow: m.meta.contextWindow ?? ctx.model?.contextWindow ?? 0,
+			const win = m.meta.contextWindow ?? ctx.model?.contextWindow ?? 0;
+			const pagingRuntime = {
+				contextWindow: win,
 				cachePriceRatio,
 				cacheWriteMultiplier,
 				headSnapshotCache,
 				estimatedRemainingTurns: remTurns ?? undefined,
-			});
+				turn: m.meta.turn,
+				deferRentCheckpoint: true,
+			};
+			let proj = pe.projectMessages(
+				msgs as unknown as Array<AgentMessage & { toolCallId?: string; toolName?: string }>,
+				pagingRuntime,
+			);
 			if (proj.didFlush) {
 				accumulatedExcessRentTokens = 0;
 				appendTelemetry({
@@ -1826,6 +2327,26 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					recomputePenalty: Math.round(proj.gateDecision.recomputePenalty),
 				});
 			}
+			let didEmergencyModify = false;
+			if (win > 0) {
+				const estTotal = proj.gateDecision.totalTokens - proj.reclaimedTokens;
+				if (estTotal >= Math.floor(win * 0.92)) {
+					const emerg = pe.forceEmergencySweep(proj.messages, pagingRuntime);
+					if (emerg.foldedInBatch > 0) {
+						didEmergencyModify = true;
+						proj = pe.projectMessages(
+							msgs as unknown as Array<AgentMessage & { toolCallId?: string; toolName?: string }>,
+							pagingRuntime,
+						);
+						appendTelemetry({
+							type: "paging_emergency_sweep",
+							turn: m.meta.turn,
+							foldedInBatch: emerg.foldedInBatch,
+							reclaimedTokens: emerg.reclaimedTokens,
+						});
+					}
+				}
+			}
 			const lcp = lcpMeter.measure(proj.messages, { headSnapshotCache });
 			appendTelemetry({
 				type: "lcp",
@@ -1835,7 +2356,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				hitRatio: lcp.hitRatio,
 				prefixBroken: lcp.prefixBroken,
 			});
-			return { messages: proj.messages as unknown as AgentMessage[], changed: proj.didModify };
+			return { messages: proj.messages as unknown as AgentMessage[], changed: proj.didModify || didEmergencyModify };
 		};
 
 		if (isNativeBridge(m)) {
@@ -1934,6 +2455,8 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				ctx.model,
 			);
 
+			indexActiveDeltaEntries(ctx, currentManager, Boolean(appliedEdit));
+			if (appliedEdit) recordStore?.flushIfDirty();
 			const drafts = currentManager.finalizeTurnEnd(event, statusLine, appliedEdit);
 			if (canEmitBoundary && drafts.length > 0) {
 				return { entries: [...event.entries, ...drafts] };
@@ -2007,6 +2530,8 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			ctx.model,
 		);
 		legacy.appendTurn(assistant, event.toolResults, statusLine);
+		indexActiveDeltaEntries(ctx, legacy, Boolean(editCheck.applied));
+		if (editCheck.applied) recordStore?.flushIfDirty();
 
 		if (!legacy.meta.editedPending) legacy.markAccepted();
 		legacy.saveState();
@@ -2014,6 +2539,71 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	// ---- Command ------------------------------------------------------------------------ //
 
+	pi.registerCommand("handoff", {
+		description: "Compile <=40-line repo-verified HANDOFF.md baton for a fresh 0-carry session",
+		handler: async (args, ctx) => {
+			const m = manager ?? ensureManager(ctx);
+			indexActiveDeltaEntries(ctx, m, true);
+			const { store, projectDir, sessionId } = ensureRecordStore(ctx);
+			store.flushIfDirty();
+			pagingEngine?.flushCheckpointIfDirty();
+			const ledgerPath = resolveLedgerPath(ctx.cwd, projectDir);
+			const entries: LedgerEntry[] = existsSync(ledgerPath) ? parseLedger(readFileSync(ledgerPath, "utf8")) : [];
+			const musts = entries.filter((e) => e.kind === "MUST");
+			const deadEnds = entries.filter(
+				(e) => e.kind === "DEAD_END" && verifyLedgerEntry(e, ctx.cwd).status === "VERIFIED-CURRENT",
+			);
+			const active = m.getActiveEntries(ctx.model);
+			const latestSummary = [...active].reverse().find((e) => isCondensedSummaryEntry(e));
+			const state =
+				latestSummary != null
+					? sanitizeForIndex(entryTextPreview(latestSummary).text, "fold_summary")
+					: `Active entries: ${active.length}; turns: ${m.meta.turn}; folds: ${m.meta.transcriptEdits}`;
+			const handoffPath = writeHandoffPacket(projectDir, {
+				sessionId,
+				musts,
+				state,
+				deadEnds,
+				nextStep: args.trim() || undefined,
+			});
+			if (ctx.hasUI) {
+				ctx.ui.notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`, "info");
+			}
+		},
+	});
+	pi.registerCommand("ledger", {
+		description: "Inspect or search repo-verified project LEDGER.md (status|search <query>)",
+		handler: async (args, ctx) => {
+			const { projectDir } = ensureRecordStore(ctx);
+			const ledgerPath = resolveLedgerPath(ctx.cwd, projectDir);
+			const trimmed = args.trim();
+			if (trimmed.toLowerCase().startsWith("search ")) {
+				const q = trimmed.slice(7).trim();
+				const hits = searchLedger(ctx.cwd, projectDir, q, 5);
+				const msg =
+					hits.length > 0
+						? hits.map((h) => `[${h.entry.kind}] [${h.status}] ${h.entry.quote ?? h.entry.choice ?? h.entry.tried ?? ""}`).join("\n")
+						: `No ledger matches for ${JSON.stringify(q)}.`;
+				if (ctx.hasUI) ctx.ui.notify(msg, "info");
+				return;
+			}
+			if (!existsSync(ledgerPath)) {
+				if (ctx.hasUI) ctx.ui.notify(`Project ledger (${ledgerPath}): 0 entries.`, "info");
+				return;
+			}
+			const entries = parseLedger(readFileSync(ledgerPath, "utf8"));
+			let verified = 0;
+			let stale = 0;
+			for (const e of entries) {
+				const st = verifyLedgerEntry(e, ctx.cwd).status;
+				if (st === "STALE") stale += 1;
+				else verified += 1;
+			}
+			if (ctx.hasUI) {
+				ctx.ui.notify(`Project ledger (${ledgerPath}): ${entries.length} entries (${verified} current, ${stale} stale).`, "info");
+			}
+		},
+	});
 	pi.registerCommand("footer", {
 		description: "Toggle sawtooth footer (off restores stock pi footer)",
 		handler: async (_args, ctx) => {

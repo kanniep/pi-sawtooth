@@ -14,9 +14,9 @@ const COMPACT_TOOL_SIGNATURES: Record<string, string> = {
 	find: "find(args: { pattern: string; path?: string; limit?: number }): Promise<string>;",
 	ls: "ls(args: { path?: string; limit?: number }): Promise<string>;",
 	compact_context:
-		"compact_context(args: { replaces?: [number, number]; summary?: string; edits?: Array<{ replaces: [number, number]; summary?: string }>; recall?: [number, number]; grep?: string; maxChars?: number }): Promise<string>; // curate [start,end]/[id,id] or lossless recall",
+		'compact_context(args: { replaces?: [number, number]; summary?: string; edits?: Array<{ replaces: [number, number]; summary?: string }>; recall?: [number, number]; grep?: string; maxChars?: number; ledger?: Array<{ kind: "MUST" | "DECISION" | "DEAD_END"; quote?: string; sourceId?: number; files?: string[]; choice?: string; why?: string; tried?: string; failedBecause?: string; revisitOnlyIf?: string }> }): Promise<string>; // curate [start,end]/[id,id], lossless recall, or append LEDGER',
 	read_ref:
-		'read_ref(args: { id: string; startLine?: number; endLine?: number }): Promise<string>; // page in #obs_NNN or "manifest" and pin',
+		'read_ref(args: { id?: string; startLine?: number; endLine?: number; query?: string; scope?: "all" | "ledger" | "sessions"; sessionId?: string; limit?: number }): Promise<string>; // page in #obs_NNN/"manifest"/"ledger"/"handoff" or search prior sessions',
 };
 
 const TOOL_HEADING_RE = /^### `([^\s`]+)`\s*$/gm;

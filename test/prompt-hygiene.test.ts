@@ -35,6 +35,8 @@ describe("prompt-hygiene", () => {
 		assert.ok(compacted.includes("timeout?: number /* s */"));
 		assert.ok(compacted.includes("| string>; // string when EPR receipts large output"));
 		assert.ok(compacted.includes("read_ref(args:"));
+		assert.ok(compacted.includes("query?: string"));
+		assert.ok(compacted.includes("sessionId?: string"));
 		assert.ok(!compacted.includes("### `"));
 		assert.ok(!compacted.includes("```"));
 		// Idempotent when called twice

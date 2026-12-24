@@ -143,6 +143,8 @@ export interface PagingRuntimeInfo {
 	headSnapshotCache?: boolean;
 	estimatedRemainingTurns?: number;
 	charsPerToken?: number;
+	turn?: number;
+	deferRentCheckpoint?: boolean;
 }
 
 export interface RecordToolResultInput {
@@ -238,9 +240,63 @@ export function extractTextAndMedia(content: unknown): { text: string; hasNonTex
 	return { text: parts.join("\n"), hasNonText };
 }
 
+interface CachedMsgStats {
+	role: string;
+	toolCallId: string | undefined;
+	contentRef: unknown;
+	fingerprint?: string;
+	tokensByCpt: Map<number, number>;
+}
+
+const MSG_STATS_CACHE = new WeakMap<object, CachedMsgStats>();
+
+function getCachedMsgStats(msg: PagingMessageLike): CachedMsgStats {
+	const key = msg as object;
+	const existing = MSG_STATS_CACHE.get(key);
+	if (
+		existing !== undefined &&
+		existing.role === msg.role &&
+		existing.toolCallId === msg.toolCallId &&
+		existing.contentRef === msg.content
+	) {
+		return existing;
+	}
+	const fresh: CachedMsgStats = {
+		role: msg.role,
+		toolCallId: msg.toolCallId,
+		contentRef: msg.content,
+		tokensByCpt: new Map<number, number>(),
+	};
+	MSG_STATS_CACHE.set(key, fresh);
+	return fresh;
+}
+
 export function estimateMessageTokens(msg: PagingMessageLike, charsPerToken = 3.8): number {
+	const cpt = Number.isFinite(charsPerToken) && charsPerToken > 0 ? charsPerToken : 3.8;
+	if (!msg || typeof msg !== "object") {
+		const raw = msg as Partial<PagingMessageLike> | null | undefined;
+		const { text, hasNonText } = extractTextAndMedia(raw?.content);
+		return MESSAGE_FRAMING_TOKENS + estimateTextTokens(text, cpt) + (hasNonText ? IMAGE_ESTIMATED_TOKENS : 0);
+	}
+	const stats = getCachedMsgStats(msg);
+	const cached = stats.tokensByCpt.get(cpt);
+	if (cached !== undefined) return cached;
 	const { text, hasNonText } = extractTextAndMedia(msg.content);
-	return MESSAGE_FRAMING_TOKENS + estimateTextTokens(text, charsPerToken) + (hasNonText ? IMAGE_ESTIMATED_TOKENS : 0);
+	const tokens = MESSAGE_FRAMING_TOKENS + estimateTextTokens(text, cpt) + (hasNonText ? IMAGE_ESTIMATED_TOKENS : 0);
+	stats.tokensByCpt.set(cpt, tokens);
+	return tokens;
+}
+
+export function getMessageFingerprint(msg: PagingMessageLike): string {
+	if (!msg || typeof msg !== "object") {
+		const raw = msg as Partial<PagingMessageLike> | null | undefined;
+		return JSON.stringify({ role: raw?.role, toolCallId: raw?.toolCallId, content: raw?.content });
+	}
+	const stats = getCachedMsgStats(msg);
+	if (stats.fingerprint !== undefined) return stats.fingerprint;
+	const fp = JSON.stringify({ role: msg.role, toolCallId: msg.toolCallId, content: msg.content });
+	stats.fingerprint = fp;
+	return fp;
 }
 
 export function isShellErrorOutput(toolName: string, text: string): boolean {
@@ -568,6 +624,12 @@ export class VirtualPagingEngine {
 	private faultCount = 0;
 	private tokensSavedTotal = 0;
 	private paidRent: Record<string, number> = {};
+	private lastRentTurn: number | null = null;
+	private checkpointDirty = false;
+	private foldedProjectionCache = new WeakMap<
+		object,
+		{ role: string; toolCallId: string; contentRef: unknown; handle: string; projected: PagingMessageLike }
+	>();
 
 	public constructor(sessionDir: string, configInput: Partial<PagingConfig> = {}) {
 		this.config = { ...DEFAULT_PAGING_CONFIG, ...configInput };
@@ -605,6 +667,7 @@ export class VirtualPagingEngine {
 			this.faultCount = typeof raw.faultCount === "number" ? raw.faultCount : 0;
 			this.tokensSavedTotal = typeof raw.tokensSavedTotal === "number" ? raw.tokensSavedTotal : 0;
 			this.paidRent = raw.paidRent && typeof raw.paidRent === "object" ? { ...raw.paidRent } : {};
+			this.checkpointDirty = false;
 			return true;
 		} catch {
 			return false;
@@ -612,6 +675,7 @@ export class VirtualPagingEngine {
 	}
 
 	public saveCheckpoint(): void {
+		this.checkpointDirty = false;
 		const cp: PagingCheckpoint = {
 			version: 1,
 			nextRefSeq: this.nextRefSeq,
@@ -631,6 +695,12 @@ export class VirtualPagingEngine {
 		} catch {
 			// best-effort persistence
 		}
+	}
+
+	public flushCheckpointIfDirty(): boolean {
+		if (!this.checkpointDirty) return false;
+		this.saveCheckpoint();
+		return true;
 	}
 
 	private hasFoldedArtifact(artifactKey: string): boolean {
@@ -758,6 +828,7 @@ export class VirtualPagingEngine {
 		messages: readonly PagingMessageLike[],
 		runtime: PagingRuntimeInfo,
 		hotRatioOverride?: number,
+		hotTurnsOverride?: number,
 	): {
 		candidates: ColdCandidate[];
 		coldTokensB: number;
@@ -765,19 +836,30 @@ export class VirtualPagingEngine {
 		totalTokens: number;
 	} {
 		const cpt = runtime.charsPerToken ?? 3.8;
-		const projectedTokensPerMessage = messages.map((m) => {
-			if (m.role === "toolResult" && m.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, m.toolCallId)) {
-				return MESSAGE_FRAMING_TOKENS + estimateTextTokens(this.foldedMap[m.toolCallId]!, cpt);
-			}
-			return estimateMessageTokens(m, cpt);
-		});
-		const totalTokens = projectedTokensPerMessage.reduce((s, t) => s + t, 0);
+		const len = messages.length;
+		const projectedTokensPerMessage = new Array<number>(len);
+		let totalTokens = 0;
+		for (let i = 0; i < len; i++) {
+			const m = messages[i]!;
+			const tok =
+				m.role === "toolResult" && m.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, m.toolCallId)
+					? MESSAGE_FRAMING_TOKENS + estimateTextTokens(this.foldedMap[m.toolCallId]!, cpt)
+					: estimateMessageTokens(m, cpt);
+			projectedTokensPerMessage[i] = tok;
+			totalTokens += tok;
+		}
+		const hotTurns = hotTurnsOverride ?? this.config.hotWindowTurns;
 		const hotRatio = hotRatioOverride ?? this.config.hotWindowMaxRatio;
-		const maxHotTokens = runtime.contextWindow > 0 ? Math.floor(runtime.contextWindow * hotRatio) : undefined;
-		const hotStartIdx = computeHotStartIndex(messages, this.config.hotWindowTurns, {
+		const maxHotTokens =
+			hotTurnsOverride !== undefined
+				? undefined
+				: runtime.contextWindow > 0
+					? Math.floor(runtime.contextWindow * hotRatio)
+					: undefined;
+		const hotStartIdx = computeHotStartIndex(messages, hotTurns, {
 			projectedTokensPerMessage,
 			maxHotTokens,
-			minHotTurns: this.config.minHotWindowTurns,
+			minHotTurns: Math.min(hotTurns, Math.max(1, this.config.minHotWindowTurns)),
 		});
 
 		const candidates: ColdCandidate[] = [];
@@ -890,6 +972,7 @@ export class VirtualPagingEngine {
 			}
 		}
 
+		const shouldAccrueRent = runtime.turn === undefined || this.lastRentTurn !== runtime.turn;
 		let didFlush = false;
 		let foldedInBatch = 0;
 		let reclaimedTokens = 0;
@@ -903,36 +986,71 @@ export class VirtualPagingEngine {
 				reclaimedTokens += c.savingsTokens;
 				foldedInBatch += 1;
 			}
-			if (this.config.schedulingPolicy === "lazysweep" && sweepStart > 0) {
+			if (this.config.schedulingPolicy === "lazysweep" && sweepStart > 0 && shouldAccrueRent) {
 				const r = Math.max(0.005, Math.min(1, Number.isFinite(runtime.cachePriceRatio) ? runtime.cachePriceRatio : 0.05));
 				for (let i = 0; i < sweepStart; i++) {
 					const c = analysis.candidates[i]!;
 					this.paidRent[c.toolCallId] = (this.paidRent[c.toolCallId] ?? 0) + r * c.savingsTokens;
 				}
 			}
+			if (this.config.schedulingPolicy === "lazysweep" && shouldAccrueRent && runtime.turn !== undefined) {
+				this.lastRentTurn = runtime.turn;
+			}
 			this.flushCount += 1;
 			this.tokensSavedTotal += reclaimedTokens;
 			didFlush = true;
 			this.saveCheckpoint();
 		} else if (this.config.schedulingPolicy === "lazysweep" && analysis.candidates.length > 0) {
-			const r = Math.max(0.005, Math.min(1, Number.isFinite(runtime.cachePriceRatio) ? runtime.cachePriceRatio : 0.05));
-			for (const c of analysis.candidates) {
-				this.paidRent[c.toolCallId] = (this.paidRent[c.toolCallId] ?? 0) + r * c.savingsTokens;
+			if (shouldAccrueRent) {
+				const r = Math.max(0.005, Math.min(1, Number.isFinite(runtime.cachePriceRatio) ? runtime.cachePriceRatio : 0.05));
+				for (const c of analysis.candidates) {
+					this.paidRent[c.toolCallId] = (this.paidRent[c.toolCallId] ?? 0) + r * c.savingsTokens;
+				}
+				if (runtime.turn !== undefined) {
+					this.lastRentTurn = runtime.turn;
+				}
+				if (runtime.deferRentCheckpoint === true) {
+					this.checkpointDirty = true;
+				} else {
+					this.saveCheckpoint();
+				}
 			}
-			this.saveCheckpoint();
 		}
 
 		let didModify = false;
-		const projected = messages.map((msg) => {
+		const projected = new Array<T>(messages.length);
+		for (let i = 0; i < messages.length; i++) {
+			const msg = messages[i]!;
 			if (msg.role === "toolResult" && msg.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)) {
 				didModify = true;
-				return {
-					...msg,
-					content: [{ type: "text", text: this.foldedMap[msg.toolCallId]! }],
-				};
+				const handle = this.foldedMap[msg.toolCallId]!;
+				const cached = this.foldedProjectionCache.get(msg as object);
+				if (
+					cached !== undefined &&
+					cached.role === msg.role &&
+					cached.toolCallId === msg.toolCallId &&
+					cached.contentRef === msg.content &&
+					cached.handle === handle
+				) {
+					projected[i] = cached.projected as T;
+				} else {
+					const foldedMsg: T = {
+						...msg,
+						content: [{ type: "text", text: handle }],
+					};
+					this.foldedProjectionCache.set(msg as object, {
+						role: msg.role,
+						toolCallId: msg.toolCallId,
+						contentRef: msg.content,
+						handle,
+						projected: foldedMsg,
+					});
+					projected[i] = foldedMsg;
+				}
+			} else {
+				projected[i] = msg;
 			}
-			return msg;
-		});
+		}
 
 		return {
 			messages: projected,
@@ -942,6 +1060,32 @@ export class VirtualPagingEngine {
 			reclaimedTokens,
 			gateDecision,
 		};
+	}
+
+	public forceEmergencySweep(
+		messages: readonly PagingMessageLike[],
+		runtime: PagingRuntimeInfo,
+	): { reclaimedTokens: number; foldedInBatch: number } {
+		const minHotTurns = Math.max(0, this.config.minHotWindowTurns);
+		const analysis = this.analyzeColdCandidates(messages, runtime, undefined, minHotTurns);
+		let reclaimedTokens = 0;
+		let foldedInBatch = 0;
+
+		for (const c of analysis.candidates) {
+			this.foldedMap[c.toolCallId] = c.ref.handle;
+			this.updateManifestStatus(c.ref.refId, "folded");
+			delete this.paidRent[c.toolCallId];
+			reclaimedTokens += c.savingsTokens;
+			foldedInBatch += 1;
+		}
+
+		if (foldedInBatch > 0) {
+			this.flushCount += 1;
+			this.tokensSavedTotal += reclaimedTokens;
+		}
+		this.saveCheckpoint();
+
+		return { reclaimedTokens, foldedInBatch };
 	}
 
 	public pageInAndPin(refId: string, startLine?: number, endLine?: number): PageInResult {
@@ -1025,9 +1169,17 @@ export class OwnCacheLcpMeter {
 		opts?: { charsPerToken?: number; headSnapshotCache?: boolean },
 	): LcpMeasurement {
 		const cpt = opts?.charsPerToken ?? 3.8;
-		const curSerialized = messages.map((m) => JSON.stringify({ role: m.role, toolCallId: m.toolCallId, content: m.content }));
-		const curTokens = messages.map((m) => estimateMessageTokens(m, cpt));
-		const promptTokens = curTokens.reduce((s, t) => s + t, 0);
+		const len = messages.length;
+		const curSerialized = new Array<string>(len);
+		const curTokens = new Array<number>(len);
+		let promptTokens = 0;
+		for (let i = 0; i < len; i++) {
+			const m = messages[i]!;
+			curSerialized[i] = getMessageFingerprint(m);
+			const tok = estimateMessageTokens(m, cpt);
+			curTokens[i] = tok;
+			promptTokens += tok;
+		}
 
 		if (this.prevSerialized.length === 0) {
 			this.prevSerialized = curSerialized;
