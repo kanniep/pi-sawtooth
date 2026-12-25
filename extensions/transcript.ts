@@ -30,7 +30,7 @@ import {
 	STRUCTURAL_STUB_MIN_CHARS,
 } from "./structural-stub.ts";
 
-const IMAGE_TOKENS_EST = 1_500;
+export const IMAGE_TOKENS_EST = 1_500;
 const IMAGE_MAX_BYTES = 4_000_000;
 
 interface StoredSidecar {

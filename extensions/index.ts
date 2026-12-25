@@ -58,6 +58,7 @@ import {
 	type ActiveEntry,
 	type CompactionPatchInput,
 	hasLegacyShadowEdits,
+	IMAGE_TOKENS_EST,
 	TranscriptManager,
 } from "./transcript.ts";
 import {
@@ -204,17 +205,26 @@ function entryTextPreview(entry: ActiveEntry): { text: string; chars: number } {
 	const raw = entry.record.content;
 	if (typeof raw === "string") return { text: raw, chars: raw.length };
 	if (Array.isArray(raw)) {
-		const joined = raw
-			.map((b) =>
-				typeof b === "string"
-					? b
-					: b && typeof b === "object" && "text" in b && typeof (b as { text?: unknown }).text === "string"
-						? (b as { text: string }).text
-						: "",
-			)
-			.filter(Boolean)
-			.join(" ");
-		return { text: joined, chars: JSON.stringify(raw).length };
+		const parts: string[] = [];
+		let chars = 0;
+		for (const b of raw) {
+			if (typeof b === "string") {
+				parts.push(b);
+				chars += b.length;
+			} else if (b && typeof b === "object") {
+				const obj = b as Record<string, unknown>;
+				if (obj.type === "image") {
+					// Match transcript.ts IMAGE_TOKENS_EST (1,500 tok ≈ 6,000 chars); never count raw base64 bytes.
+					chars += IMAGE_TOKENS_EST * 4;
+				} else if (typeof obj.text === "string") {
+					parts.push(obj.text);
+					chars += obj.text.length;
+				} else {
+					chars += JSON.stringify(obj).length;
+				}
+			}
+		}
+		return { text: parts.join(" "), chars };
 	}
 	const s = raw == null ? "" : JSON.stringify(raw);
 	return { text: s, chars: s.length };
@@ -1380,6 +1390,50 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		lastNudgeReason = "voluntary";
 	}
 
+	function recordModelSwitch(currentTurn: number, nativeBridge: boolean): void {
+		// Mark the upcoming turn as a model-switch prime so its expected 0-cacheRead prefill
+		// is not misclassified in turn_end as a user-idle TTL expiry.
+		justSwitchedModel = true;
+		// Clear prior-model excess rent, cache-mode probe, and EOQ hysteresis so stale state
+		// from another provider/window cannot trigger false ski-rental nudges on turn 1.
+		accumulatedExcessRentTokens = 0;
+		prevWarmCtxTokens = 0;
+		observedHeadSnapshotCache = false;
+		lastSoftBudgetTokens = null;
+		lastBudgetWindow = null;
+		// Grant 1 turn of grace on model downsize (e.g. 1M -> 200k) so the agent receives
+		// an updated [m] meter & suggestedCallArg before CURATE GATE blocks tool calls.
+		// On NativeSessionBridge, syncFromSession() increments meta.turn when the next
+		// assistant message is appended (before tool_call), so 1 grace turn needs turn + 2.
+		const graceOffset = nativeBridge ? 2 : 1;
+		graceUntilTurn = Math.max(graceUntilTurn ?? 0, currentTurn + graceOffset);
+	}
+
+	function evaluateOverSoftState(
+		meta: SawtoothMeta,
+		ctxTok: number,
+		bud: ReturnType<typeof computeEffectiveBudget>,
+		model?: ModelCostLike | null,
+	): { skiTriggered: boolean; overSoft: boolean } {
+		const win = meta.contextWindow ?? 0;
+		const softFloorTokens = Math.round(win * SOFT_BUDGET_RATIO);
+		const skiTriggered =
+			SOFT_OVERRIDE == null &&
+			win >= 400_000 &&
+			ctxTok >= softFloorTokens &&
+			!useHeadSnapshotCache(model) &&
+			shouldTriggerSkiRental({
+				accumulatedExcessRentTokens,
+				currentCtxTokens: ctxTok,
+				landingTokens: bud.landingTokens,
+				cacheDiscount: bud.cacheDiscount,
+				foldRewriteCostTokens: bud.foldRewriteCostTokens,
+				expectedRemainingCalls: remainingCalls(meta),
+			});
+		const overSoft = win > 0 && (ctxTok >= bud.softBudgetTokens || skiTriggered);
+		return { skiTriggered, overSoft };
+	}
+
 	function evaluateTurnEndStatus(
 		meta: SawtoothMeta,
 		entries: ActiveEntry[],
@@ -1402,26 +1456,12 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				growthEmaTokens = Math.round(growthSumTokens / growthSamples);
 			}
 			prevWarmCtxTokens = ctxTok;
-			if (ctxTok > bud.landingTokens) {
+			if (!useHeadSnapshotCache(model) && ctxTok > bud.landingTokens) {
 				accumulatedExcessRentTokens += ctxTok - bud.landingTokens;
 			}
 		}
 
-		const softFloorTokens = Math.round((meta.contextWindow ?? 0) * SOFT_BUDGET_RATIO);
-		const skiTriggered =
-			SOFT_OVERRIDE == null &&
-			(meta.contextWindow ?? 0) >= 400_000 &&
-			ctxTok >= softFloorTokens &&
-			!useHeadSnapshotCache(model) &&
-			shouldTriggerSkiRental({
-				accumulatedExcessRentTokens,
-				currentCtxTokens: ctxTok,
-				landingTokens: bud.landingTokens,
-				cacheDiscount: bud.cacheDiscount,
-				foldRewriteCostTokens: bud.foldRewriteCostTokens,
-				expectedRemainingCalls: remainingCalls(meta),
-			});
-		const overSoft = (meta.contextWindow ?? 0) > 0 && (ctxTok >= bud.softBudgetTokens || skiTriggered);
+		const { skiTriggered, overSoft } = evaluateOverSoftState(meta, ctxTok, bud, model);
 		if (overSoft) {
 			lastNudgeTurn = meta.turn;
 			lastNudgeReason = skiTriggered ? "ski-rental" : "nudge";
@@ -2087,21 +2127,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const activeForGate = m.getActiveEntries(ctx.model);
 		const bud = computeEffectiveBudget(m.meta, activeForGate, ctx.model);
 		const ctxTokGate = m.meta.contextEstimate ?? m.meta.lastContextTokens;
-		const softFloorTokens = Math.round((m.meta.contextWindow ?? 0) * SOFT_BUDGET_RATIO);
-		const skiTriggered =
-			SOFT_OVERRIDE == null &&
-			(m.meta.contextWindow ?? 0) >= 400_000 &&
-			ctxTokGate >= softFloorTokens &&
-			!useHeadSnapshotCache(ctx.model) &&
-			shouldTriggerSkiRental({
-				accumulatedExcessRentTokens,
-				currentCtxTokens: ctxTokGate,
-				landingTokens: bud.landingTokens,
-				cacheDiscount: bud.cacheDiscount,
-				foldRewriteCostTokens: bud.foldRewriteCostTokens,
-				expectedRemainingCalls: remainingCalls(m.meta),
-			});
-		const overSoft = (m.meta.contextWindow ?? 0) > 0 && (ctxTokGate >= bud.softBudgetTokens || skiTriggered);
+		const { overSoft } = evaluateOverSoftState(m.meta, ctxTokGate, bud, ctx.model);
 		const overCeiling = (m.meta.contextWindow ?? 0) > 0 && ctxTokGate >= bud.hardGateTokens;
 		const stallTriggered = overSoft && turnsOverSoftBudget >= OVER_BUDGET_GRACE_TURNS;
 		if (overCeiling || stallTriggered) {
@@ -2300,16 +2326,15 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("model_select", (event) => {
-		// Mark the upcoming turn as a model-switch prime so its expected 0-cacheRead prefill
-		// is not misclassified in turn_end as a user-idle TTL expiry.
-		justSwitchedModel = true;
-		// Grant 1 turn of grace on model downsize (e.g. 1M -> 200k) so the agent receives
-		// an updated [m] meter & suggestedCallArg before CURATE GATE blocks tool calls.
 		if (manager) {
-			// On NativeSessionBridge, syncFromSession() increments meta.turn when the next
-			// assistant message is appended (before tool_call), so 1 grace turn needs turn + 2.
-			const graceOffset = isNativeBridge(manager) ? 2 : 1;
-			graceUntilTurn = Math.max(graceUntilTurn ?? 0, manager.meta.turn + graceOffset);
+			recordModelSwitch(manager.meta.turn, isNativeBridge(manager));
+		} else {
+			justSwitchedModel = true;
+			accumulatedExcessRentTokens = 0;
+			prevWarmCtxTokens = 0;
+			observedHeadSnapshotCache = false;
+			lastSoftBudgetTokens = null;
+			lastBudgetWindow = null;
 		}
 		manager?.configure({ contextWindow: event.model.contextWindow });
 		if (manager && !isNativeBridge(manager)) manager.saveState();
