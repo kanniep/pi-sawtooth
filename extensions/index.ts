@@ -72,6 +72,7 @@ import {
 } from "./v3-mechanisms.ts";
 import {
 	appendLedgerEntries,
+	collectRepoSnapshot,
 	compileHandoffPacket,
 	computeFileProvenance,
 	entryToBlock,
@@ -82,8 +83,10 @@ import {
 	readHandoffPacket,
 	type ResetCommand,
 	resolveLedgerPath,
+	sanitizeHandoffState,
 	searchLedger,
 	serializeLedger,
+	truncateHandoffLine,
 	verifyLedgerEntry,
 	writeHandoffPacket,
 } from "./project-ledger.ts";
@@ -110,6 +113,7 @@ export {
 	appendLedgerEntries,
 	applyHsaEmptyWrapper,
 	buildStructuralStub,
+	collectRepoSnapshot,
 	compileHandoffPacket,
 	computeAdaptiveMinBatchTokens,
 	computeFileProvenance,
@@ -134,6 +138,7 @@ export {
 	resolveLedgerPath,
 	resolveProjectStorageDir,
 	sanitizeForIndex,
+	sanitizeHandoffState,
 	searchLedger,
 	serializeLedger,
 	shouldFoldOnColdCacheWritePremium,
@@ -1897,7 +1902,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			// 2) Explicit /handoff baton read
 			if (rawId === "handoff" && !targetSessionId) {
 				const { projectDir } = ensureRecordStore(ctx);
-				const handoff = readHandoffPacket(projectDir);
+				const handoff = readHandoffPacket(projectDir, ctx.cwd);
 				handoffPending = false;
 				if (!handoff.found) {
 					return {
@@ -1905,11 +1910,17 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 						details: { found: false },
 					};
 				}
+				const gitTag =
+					handoff.repoFreshness === "CURRENT"
+						? ` | git=CURRENT (${handoff.gitHead})`
+						: handoff.repoFreshness === "MOVED"
+							? ` | git=MOVED (handoff=${handoff.gitHead} now=${handoff.currentGitHead})`
+							: "";
 				return {
 					content: [
 						{
 							type: "text",
-							text: `[HANDOFF | previous_session=${handoff.previousSessionId ?? "unknown"}]\n${handoff.text.trimEnd()}`,
+							text: `[HANDOFF | previous_session=${handoff.previousSessionId ?? "unknown"}${gitTag}]\n${handoff.text.trimEnd()}`,
 						},
 					],
 					details: handoff,
@@ -2627,7 +2638,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("handoff", {
 		description: "Compile <=40-line repo-verified HANDOFF.md baton for a fresh 0-carry session",
 		handler: async (args, ctx) => {
-			const m = manager ?? ensureManager(ctx);
+			const m = ensureManager(ctx);
 			indexActiveDeltaEntries(ctx, m, true);
 			const { store, projectDir, sessionId } = ensureRecordStore(ctx);
 			store.flushIfDirty();
@@ -2639,15 +2650,44 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				(e) => e.kind === "DEAD_END" && verifyLedgerEntry(e, ctx.cwd).status === "VERIFIED-CURRENT",
 			);
 			const active = m.getActiveEntries(ctx.model);
-			const latestSummary = [...active].reverse().find((e) => isCondensedSummaryEntry(e));
+			let latestSummaryIdx = -1;
+			for (let i = active.length - 1; i >= 0; i--) {
+				if (isCondensedSummaryEntry(active[i]!)) {
+					latestSummaryIdx = i;
+					break;
+				}
+			}
+			const latestSummary = latestSummaryIdx >= 0 ? active[latestSummaryIdx] : undefined;
 			const state =
 				latestSummary != null
-					? sanitizeForIndex(entryTextPreview(latestSummary).text, "fold_summary")
+					? sanitizeHandoffState(entryTextPreview(latestSummary).text, 10, 160)
 					: `Active entries: ${active.length}; turns: ${m.meta.turn}; folds: ${m.meta.transcriptEdits}`;
+			// Capture recent post-fold user/assistant turns so /handoff reflects work done after an older fold.
+			const tailSlice = latestSummaryIdx >= 0 ? active.slice(latestSummaryIdx + 1) : active;
+			const recentActivity: string[] = [];
+			for (const entry of tailSlice) {
+				const role = entry.record.role;
+				if (role !== "user" && role !== "assistant") continue;
+				if (isCondensedSummaryEntry(entry)) continue;
+				const rawText = entryTextPreview(entry).text;
+				const cleanedLines = rawText
+					.split("\n")
+					.map((l) => l.trim())
+					.filter((l) => l.length > 0 && !l.startsWith("[m] t") && !l.startsWith("[sawtooth"));
+				if (cleanedLines.length === 0) continue;
+				const firstLine = cleanedLines[0]!;
+				if (role === "user" && /^\/handoff\b/i.test(firstLine)) continue;
+				const snippet = truncateHandoffLine(cleanedLines.slice(0, 2).join(" "), 140);
+				if (snippet) recentActivity.push(`[${role} #${entry.id}] ${snippet}`);
+			}
+			const repo = collectRepoSnapshot(ctx.cwd);
 			const handoffPath = writeHandoffPacket(projectDir, {
 				sessionId,
+				createdAt: new Date().toISOString().slice(0, 19) + "Z",
+				repo,
 				musts,
 				state,
+				recentActivity: recentActivity.slice(-6),
 				deadEnds,
 				nextStep: args.trim() || undefined,
 			});

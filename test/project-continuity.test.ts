@@ -12,6 +12,7 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +22,8 @@ import { SessionManager, type SessionBoundaryDraft } from "@earendil-works/pi-co
 import sawtoothExtension, {
 	appendLedgerEntries,
 	buildTranscriptSection,
+	collectRepoSnapshot,
+	compileHandoffPacket,
 	evaluateSessionResetSignal,
 	getMessageFingerprint,
 	NativeSessionBridge,
@@ -28,10 +31,12 @@ import sawtoothExtension, {
 	ProjectRecordStore,
 	readHandoffPacket,
 	sanitizeForIndex,
+	sanitizeHandoffState,
 	searchLedger,
 	tokenizeCodeQuery,
 	verifyLedgerEntry,
 	VirtualPagingEngine,
+	writeHandoffPacket,
 } from "../extensions/index.ts";
 import { compactCodemodeSection } from "../extensions/prompt-hygiene.ts";
 import { estimateMessageTokens } from "../extensions/v4-paging.ts";
@@ -613,5 +618,163 @@ describe("Phase 2-4: Two-Tier Cross-Session Continuity, Provenance & Hygiene", (
 		});
 		assert.equal(s3.signal, true);
 		assert.equal(s3.reason, "topic_shift");
+	});
+
+	it("compiles provenance-stamped /handoff packets <=40 lines without mid-word clipping or losing MUST/Next", () => {
+		const longState = Array.from(
+			{ length: 25 },
+			(_, i) =>
+				`${i + 1}) SHIPPED milestone ${i + 1}: verified extensions/v4-paging.ts and extensions/project-ledger.ts with full deterministic test coverage across all provider regimes`,
+		).join("\n");
+		const sanitized = sanitizeHandoffState(longState, 10, 120);
+		for (const ln of sanitized.split("\n")) {
+			assert.ok(ln.length <= 120, `line exceeded 120 chars: ${ln}`);
+			assert.ok(!/\bdocs$|\bd$/.test(ln), `unexpected mid-word clip: ${ln}`);
+		}
+
+		const compiled = compileHandoffPacket({
+			sessionId: "sess-long",
+			createdAt: "2026-12-25T10:15:00Z",
+			repo: {
+				cwd: "/tmp/example-repo",
+				branch: "main",
+				head: "17c97d9",
+				headSubject: "fix(planner,gate): image-aware entryTextPreview and invariant suite",
+				recentCommits: [
+					"17c97d9 fix(planner,gate): image-aware entryTextPreview",
+					"a90e114 fix(paging,gate): hash codemode artifact keys",
+				],
+				dirtyCount: 1,
+				dirtyFiles: ["M extensions/project-ledger.ts"],
+			},
+			musts: [
+				{
+					kind: "MUST",
+					id: "m_1",
+					src: "sess-long#0",
+					ts: "2026-12-25",
+					quote: "NEVER run live paid benchmarks without --allow-live-spend.",
+				},
+			],
+			recentActivity: [
+				"[user #42] Fix /handoff freshness and git provenance",
+				"[assistant #43] Added git HEAD + post-fold activity without 600-char clipping",
+			],
+			state: longState,
+			nextStep: "Run npm test and review git diff",
+		});
+
+		const lines = compiled.trimEnd().split("\n");
+		assert.ok(lines.length <= 40, `handoff exceeded 40 lines: ${lines.length}`);
+		assert.ok(compiled.includes("git_branch: main"));
+		assert.ok(compiled.includes("git_head: 17c97d9"));
+		assert.ok(compiled.includes("git_status: 1 dirty (M extensions/project-ledger.ts)"));
+		assert.ok(compiled.includes("## Recent Commits"));
+		assert.ok(compiled.includes("## Recent Activity (post-fold)"));
+		assert.ok(compiled.includes("## MUST (verbatim)"));
+		assert.ok(compiled.includes("NEVER run live paid benchmarks without --allow-live-spend."));
+		assert.ok(compiled.includes("## Next\nRun npm test and review git diff"));
+	});
+
+	it("captures live git provenance, post-fold activity, and detects CURRENT vs MOVED git HEAD on read_ref", async () => {
+		const root = mkdtempSync(join(tmpdir(), "sawtooth-handoff-git-"));
+		const repoDir = join(root, "repo");
+		const projectDir = join(root, "project");
+		const sessFilesDir = join(root, "sessions");
+		mkdirSync(repoDir, { recursive: true });
+
+		const git = (...args: string[]) =>
+			execFileSync("git", ["-C", repoDir, ...args], {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "pipe"],
+			}).trim();
+
+		const prevProj = process.env.PI_SAWTOOTH_PROJECT_DIR;
+		process.env.PI_SAWTOOTH_PROJECT_DIR = projectDir;
+		try {
+			git("init", "-b", "main");
+			git("config", "user.email", "test@example.com");
+			git("config", "user.name", "Test User");
+			writeFileSync(join(repoDir, "app.ts"), "export const v = 1;\n", "utf8");
+			git("add", "app.ts");
+			git("commit", "-m", "feat: initial commit");
+			const head1 = git("rev-parse", "--short", "HEAD");
+
+			const snap = collectRepoSnapshot(repoDir);
+			assert.equal(snap.branch, "main");
+			assert.equal(snap.head, head1);
+			assert.equal(snap.dirtyCount, 0);
+			assert.ok(snap.recentCommits?.some((c) => c.includes("feat: initial commit")));
+
+			const s1 = createSessionHarness(repoDir, sessFilesDir);
+			await s1.emit("session_start", { type: "session_start", reason: "startup" });
+			// Older condensed fold summary followed by newer post-fold turns
+			s1.sm.appendMessage(
+				makeUser(
+					"[Condensed #0..20]\nOlder fold summary before commit 2 (recall via compact_context)",
+					1000,
+				),
+			);
+			s1.sm.appendMessage(makeUser("Implement post-fold feature B", 2000));
+			s1.sm.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "Shipped feature B and verified all tests pass." }],
+				api: "openai-responses",
+				provider: "test",
+				model: "test-model",
+				usage: {
+					input: 100,
+					output: 20,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 120,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 2100,
+			});
+
+			await s1.commands.get("handoff")!.handler("Audit edge cases next", s1.ctx);
+			const readBefore = readHandoffPacket(projectDir, repoDir);
+			assert.equal(readBefore.found, true);
+			assert.equal(readBefore.gitHead, head1);
+			assert.equal(readBefore.repoFreshness, "CURRENT");
+			assert.ok(readBefore.text.includes("Implement post-fold feature B"));
+			assert.ok(readBefore.text.includes("Shipped feature B and verified all tests pass."));
+			assert.ok(readBefore.text.includes("Audit edge cases next"));
+
+			// Session 2 reads handoff while HEAD is unchanged -> git=CURRENT
+			const s2 = createSessionHarness(repoDir, sessFilesDir);
+			await s2.emit("session_start", { type: "session_start", reason: "startup" });
+			const rr2 = s2.toolsMap.get("read_ref")!;
+			const resCurrent = await rr2.execute("tc_h1", { id: "handoff" }, undefined, undefined, s2.ctx);
+			assert.ok(resCurrent.content[0].text.includes(`git=CURRENT (${head1})`), resCurrent.content[0].text);
+
+			// Advance git HEAD -> read_ref reports git=MOVED
+			writeFileSync(join(repoDir, "app.ts"), "export const v = 2;\n", "utf8");
+			git("add", "app.ts");
+			git("commit", "-m", "feat: post-handoff commit");
+			const head2 = git("rev-parse", "--short", "HEAD");
+			const readAfter = readHandoffPacket(projectDir, repoDir);
+			assert.equal(readAfter.repoFreshness, "MOVED");
+			assert.equal(readAfter.currentGitHead, head2);
+			const resMoved = await rr2.execute("tc_h2", { id: "handoff" }, undefined, undefined, s2.ctx);
+			assert.ok(
+				resMoved.content[0].text.includes(`git=MOVED (handoff=${head1} now=${head2})`),
+				resMoved.content[0].text,
+			);
+
+			// Also verify direct writeHandoffPacket round-trip without git repo stays clean
+			const nonGitDir = join(root, "plain");
+			mkdirSync(nonGitDir, { recursive: true });
+			writeHandoffPacket(nonGitDir, { sessionId: "s-plain", state: "Plain state" });
+			const plainRead = readHandoffPacket(nonGitDir, nonGitDir);
+			assert.equal(plainRead.found, true);
+			assert.equal(plainRead.repoFreshness, undefined);
+		} finally {
+			if (prevProj === undefined) delete process.env.PI_SAWTOOTH_PROJECT_DIR;
+			else process.env.PI_SAWTOOTH_PROJECT_DIR = prevProj;
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });

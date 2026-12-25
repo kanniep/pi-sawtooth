@@ -9,6 +9,7 @@
  *  - searchLedger, /handoff packet compile/write/read, and the 3 U-curve reset signals.
  */
 
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	existsSync,
@@ -536,12 +537,26 @@ export function searchLedger(
 
 // ---- 3.4 /handoff Packet ---- //
 
+export interface HandoffRepoSnapshot {
+	cwd: string;
+	branch?: string;
+	head?: string;
+	headSubject?: string;
+	recentCommits?: string[];
+	dirtyFiles?: string[];
+	dirtyCount?: number;
+}
+
 export interface HandoffInput {
 	sessionId: string;
 	previousSessionId?: string;
+	createdAt?: string;
+	repo?: HandoffRepoSnapshot;
 	musts?: LedgerEntry[];
 	/** Latest fold/session 4-anchor state (VERIFIED files/tests vs OPEN items + next). */
 	state?: string;
+	/** Post-fold / recent turn highlights so /handoff never goes stale behind an old fold. */
+	recentActivity?: string[];
 	deadEnds?: LedgerEntry[];
 	nextStep?: string;
 }
@@ -551,34 +566,181 @@ export interface HandoffReadResult {
 	text: string;
 	ageMs?: number;
 	previousSessionId?: string;
+	gitHead?: string;
+	gitBranch?: string;
+	repoFreshness?: "CURRENT" | "MOVED";
+	currentGitHead?: string;
 }
 
 const HANDOFF_MAX_LINES = 40;
+const HANDOFF_ANSI_RE =
+	/\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
+const HANDOFF_BASE64_RE = /[A-Za-z0-9+/]{64,}={0,2}/g;
 
-/** Compile a deterministic <=40-line HANDOFF.md baton. */
+function runGit(cwd: string, args: string[]): string | undefined {
+	try {
+		return execFileSync("git", ["-C", cwd, ...args], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 3000,
+		}).trim();
+	} catch {
+		return undefined;
+	}
+}
+
+/** Collect deterministic workspace/git provenance for HANDOFF.md (Session Master Kit / Who Said That?). */
+export function collectRepoSnapshot(cwd: string): HandoffRepoSnapshot {
+	const snap: HandoffRepoSnapshot = { cwd };
+	const head = runGit(cwd, ["rev-parse", "--short", "HEAD"]);
+	if (!head) return snap;
+	snap.head = head;
+	const branch = runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+	if (branch) snap.branch = branch;
+	const subject = runGit(cwd, ["log", "-1", "--pretty=%s"]);
+	if (subject) snap.headSubject = subject;
+	const logRaw = runGit(cwd, ["log", "-n", "4", "--oneline"]);
+	if (logRaw) {
+		snap.recentCommits = logRaw
+			.split("\n")
+			.map((l) => l.trim())
+			.filter(Boolean)
+			.slice(0, 4);
+	}
+	const statusRaw = runGit(cwd, ["status", "--porcelain"]);
+	if (statusRaw !== undefined) {
+		const dirty = statusRaw
+			.split("\n")
+			.map((l) => l.trim())
+			.filter(Boolean);
+		snap.dirtyCount = dirty.length;
+		snap.dirtyFiles = dirty.slice(0, 6);
+	}
+	return snap;
+}
+
+/** Clean a single line and truncate at a word boundary (never mid-word). */
+export function truncateHandoffLine(line: string, maxChars: number): string {
+	const cleaned = line
+		.replace(HANDOFF_ANSI_RE, "")
+		.replace(HANDOFF_BASE64_RE, "[base64]")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (cleaned.length <= maxChars) return cleaned;
+	const limit = Math.max(12, maxChars - 1);
+	const slice = cleaned.slice(0, limit);
+	const lastSpace = slice.lastIndexOf(" ");
+	const cut = lastSpace >= Math.floor(limit * 0.55) ? slice.slice(0, lastSpace) : slice;
+	return `${cut.replace(/[.,;:\-–—]+$/g, "").trimEnd()}…`;
+}
+
+/** Clean multi-line fold state for HANDOFF.md without mid-word 600-char clipping. */
+export function sanitizeHandoffState(text: string, maxLines = 12, maxLineChars = 160): string {
+	const cleanedLines = text
+		.replace(HANDOFF_ANSI_RE, "")
+		.split("\n")
+		.filter((ln) => !(ln.length > 220 && /^\s*[\[{]/.test(ln)))
+		.map((ln) => truncateHandoffLine(ln, maxLineChars))
+		.filter((ln) => ln.length > 0);
+	if (cleanedLines.length <= maxLines) return cleanedLines.join("\n");
+	return [
+		...cleanedLines.slice(0, Math.max(1, maxLines - 1)),
+		"… (clipped to fit handoff; use read_ref({query}) for full prior fold)",
+	].join("\n");
+}
+
+/** Compile a deterministic <=40-line HANDOFF.md baton with provenance & guaranteed MUST/Next slots. */
 export function compileHandoffPacket(input: HandoffInput): string {
-	const lines: string[] = ["# HANDOFF"];
-	lines.push(`previous_session: ${input.previousSessionId ?? input.sessionId}`);
-	if (input.musts && input.musts.length > 0) {
-		lines.push("", "## MUST (verbatim)");
-		for (const m of input.musts) if (m.quote) lines.push(`- ${JSON.stringify(m.quote)}`);
-	}
-	if (input.state) {
-		lines.push("", "## State (VERIFIED vs OPEN + next)");
-		for (const l of input.state.split("\n")) lines.push(l);
-	}
-	if (input.deadEnds && input.deadEnds.length > 0) {
-		lines.push("", "## VERIFIED-CURRENT DEAD_ENDs");
-		for (const d of input.deadEnds) {
-			const files = d.files && d.files.length > 0 ? ` (${d.files.join(", ")})` : "";
-			lines.push(`- ${d.tried ?? ""}${files}`);
+	const header: string[] = ["# HANDOFF"];
+	header.push(`previous_session: ${input.previousSessionId ?? input.sessionId}`);
+	if (input.createdAt) header.push(`created_at: ${input.createdAt}`);
+	if (input.repo) {
+		header.push(`cwd: ${input.repo.cwd}`);
+		if (input.repo.branch) header.push(`git_branch: ${input.repo.branch}`);
+		if (input.repo.head) {
+			const subj = input.repo.headSubject ? ` ${truncateHandoffLine(input.repo.headSubject, 110)}` : "";
+			header.push(`git_head: ${input.repo.head}${subj}`);
+		}
+		if (input.repo.dirtyCount !== undefined) {
+			if (input.repo.dirtyCount === 0) {
+				header.push("git_status: clean");
+			} else {
+				const files = (input.repo.dirtyFiles ?? []).slice(0, 4).join(", ");
+				const more = input.repo.dirtyCount > 4 ? `, +${input.repo.dirtyCount - 4} more` : "";
+				header.push(truncateHandoffLine(`git_status: ${input.repo.dirtyCount} dirty (${files}${more})`, 160));
+			}
 		}
 	}
-	if (input.nextStep) {
-		lines.push("", "## Next");
-		lines.push(input.nextStep);
+
+	// Priority-reserved blocks: MUST (verbatim) and Next are never silently truncated by state overflow.
+	const mustLines: string[] = [];
+	if (input.musts && input.musts.length > 0) {
+		mustLines.push("", "## MUST (verbatim)");
+		for (const m of input.musts) if (m.quote) mustLines.push(`- ${JSON.stringify(m.quote)}`);
 	}
-	return `${lines.slice(0, HANDOFF_MAX_LINES).join("\n")}\n`;
+
+	const nextLines: string[] = [];
+	if (input.nextStep && input.nextStep.trim()) {
+		nextLines.push("", "## Next");
+		for (const l of input.nextStep.trim().split("\n")) {
+			const t = truncateHandoffLine(l, 160);
+			if (t) nextLines.push(t);
+		}
+	}
+
+	const middle: string[] = [];
+	let remaining = Math.max(0, HANDOFF_MAX_LINES - header.length - mustLines.length - nextLines.length);
+
+	const pushSection = (heading: string, items: string[], maxItems: number): void => {
+		if (items.length === 0 || remaining < 3) return;
+		const allow = Math.min(items.length, maxItems, remaining - 2);
+		if (allow <= 0) return;
+		middle.push("", heading);
+		if (items.length > allow && allow >= 2) {
+			middle.push(...items.slice(0, allow - 1));
+			middle.push(`… (+${items.length - (allow - 1)} more; use read_ref({query}) for full history)`);
+		} else {
+			middle.push(...items.slice(0, allow));
+		}
+		remaining -= 2 + allow;
+	};
+
+	if (input.repo?.recentCommits && input.repo.recentCommits.length > 0) {
+		pushSection(
+			"## Recent Commits",
+			input.repo.recentCommits.map((c) => `- ${truncateHandoffLine(c, 140)}`),
+			4,
+		);
+	}
+
+	if (input.recentActivity && input.recentActivity.length > 0) {
+		pushSection(
+			"## Recent Activity (post-fold)",
+			input.recentActivity
+				.map((a) => truncateHandoffLine(a, 150))
+				.filter(Boolean)
+				.map((a) => (a.startsWith("- ") ? a : `- ${a}`)),
+			6,
+		);
+	}
+
+	if (input.state) {
+		const stateLines = sanitizeHandoffState(input.state, 12, 160)
+			.split("\n")
+			.filter(Boolean);
+		pushSection("## State (VERIFIED vs OPEN + next)", stateLines, 12);
+	}
+
+	if (input.deadEnds && input.deadEnds.length > 0) {
+		const deadLines = input.deadEnds.map((d) => {
+			const files = d.files && d.files.length > 0 ? ` (${d.files.join(", ")})` : "";
+			return `- ${truncateHandoffLine(`${d.tried ?? ""}${files}`, 150)}`;
+		});
+		pushSection("## VERIFIED-CURRENT DEAD_ENDs", deadLines, 6);
+	}
+
+	const all = [...header, ...mustLines, ...middle, ...nextLines];
+	return `${all.slice(0, HANDOFF_MAX_LINES).join("\n")}\n`;
 }
 
 /** Atomically write <projectStorageDir>/HANDOFF.md; returns the path. */
@@ -588,15 +750,39 @@ export function writeHandoffPacket(projectStorageDir: string, input: HandoffInpu
 	return path;
 }
 
-/** Read HANDOFF.md; age comes from file mtime (for the <24h session_start notice). */
-export function readHandoffPacket(projectStorageDir: string): HandoffReadResult {
+/** Read HANDOFF.md; age comes from file mtime, and optional cwd checks git HEAD freshness. */
+export function readHandoffPacket(projectStorageDir: string, cwd?: string): HandoffReadResult {
 	const path = join(projectStorageDir, "HANDOFF.md");
 	if (!existsSync(path)) return { found: false, text: "" };
 	try {
 		const text = readFileSync(path, "utf8");
 		const ageMs = Date.now() - statSync(path).mtimeMs;
 		const m = /^previous_session:\s*(.+)$/m.exec(text);
-		return { found: true, text, ageMs, previousSessionId: m ? m[1]!.trim() : undefined };
+		const headMatch = /^git_head:\s*([0-9a-f]{4,40})\b/im.exec(text);
+		const branchMatch = /^git_branch:\s*(.+)$/m.exec(text);
+		const gitHead = headMatch ? headMatch[1]!.trim() : undefined;
+		const gitBranch = branchMatch ? branchMatch[1]!.trim() : undefined;
+		let repoFreshness: "CURRENT" | "MOVED" | undefined;
+		let currentGitHead: string | undefined;
+		if (cwd && gitHead) {
+			currentGitHead = runGit(cwd, ["rev-parse", "--short", "HEAD"]);
+			if (currentGitHead) {
+				repoFreshness =
+					currentGitHead.startsWith(gitHead) || gitHead.startsWith(currentGitHead)
+						? "CURRENT"
+						: "MOVED";
+			}
+		}
+		return {
+			found: true,
+			text,
+			ageMs,
+			previousSessionId: m ? m[1]!.trim() : undefined,
+			gitHead,
+			gitBranch,
+			repoFreshness,
+			currentGitHead,
+		};
 	} catch {
 		return { found: false, text: "" };
 	}
