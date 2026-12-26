@@ -183,3 +183,22 @@ Following `KiroLean` (`arXiv:2612.33911`), add a zero-dependency deterministic P
    - `npm run check` (`tsc --noEmit` + full `node --test "test/*.test.ts"`)
    - `npm run measure:offline` (**`0.00%` cost regression** across all 5 provider regimes and DP optimality gaps)
    - `npm run bench:hotpath` (per-turn CPU `< 1 ms` at 300 turns)
+
+---
+
+## 5. v5.4 — Cross-Harness Memory Bridge (tinymemory)
+
+**Goal:** durable cross-session/cross-project/cross-harness memory with **0 startup prompt bloat**, **0 prefix-cache breaks**, and repo-anchored staleness verification — using [tinymemory](https://github.com/arkrtm/tinymemory) (v0.3.0, single Rust binary, no daemon/DB/MCP/embeddings) as the shared store so Claude Code / Codex / Pi read the same facts.
+
+### 5.1 Design invariants
+- **In-process reads/writes** (`extensions/memory-bridge.ts`): the binary stays the cross-harness CLI, but the bridge parses/writes the store directly — binary recall costs 44–57 ms/call (git spawns) vs 2.1 ms in-process (**20.9×**), and the binary cannot express our `prov:` frontmatter extension (ignored-unknown-keys verified against `src/memory.rs`).
+- **Slug identity** mirrors `project.rs`: git root-commit SHA8 (`workspace-<sha8>`), clone/move/rename-stable, `findSlugBySuffix` reuse for pre-existing dirs; FNV-1a-8 non-git fallback; never-throw path canonicalization.
+- **Staleness firewall**: every memory carries `prov: ["<path>@<sha256_12>:<size>"]`; `verifyTinyMemory` classifies VERIFIED-CURRENT / STALE / UNVERIFIED. STALE memories never surface (fault-in, search) — the gap stock tinymemory lacks (it has time-based aging only).
+- **0 system-prompt injection** (stock pi-tinymemory injects a ~6000-char recall block every turn ≈ 1500 tok/turn rent): recall happens only via (a) **0-turn fault-in** — when a codemode script touches an anchored file (`tools.read/edit/write` path literals extracted from the code, plus top-level calls), a ≤140-char tail note fires once per memory per session (cap 4/session, 2/call); (b) `read_ref({query})` store search with `[TM:id]` sections.
+- **Harvest**: durable anchors — `compact_context({ledger:[...]})` or exact fold-summary lines `- LEDGER DECISION: <choice> | why: <why> | files: a.ts` (also `DEAD_END`/`MUST`) — are appended to `LEDGER.md` and synced to the store (`ledgerEntryToFact`, deterministic titles). Strict regex, no-op on prose.
+- **Write safety**: O_EXCL create-new, 5-attempt unique ids (`YYYYMMDD-HHMMSS-<4hex>`), duplicate guard, same-slot supersession.
+
+### 5.2 Verification gates (`$0` API spend)
+- `npm run check` — 179/179 tests (55 suites), incl. `test/memory-bridge.test.ts` (10 unit) + `test/memory-bridge-sim.test.ts` (2 end-to-end sim: verified fault-in fires exactly once/session in the wire; stale prov-hash mismatch → 0 fault-in).
+- `npm run bench:memory` — fixture (10 memories, 5 mutated stale): token rent **450,000 → 160** cached tok / 300 turns (**99.96%** reduction vs stock per-turn recall blocks), stale suppression **5/5 stock vs 0 bridge (100%)**, recall latency **44.4 ms → 2.12 ms (20.9×)**, cache breaks **0** (structural: tail-appended notes only).
+- `scripts/sim.ts` isolates `TINYMEMORY_HOME` per simulation (hermetic; never touches the real shared store).

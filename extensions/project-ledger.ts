@@ -401,6 +401,8 @@ export interface AppendResult {
 	path: string;
 	written: number;
 	archived: number;
+	/** The normalized entries as written (v5.4: consumed by the tinymemory harvest). */
+	entries: LedgerEntry[];
 }
 
 /**
@@ -472,7 +474,7 @@ export function appendLedgerEntries(
 			atomicWriteText(archivePath, prev + serializeLedger(evict));
 			archived = evict.length;
 		}
-		return { path: ledgerPath, written: normalized.length, archived };
+		return { path: ledgerPath, written: normalized.length, archived, entries: normalized };
 	});
 }
 

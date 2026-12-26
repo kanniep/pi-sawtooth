@@ -620,6 +620,8 @@ export interface WorkloadStep {
 	userPrompt?: string;
 	toolName: string;
 	toolOutput: string;
+	/** v5.4: override the generated codemode body (fault-in path-literal tests). */
+	codeOverride?: string;
 	isError?: boolean;
 	ttlExpired?: boolean;
 	switchModelTo?: string;
@@ -720,6 +722,9 @@ export async function runSimulation(opts: {
 	const root = opts.rootDir ?? mkdtempSync(join(tmpdir(), "sawtooth-sim-"));
 	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	// v5.4: hermetic tinymemory bridge isolation (never touch the real shared store).
+	const prevTinyHome = process.env.TINYMEMORY_HOME;
+	process.env.TINYMEMORY_HOME = join(root, "tinymemory");
 
 	const seed = opts.seed ?? 1337;
 	const rng = createRng(seed);
@@ -1042,7 +1047,7 @@ export async function runSimulation(opts: {
 											step.recallSpan && opts.policy !== "baseline-none"
 												? "await tools.compact_context({ recall: [" + step.recallSpan[0] + ", " + step.recallSpan[1] + "] });"
 												: "",
-											"await tools." + step.toolName + "();",
+											step.codeOverride ?? "await tools." + step.toolName + "();",
 										].filter(Boolean).join(" "),
 									},
 								},
@@ -1237,6 +1242,8 @@ export async function runSimulation(opts: {
 	} finally {
 		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		if (prevTinyHome === undefined) delete process.env.TINYMEMORY_HOME;
+		else process.env.TINYMEMORY_HOME = prevTinyHome;
 		if (ownRoot && !opts.keepFiles) rmSync(root, { recursive: true, force: true });
 	}
 }

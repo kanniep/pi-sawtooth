@@ -22,7 +22,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
 // ---- 2.1 Worktree-Aware Project Key Resolution ---- //
 
@@ -76,9 +76,17 @@ export function resolveProjectStorageDir(cwd: string, envOverride?: string): str
 	const override = envOverride ?? process.env.PI_SAWTOOTH_PROJECT_DIR;
 	if (override && override.trim()) return override;
 	const identity = resolveRepoIdentity(cwd);
-	const slug = slugify(basename(identity));
 	const sha12 = createHash("sha256").update(identity).digest("hex").slice(0, 12);
-	return join(agentDir(), "pi-sawtooth", "projects", `${slug}-${sha12}`);
+	const projectsRoot = join(agentDir(), "pi-sawtooth", "projects");
+	// v5.4: pre-rename stores used slugify(basename(".git")) === "git"; keep resolving
+	// to the existing dir so live sessions (marauder, pi-sawtooth, hermes) keep their shards.
+	const legacy = join(projectsRoot, `git-${sha12}`);
+	if (existsSync(legacy)) return legacy;
+	// Normal checkouts and linked worktrees share the same --git-common-dir, so its
+	// parent (the main repo root) is the stable, human-readable display name.
+	const base = basename(identity) === ".git" ? basename(dirname(identity)) : basename(identity);
+	const slug = slugify(base);
+	return join(projectsRoot, `${slug}-${sha12}`);
 }
 
 // ---- 2.2 Shard Types & Form-Degradation Firewall ---- //
