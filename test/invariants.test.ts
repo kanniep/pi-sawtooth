@@ -278,12 +278,14 @@ describe("cross-cutting pi-sawtooth invariants (real Pi-Bolt wire shapes)", () =
 			await h.emit("model_select", { type: "model_select", model: claude200k, previousModel: gemini, source: "set" });
 
 			// Turn N+1: assistant message appended BEFORE tool_call (exact Pi 1.10 NativeSessionBridge lifecycle).
+			// Post-switch usage is set ABOVE the maximum EOQ hard ceiling (clamped to 0.85*win = 170k)
+			// so overCeiling is deterministic regardless of accumulated growth/landing EMA state.
 			const aNext: AssistantMessage = {
 				role: "assistant",
 				content: [{ type: "toolCall", id: "c_next", name: "codemode", arguments: { code: "return 'grace';" } }],
 				timestamp: 9000,
 				stopReason: "toolUse",
-				usage: { input: 120_000, cacheRead: 0, output: 100 },
+				usage: { input: 185_000, cacheRead: 0, output: 100 },
 			} as unknown as AssistantMessage;
 			h.appendMessage(aNext);
 			const gateGrace = await h.emit("tool_call", {
@@ -303,7 +305,7 @@ describe("cross-cutting pi-sawtooth invariants (real Pi-Bolt wire shapes)", () =
 				content: [{ type: "toolCall", id: "c_after", name: "codemode", arguments: { code: "return 'no-compact';" } }],
 				timestamp: 9500,
 				stopReason: "toolUse",
-				usage: { input: 122_000, cacheRead: 0, output: 100 },
+				usage: { input: 185_000, cacheRead: 0, output: 100 },
 			} as unknown as AssistantMessage;
 			h.appendMessage(aAfter);
 			const gateAfter = await h.emit("tool_call", {

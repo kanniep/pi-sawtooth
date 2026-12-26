@@ -21,7 +21,7 @@ Live paired benchmark on Gemini 4 Neon (5 blocks × 22-milestone coding sessions
 - **LCP provider pilot (Qwen4-Max):** **−52.8% cost** vs stock default (`$2.70` vs `$5.71`); stock built-in compaction dropped a standing-rule charter (2/3 rules kept) while pi-sawtooth kept 3/3.
 - **Tool-heavy workloads:** programmatic paging alone cuts offline 120-step coding cost by **−28% to −56%** depending on provider.
 
-*Live multi-block table is the v2 baseline; v4.3 adds a further **−3.0% to −5.2%** savings vs v4.2 across 47 held-out real sessions on 5 provider cache regimes. v5.0 keeps token cost flat (`+0.0%` offline delta) while cutting per-turn CPU overhead by **17.9x–25.4x** and checkpoint writes by **−99.2%** vs `v4.4`+hygiene (`f251641`). v5.1 cuts false page faults by **−86.6% to −93.5%** and permanent pins by **−91.2% to −97.6%** across 100 held-out real sessions (`−0.92% to −1.03%` billed eq on Claude/OpenAI/Qwen, `p <= 2.1e-3`; `−4.69% to −5.05%` on the 27-session dev split) with **0 extra hotpath latency** (`0.328 ms/turn` at 200 turns).*
+*Live multi-block table is the v2 baseline; v4.3 adds a further **−3.0% to −5.2%** savings vs v4.2 across 47 held-out real sessions on 5 provider cache regimes. v5.0 keeps token cost flat (`+0.0%` offline delta) while cutting per-turn CPU overhead by **17.9x–25.4x** and checkpoint writes by **−99.2%** vs `v4.4`+hygiene (`f251641`). v5.1 cuts false page faults by **−86.6% to −93.5%** and permanent pins by **−91.2% to −97.6%** across 100 held-out real sessions (`−0.92% to −1.03%` billed eq on Claude/OpenAI/Qwen, `p <= 2.1e-3`; `−4.69% to −5.05%` on the 27-session dev split) with **0 extra hotpath latency** (`0.328 ms/turn` at 200 turns). v5.3 adds headless auto-frame + auto-handoff automation with the paging governor unchanged (holdout flat vs v5.2, `0.259 ms/turn` at 200 turns, `167/167` tests).*
 
 ---
 
@@ -59,6 +59,7 @@ Standard compaction on long sessions usually falls into one of three traps:
 - **Hardened paging & shell-mutation coherence (`v5.2`)** — exact head-snapshot suffix pricing, a solo-flush floor for superseded early-band refs, and narrow shell-mutation supersession (`git checkout/reset/pull/...`, `sed -i`/`rm`/`mv`/redirects, install-class commands) that preserves legitimate build-log fault pinning. EPR receipts prioritize error/failure signals and archive losslessly for `read_ref({id:"epr_<sha8>"})` recall.
 - **Image paging & scoped exploration (`v5.2`)** — large image tool results are archived and folded with a recall handle; `read_ref` returns the image block on demand. `/frame open|return|status|cancel` scopes an exploration span and folds it on return with **zero** tool-schema bloat. F2 plan-anchor extraction and unverified-symbol fold warnings guard summary fidelity.
 - **Modular economics & planner (`v5.2`)** — cache pricing/budget policy (`extensions/economics.ts`) and the two-regime curation planner (`extensions/planner.ts`) are extracted from `index.ts` as pure, independently testable modules.
+- **Headless automation (`v5.3`)** — on a detected topic shift the governor auto-folds the cold exploration span behind the last condensed summary (`planAutoFrameFold`, cutoff-guarded, 8-turn cooldown, `2×` min-batch floor) at `agent_end`, and `session_shutdown` compiles a lossless `/handoff` baton for the next session. Both reuse `compact_context`/`read_ref` with **zero** new tool schemas and **zero** startup prompt bloat; the deterministic paging gate is unchanged.
 - **`[m]` budget meter** — shows context fill and suggests when to curate; includes a 3-turn grace window and a hard ceiling guard.
 
 ---
@@ -129,7 +130,7 @@ npm run sim -- --fast             # calibrated prefix-cache simulation
 
 - **[VERSIONS.md](./VERSIONS.md)** — tagged release history and test status.
 - **[TECHNICAL.md](./TECHNICAL.md)** — cache-economics equations, architecture, and benchmark tables.
-- **[PLAN.md](./PLAN.md)** — v5.2 engineering specification and verification results.
+- **[PLAN.md](./PLAN.md)** — v5.1–v5.3 engineering specification and verification results.
 - **[RESEARCH.md](./RESEARCH.md)** — literature survey behind the design.
 - **[MEASUREMENT.md](./MEASUREMENT.md)** — evaluation methodology and metrics.
 - **[COMPARISON.md](./COMPARISON.md)** — comparison with `pi-vctx`.

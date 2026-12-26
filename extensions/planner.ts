@@ -176,6 +176,47 @@ export function decideFrameFold(entries: ActiveEntry[], start: number, end: numb
 	return end <= cutoffId;
 }
 
+/** Options gating the conservative automatic exploration-frame fold (v5.3 headless automation). */
+export interface AutoFrameOptions {
+	resetAdvised: boolean;
+	stagedThisTurn: boolean;
+	turn: number;
+	lastAutoFrameTurn?: number;
+	cooldownTurns?: number;
+}
+
+/**
+ * Decide a conservative auto-frame fold: only a COLD exploration span (since the last condensed
+ * summary) that ends at/before the safe hot-tail cutoff, exceeds 2x the adaptive min-batch floor,
+ * and respects a cooldown. Returns null unless every guard passes — never folds hot working set,
+ * never breaks prefix-cache monotonicity. Pure; the caller stages via stageCompactionPatches.
+ */
+export function planAutoFrameFold(
+	entries: ActiveEntry[],
+	minBatchTokens: number,
+	opts: AutoFrameOptions,
+): { start: number; end: number } | null {
+	if (!opts.resetAdvised || opts.stagedThisTurn) return null;
+	const cooldown = opts.cooldownTurns ?? 8;
+	if (opts.lastAutoFrameTurn != null && opts.turn - opts.lastAutoFrameTurn < cooldown) return null;
+	if (entries.length <= 3) return null;
+	let startId = 0;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		if (isCondensedSummaryEntry(entries[i]!)) { startId = entries[i]!.id + 1; break; }
+	}
+	const cutoffIdx = computeSafeCutoffIndex(entries);
+	if (cutoffIdx < 0) return null;
+	const endId = entries[cutoffIdx]!.id;
+	if (endId < startId) return null;
+	if (!decideFrameFold(entries, startId, endId)) return null;
+	const spanTok = entries
+		.filter((e) => e.id >= startId && e.id <= endId)
+		.reduce((s, e) => s + estimateTokensFromChars(entryTextPreview(e).chars), 0);
+	if (spanTok < 2 * minBatchTokens) return null;
+	return { start: startId, end: endId };
+}
+
+
 export function planSurgicalCuration(
 	entries: ActiveEntry[],
 	excessTokens = 25_000,

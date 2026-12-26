@@ -236,6 +236,9 @@ export {
 	type OpportunisticNoteOptions,
 } from "./planner.ts";
 
+import { planAutoFrameFold, type AutoFrameOptions } from "./planner.ts";
+export { planAutoFrameFold, type AutoFrameOptions } from "./planner.ts";
+
 const EDIT_ENTRY_TYPE = "sawtooth-edit";
 const REVERT_ENTRY_TYPE = "sawtooth-revert";
 
@@ -536,6 +539,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let stagedThisTurn = false;
 	let activeFrame: { startId: number; label: string } | null = null;
 	let pendingFrame: { start: number; end: number; summary: string } | null = null;
+let lastAutoFrameTurn: number | undefined = undefined;
 	let turnsOverSoftBudget = 0;
 	let graceUntilTurn: number | null = null;
 	let consecutiveBlockedTurns = 0;
@@ -1843,6 +1847,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		refreshLedgerFooterCache(ctx.cwd, projectDir);
 		emergencySweepCount = 0;
 		handoffPending = false;
+		lastAutoFrameTurn = undefined;
 		const handoff = readHandoffPacket(projectDir);
 		if (
 			handoff.found &&
@@ -1857,9 +1862,31 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		if (footerEnabled) installSawtoothFooter(ctx);
 	});
 
-	pi.on("agent_end", () => {
+	function attemptAutoFrameFold(ctx: ExtensionContext, m: SawtoothBackend): void {
+		const entries = m.getActiveEntries(ctx.model);
+		const plan = planAutoFrameFold(entries, computeAdaptiveMinBatchTokens(m.meta.contextWindow ?? 0), {
+			resetAdvised,
+			stagedThisTurn,
+			turn: m.meta.turn,
+			lastAutoFrameTurn,
+		});
+		if (!plan) return;
+		const summary = enrichSummaryWithFolioL2("[Auto-frame] topic shift; cold exploration span folded (lossless recall via read_ref)", entries, [plan.start, plan.end]);
+		const staged = m.stageCompactionPatches([{ start: plan.start, end: plan.end, summary }], ctx.model);
+		if (staged.edits.length === 0) return;
+		stagedThisTurn = true;
+		lastAutoFrameTurn = m.meta.turn;
+		resetAdvised = false;
+		recordSuccessfulCuration(m.meta.turn);
+		m.queueNote("[m] auto-frame folded cold exploration #" + plan.start + "..#" + plan.end + " (topic shift; " + staged.entriesBefore + "->" + staged.entriesAfter + " entries)");
+	}
+
+	pi.on("agent_end", (_event, ctx) => {
 		pagingEngine?.flushCheckpointIfDirty();
 		recordStore?.flushIfDirty();
+		if (manager) {
+			try { attemptAutoFrameFold(ctx, manager); } catch { /* automation must never break a turn */ }
+		}
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
@@ -1867,6 +1894,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		if (manager && !isNativeBridge(manager)) manager.saveState();
 		if (pagingEngine) pagingEngine.saveCheckpoint();
 		if (recordStore) recordStore.flushIfDirty();
+		if (manager && manager.meta.turn >= 2) {
+			try { compileHandoffBaton(ctx, manager); } catch { /* shutdown must never throw */ }
+		}
 		manager = null;
 		pagingEngine = null;
 		pagingSessionDir = null;
@@ -1878,6 +1908,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		emergencySweepCount = 0;
 		activeFrame = null;
 		pendingFrame = null;
+		lastAutoFrameTurn = undefined;
 		lcpMeter.reset();
 		resetGateState();
 	});
@@ -1887,6 +1918,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		lcpMeter.reset();
 		livelockMonitor.reset();
 		emergencySweepCount = 0;
+		lastAutoFrameTurn = undefined;
 		activeFrame = null;
 		pendingFrame = null;
 		const m = ensureManager(ctx);
@@ -2269,66 +2301,67 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	// ---- Command ------------------------------------------------------------------------ //
 
+	function compileHandoffBaton(ctx: ExtensionContext, m: SawtoothBackend, nextStep?: string): string {
+		indexActiveDeltaEntries(ctx, m, true);
+		const { store, projectDir, sessionId } = ensureRecordStore(ctx);
+		store.flushIfDirty();
+		pagingEngine?.flushCheckpointIfDirty();
+		const ledgerPath = resolveLedgerPath(ctx.cwd, projectDir);
+		const entries: LedgerEntry[] = existsSync(ledgerPath) ? parseLedger(readFileSync(ledgerPath, "utf8")) : [];
+		const musts = entries.filter((e) => e.kind === "MUST");
+		const deadEnds = entries.filter(
+			(e) => e.kind === "DEAD_END" && verifyLedgerEntry(e, ctx.cwd).status === "VERIFIED-CURRENT",
+		);
+		const active = m.getActiveEntries(ctx.model);
+		let latestSummaryIdx = -1;
+		for (let i = active.length - 1; i >= 0; i--) {
+			if (isCondensedSummaryEntry(active[i]!)) {
+				latestSummaryIdx = i;
+				break;
+			}
+		}
+		const latestSummary = latestSummaryIdx >= 0 ? active[latestSummaryIdx] : undefined;
+		const state =
+			latestSummary != null
+				? sanitizeHandoffState(entryTextPreview(latestSummary).text, 10, 160)
+				: `Active entries: ${active.length}; turns: ${m.meta.turn}; folds: ${m.meta.transcriptEdits}`;
+		// Capture recent post-fold user/assistant turns so /handoff reflects work done after an older fold.
+		const tailSlice = latestSummaryIdx >= 0 ? active.slice(latestSummaryIdx + 1) : active;
+		const recentActivity: string[] = [];
+		for (const entry of tailSlice) {
+			const role = entry.record.role;
+			if (role !== "user" && role !== "assistant") continue;
+			if (isCondensedSummaryEntry(entry)) continue;
+			const rawText = entryTextPreview(entry).text;
+			const cleanedLines = rawText
+				.split("\n")
+				.map((l) => l.trim())
+				.filter((l) => l.length > 0 && !l.startsWith("[m] t") && !l.startsWith("[sawtooth"));
+			if (cleanedLines.length === 0) continue;
+			const firstLine = cleanedLines[0]!;
+			if (role === "user" && /^\/handoff\b/i.test(firstLine)) continue;
+			const snippet = truncateHandoffLine(cleanedLines.slice(0, 2).join(" "), 140);
+			if (snippet) recentActivity.push(`[${role} #${entry.id}] ${snippet}`);
+		}
+		const repo = collectRepoSnapshot(ctx.cwd);
+		return writeHandoffPacket(projectDir, {
+			sessionId,
+			createdAt: new Date().toISOString().slice(0, 19) + "Z",
+			repo,
+			musts,
+			state,
+			recentActivity: recentActivity.slice(-6),
+			deadEnds,
+			nextStep,
+		});
+	}
 	pi.registerCommand("handoff", {
-		description: "Compile <=40-line repo-verified HANDOFF.md baton for a fresh 0-carry session",
+		description: "Compile <=40-line repo-verified HANDOFF.md baton (also written automatically on session shutdown)",
 		handler: async (args, ctx) => {
 			const m = ensureManager(ctx);
-			indexActiveDeltaEntries(ctx, m, true);
-			const { store, projectDir, sessionId } = ensureRecordStore(ctx);
-			store.flushIfDirty();
-			pagingEngine?.flushCheckpointIfDirty();
-			const ledgerPath = resolveLedgerPath(ctx.cwd, projectDir);
-			const entries: LedgerEntry[] = existsSync(ledgerPath) ? parseLedger(readFileSync(ledgerPath, "utf8")) : [];
-			const musts = entries.filter((e) => e.kind === "MUST");
-			const deadEnds = entries.filter(
-				(e) => e.kind === "DEAD_END" && verifyLedgerEntry(e, ctx.cwd).status === "VERIFIED-CURRENT",
-			);
-			const active = m.getActiveEntries(ctx.model);
-			let latestSummaryIdx = -1;
-			for (let i = active.length - 1; i >= 0; i--) {
-				if (isCondensedSummaryEntry(active[i]!)) {
-					latestSummaryIdx = i;
-					break;
-				}
-			}
-			const latestSummary = latestSummaryIdx >= 0 ? active[latestSummaryIdx] : undefined;
-			const state =
-				latestSummary != null
-					? sanitizeHandoffState(entryTextPreview(latestSummary).text, 10, 160)
-					: `Active entries: ${active.length}; turns: ${m.meta.turn}; folds: ${m.meta.transcriptEdits}`;
-			// Capture recent post-fold user/assistant turns so /handoff reflects work done after an older fold.
-			const tailSlice = latestSummaryIdx >= 0 ? active.slice(latestSummaryIdx + 1) : active;
-			const recentActivity: string[] = [];
-			for (const entry of tailSlice) {
-				const role = entry.record.role;
-				if (role !== "user" && role !== "assistant") continue;
-				if (isCondensedSummaryEntry(entry)) continue;
-				const rawText = entryTextPreview(entry).text;
-				const cleanedLines = rawText
-					.split("\n")
-					.map((l) => l.trim())
-					.filter((l) => l.length > 0 && !l.startsWith("[m] t") && !l.startsWith("[sawtooth"));
-				if (cleanedLines.length === 0) continue;
-				const firstLine = cleanedLines[0]!;
-				if (role === "user" && /^\/handoff\b/i.test(firstLine)) continue;
-				const snippet = truncateHandoffLine(cleanedLines.slice(0, 2).join(" "), 140);
-				if (snippet) recentActivity.push(`[${role} #${entry.id}] ${snippet}`);
-			}
-			const repo = collectRepoSnapshot(ctx.cwd);
-			const handoffPath = writeHandoffPacket(projectDir, {
-				sessionId,
-				createdAt: new Date().toISOString().slice(0, 19) + "Z",
-				repo,
-				musts,
-				state,
-				recentActivity: recentActivity.slice(-6),
-				deadEnds,
-				nextStep: args.trim() || undefined,
-			});
+			const handoffPath = compileHandoffBaton(ctx, m, args.trim() || undefined);
 			resetAdvised = false;
-			if (ctx.hasUI) {
-				ctx.ui.notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`, "info");
-			}
+			if (ctx.hasUI) ctx.ui.notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`, "info");
 		},
 	});
 	pi.registerCommand("ledger", {

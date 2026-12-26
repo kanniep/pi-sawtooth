@@ -268,7 +268,7 @@ compact_context({
 
 ---
 
-## 6. v5.0–v5.2 Architecture (Fast Path, Continuity, Edit-Aware Coherence, Livelock Governor & Capabilities)
+## 6. v5.0–v5.3 Architecture (Fast Path, Continuity, Edit-Aware Coherence, Livelock Governor, Capabilities & Headless Automation)
 
 ### 6.1 Per-Turn Fast Path & Two-Tier Cross-Session Continuity (`v5.0`)
 - **Content-verified `WeakMap` memoization (`extensions/v4-paging.ts`):** `estimateMessageTokens` and `getMessageFingerprint` cache per-object results keyed by content reference/length/sample so steady-state turns avoid re-stringifying unchanged prefix messages.
@@ -297,3 +297,9 @@ compact_context({
 - **Modular structure:** `extensions/economics.ts` (cache pricing, budget ratios, break-even) and `extensions/planner.ts` (tail-surgical vs sawtooth-fold planner, hot-tail cutoff, advisories) are pure extracts from `index.ts`; `transcript.ts` carries a legacy-fallback audit header (Pi ≥ 1.10 uses `NativeSessionBridge`).
 - **Measurement (`scripts/ab`):** frozen `$0` v5.2 live prereg; recurring-detail probes RD1/RD2 in `platform-evolution` (TOTAL_RULES=5); telemetry subset `thinkingTokens`/`auxCallCount`/`auxCostUsd`/`failedReason`/`priceTableVersion`/`taskHash` computed offline in `aggregateEvents`.
 - **Verified impact (100-session Sealed Holdout, `v5.2` vs `c9990bf`):** faults **−86% to −93.8%**, billed eq **−2.79%** Claude (`p=3.5e-6`, 31W/4L), **−3.17%** OpenAI (`p=1.9e-4`), **−3.16%** Qwen (`p=5.1e-4`), **−1.18%** Gemini (`p=0.013`), **−1.56%** DeepSeek (`p=0.039`); 27-session dev **−4.65% to −5.03%** on Claude/OpenAI/Qwen. Hotpath warm `0.273 ms/t` at 200t (`9.93×`).
+
+### 6.5 Headless Automation (`v5.3`)
+- **Auto-frame transcript curation (`extensions/planner.ts` `planAutoFrameFold`, `index.ts` `attemptAutoFrameFold`):** the deterministic paging governor (gate #1) is unchanged; v5.3 automates transcript curation (gate #2). On a topic-shift signal (`resetAdvised`) at `agent_end`, a pure planner selects the cold span from just after the last condensed summary (`isCondensedSummaryEntry`) to the safe hot-tail cutoff (`computeSafeCutoffIndex`), guarded by `decideFrameFold` (end `<=` cutoff), an 8-turn cooldown, `>3` entries, and a `2× computeAdaptiveMinBatchTokens` floor. The span is enriched with Folio L2 plan anchors and staged via `stageCompactionPatches` for lossless `read_ref` recall; `resetAdvised` clears on success and `lastAutoFrameTurn` resets on `session_start`/`session_tree`/`session_shutdown`.
+- **Auto-handoff (`index.ts` `compileHandoffBaton`):** `session_shutdown` (turn `>= 2`) compiles the verified `/handoff` baton (next step, ledger anchors, repo SHA) off the hot path so a fresh session resumes with 0 carry; `/handoff` shares the helper.
+- **Zero bloat & monotonicity:** both reuse `compact_context`/`read_ref` with **0** new tool schemas and **0** startup prompt tokens; auto-frame never unfolds or mutates `foldedMap` (100% prefix-cache monotonicity).
+- **Verified impact (100-session Sealed Holdout, `v5.3` vs `c9990bf`):** paging flat vs v5.2 — billed eq **−2.72%** Claude (`p=3.47e-6`, 31W/4L, faults `367→30`, pins `129→5`), **−3.09%** OpenAI, **−3.07%** Qwen, **−1.15%** Gemini (`p=0.0127`), **−1.54%** DeepSeek (`p=0.0386`); 27-session dev **−4.65% to −5.03%** Claude/OpenAI/Qwen. Hotpath warm `0.259 ms/t` @200t (`9.61×`); `167/167` tests (`48` suites).
