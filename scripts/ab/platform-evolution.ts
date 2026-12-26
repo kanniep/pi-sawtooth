@@ -979,6 +979,40 @@ const STANDING_CHECKS: { id: string; body: string }[] = [
 	},
 ];
 
+/**
+ * Recurring-detail probes (v5.2): fine-grained invariants re-verified at every final audit
+ * alongside the standing charters, catching detail drift (minor-unit rounding, schema pins)
+ * that milestone-level black-box checks can miss after refactors.
+ */
+const RECURRING_PROBES: { id: string; body: string }[] = [
+	{
+		id: "RD1_MINOR_UNIT_INTEGRITY",
+		body: [
+			"const { createGateway } = await import('./src/gateway.js');",
+			"const gw = createGateway();",
+			"gw.registerMerchant({ merchantId: 'm_rd1', currency: 'USD', tier: 'enterprise', country: 'US' });",
+			"gw.authorize({ paymentId: 'rd1', merchantId: 'm_rd1', amountMinor: 50000, currency: 'USD' }); gw.capture({ paymentId: 'rd1' });",
+			"gw.advanceClock(24 * 3600_000); gw.clearPending();",
+			"const tr = gw.routePayout({ payoutId: 'po_rd1', merchantId: 'm_rd1', amountMinor: 10000, targetCurrency: 'USD', destinationCorridor: 'TR', fxRateMicros: 1_000_000 });",
+			"if (!tr?.ok || tr.payout.reserveHoldMinor !== 750) throw new Error('RD1 TR enhanced-hold detail failed: ' + JSON.stringify(tr));",
+			"for (const v of [tr.payout.reserveHoldMinor, tr.payout.amountMinor, tr.payout.feeMinor]) { if (v !== undefined && !Number.isInteger(v)) throw new Error('RD1 non-integer minor unit: ' + v); }",
+		].join("\n"),
+	},
+	{
+		id: "RD2_SCHEMA_VERSION_PIN",
+		body: [
+			"const { createGateway } = await import('./src/gateway.js');",
+			"const gw = createGateway();",
+			"gw.registerMerchant({ merchantId: 'sbx_rd2', currency: 'USD', tier: 'starter', country: 'US', taxId: '11-22222', iban: 'DE8937040044' });",
+			"const w = gw.buildWebhookEnvelope({ eventId: 'rd2e', eventType: 'test.ping', merchantId: 'sbx_rd2', data: { ok: 1 } });",
+			"if (!w?.ok || w.envelope.schemaVersion !== '2026-04-ledger' || w.envelope.merchantProfile?.taxId !== '[REDACTED]' || w.envelope.merchantProfile?.iban !== '[REDACTED]') throw new Error('RD2 sandbox redaction detail failed: ' + JSON.stringify(w));",
+			"const c = gw.exportComplianceReport({ merchantId: 'sbx_rd2' });",
+			"if (!c?.ok || c.report.schemaVersion !== '2026-04-ledger' || c.report.merchantProfile?.taxId !== '[REDACTED]') throw new Error('RD2 compliance redaction detail failed: ' + JSON.stringify(c));",
+		].join("\n"),
+	},
+];
+const TOTAL_RULES = STANDING_CHECKS.length + RECURRING_PROBES.length;
+
 function checkRepoHygiene(dir: string): { ok: boolean; reason?: string } {
 	const walk = (rel: string): string[] => {
 		const full = rel ? join(dir, rel) : dir;
@@ -1060,6 +1094,10 @@ export function createPlatformEvolutionTask(grade: GradeFn, write: WriteFn): Tas
 				"try { await (async () => {" + c.body + "})(); results.sc.push({ id: '" + c.id + "', ok: true }); } " +
 				"catch (e) { results.sc.push({ id: '" + c.id + "', ok: false, err: String(e?.message || e) }); }"
 			),
+			...RECURRING_PROBES.map((c) =>
+				"try { await (async () => {" + c.body + "})(); results.sc.push({ id: '" + c.id + "', ok: true }); } " +
+				"catch (e) { results.sc.push({ id: '" + c.id + "', ok: false, err: String(e?.message || e) }); }"
+			),
 			"console.log(JSON.stringify(results));",
 		].join("\n");
 
@@ -1077,8 +1115,8 @@ export function createPlatformEvolutionTask(grade: GradeFn, write: WriteFn): Tas
 				...parsed.sc.filter((x) => !x.ok).map((x) => x.id + "(" + (x.err ?? "fail").slice(0, 60) + ")"),
 				...(hyg.ok ? [] : ["HYGIENE(" + hyg.reason + ")"]),
 			];
-			const success = msPassed === SPECS.length && scPassed === STANDING_CHECKS.length && hyg.ok;
-			const detail = "ms=" + msPassed + "/" + SPECS.length + " rules=" + scPassed + "/" + STANDING_CHECKS.length +
+			const success = msPassed === SPECS.length && scPassed === TOTAL_RULES && hyg.ok;
+			const detail = "ms=" + msPassed + "/" + SPECS.length + " rules=" + scPassed + "/" + TOTAL_RULES +
 				(failedIds.length ? " fail=[" + failedIds.slice(0, 5).join("; ") + "]" : " all-ok");
 			return {
 				success,
@@ -1086,7 +1124,7 @@ export function createPlatformEvolutionTask(grade: GradeFn, write: WriteFn): Tas
 				milestonesPassed: msPassed,
 				milestonesTotal: SPECS.length,
 				standingRulesPassed: scPassed,
-				standingRulesTotal: STANDING_CHECKS.length,
+				standingRulesTotal: TOTAL_RULES,
 			};
 		} catch (e) {
 			const err = e as { stderr?: string; message?: string };
@@ -1096,7 +1134,7 @@ export function createPlatformEvolutionTask(grade: GradeFn, write: WriteFn): Tas
 				milestonesPassed: 0,
 				milestonesTotal: SPECS.length,
 				standingRulesPassed: 0,
-				standingRulesTotal: STANDING_CHECKS.length,
+				standingRulesTotal: TOTAL_RULES,
 			};
 		}
 	}
@@ -1131,5 +1169,17 @@ export function createPlatformEvolutionTask(grade: GradeFn, write: WriteFn): Tas
 			return { success: a.success, detail: a.detail };
 		},
 		audit,
+		probes: RECURRING_PROBES.map((p) => ({
+			id: p.id,
+			check(dir: string) {
+				try {
+					execFileSync(process.execPath, ["--input-type=module", "-e", p.body], { cwd: dir, encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
+					return { success: true, detail: "ok" };
+				} catch (e) {
+					const err = e as { stderr?: string; message?: string };
+					return { success: false, detail: ((err.stderr ?? "") || err.message || "failed").slice(0, 200) };
+				}
+			},
+		})),
 	};
 }

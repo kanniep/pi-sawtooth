@@ -37,6 +37,18 @@ Direct replay of the exact shipped `extensions/v4-paging.ts` (`v5.1`) against `g
 - **CPU Hotpath (`npm run bench:hotpath`):** `0.165 ms/t` at 50t (`7.04×`), `0.328 ms/t` at 200t (`9.34×`), `0.513 ms/t` at 300t (`7.82×`) — zero overhead added vs `v5.0`.
 - **Verification suite (`npm run check`):** `145/145` tests passing across `44` suites (`tsc --noEmit` clean), including `6,000` randomized state-machine transitions (`100` seeds × `60` steps) in `test/state-machine.test.ts`.
 
+### v5.2 Hardening, Capabilities & Measurement (Post-Implementation, `$0` API Spend)
+v5.2 builds on v5.1 (`9b61f70`/`cb351ee`) in four phases:
+- **Phase A — Hardening (`extensions/v4-paging.ts`, `v3-mechanisms.ts`, `index.ts`):** exact head-snapshot suffix pricing (`retainedAfterTokens = totalTokens − Σ savings[j..n−1]`); superseded early-band solo-flush floor (`2× computeAdaptiveMinBatchTokens`); narrow `recordShellMutation` (broad `git` working-tree ops + install-class commands bump epoch/clear pins; `sed -i`/`rm`/`mv`/`cp`/`touch`/`truncate`/`patch`/`>`/`>>`/`tee` route via `extractShellMutationPaths`; verification commands preserved); EPR error-priority two-pass signals + `registerExternalRef` lossless `read_ref({id:"epr_<sha8>"})` recall; `session_tree`/`session_compact` reset LCP meter + livelock monitor.
+- **Phase B — Capabilities:** image paging (archive first image, foldable image refs, `read_ref` returns image block); `/frame open|return|status|cancel` scoped-exploration slash command (`decideFrameFold`, **0** schema bloat); F2 `planAnchors` + `findUnverifiedSummarySymbols` fold guards.
+- **Phase C — Structure:** `extensions/economics.ts` + `extensions/planner.ts` extracted from `index.ts` (pure, independently testable; explicit re-exports); `transcript.ts` legacy-fallback audit header (Pi ≥ 1.10 `NativeSessionBridge` standard).
+- **Phase D — Measurement:** frozen `$0` live prereg (`scripts/ab/prereg/2026-12-26-v52-live.md`); recurring-detail probes RD1/RD2 in `platform-evolution` (TOTAL_RULES=5); telemetry subset `thinkingTokens`/`auxCallCount`/`auxCostUsd`/`failedReason`/`priceTableVersion`/`taskHash` in `scripts/ab/protocol.ts` + `tasks.ts` (`computeTaskHash`, `gradeProbes`).
+- **Verified shipped-code replay (`npm run bench:holdout`, v5.2 vs `c9990bf`, 127 sessions):**
+  - **100-Session Sealed Holdout:** Claude **`-2.79%`** (area `-3.49%`, peak `-4.73%`, `31W/4L`, `p=3.47e-6`, faults `367→30` `-91.8%`, pins `129→5`); OpenAI **`-3.17%`** (`30W/7L`, `p=1.91e-4`, `421→28`); Qwen **`-3.16%`** (`28W/7L`, `p=5.08e-4`, `419→26`); Gemini **`-1.18%`** (`14W/3L`, `p=0.0127`, `260→16`); DeepSeek **`-1.56%`** (`10W/2L`, `p=0.0386`, `157→22`).
+  - **27-Session Dev Split:** Claude **`-4.65%`** (`13W/2L`, `p=0.00739`, `179→8`), OpenAI & Qwen **`-5.03%`** (`15W/1L`, `p=5.19e-4`, `312→8`), Gemini **`-0.73%`** (`105→4`), DeepSeek **`-0.33%`** (`72→3`).
+  - **CPU Hotpath (warm):** `0.131 ms/t` @50t (`7.80×`), `0.273 ms/t` @200t (`9.93×`), `0.390 ms/t` @300t (`8.82×`).
+  - **Verification suite:** `159/159` tests passing (`tsc --noEmit` clean), adding `test/v5.2-hardening.test.ts`, `test/v5.2-capabilities.test.ts`, `test/v5.2-telemetry.test.ts`.
+
 ### Pre-Implementation Prototype Validation (Historical, `$0` API Spend)
 Evaluated chronologically across **138 qualifying real Pi sessions** (`38` Dev / `100` Sealed Holdout, zero post-hoc Holdout tuning) plus **162-session Livelock Specificity Audit** (`244` real folds):
 - **100-Session Sealed Holdout (`v5.1_FROZEN(2t)` vs `v5.0`):**

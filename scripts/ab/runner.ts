@@ -21,7 +21,7 @@ import {
 	aggregateEvents, ARMS, ARM_ORDER, type ArmName, createJsonlSplitter, createRng,
 	type RunResult, shuffled, type Usage,
 } from "./protocol.ts";
-import { TASKS, type TaskDef, taskById } from "./tasks.ts";
+import { computeTaskHash, TASKS, type TaskDef, taskById } from "./tasks.ts";
 import { analyze, formatReport } from "./analyze.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -177,7 +177,7 @@ async function runLiveBlockArm(block: Block, arm: ArmName, orderIdx: number, opt
 		taskId: block.task.id, seed: block.seed, arm, blockId: block.blockId, orderIdx,
 		model: opts.model, thinking: opts.thinking, startedAt, endedAt: Date.now(), rawEventsFile: rawFile,
 		success: chk.success, successDetail: chk.detail + (stderr ? " | stderr:" + stderr.slice(-200) : ""),
-		timedOut, taskDir, gitSha: getGitSha(opts.rootDir),
+		timedOut, taskDir, gitSha: getGitSha(opts.rootDir), taskHash: computeTaskHash(block.task),
 	});
 	if (!opts.keep) rmSync(taskDir, { recursive: true, force: true });
 	return result;
@@ -355,7 +355,7 @@ async function runLiveRpcBlockArm(block: Block, arm: ArmName, orderIdx: number, 
 		const snap = aggregateEvents(events, {
 			taskId: block.task.id, seed: block.seed, arm, blockId: block.blockId, orderIdx,
 			model: opts.model, thinking: opts.thinking, startedAt, rawEventsFile: rawFile,
-			success: msChk.success, successDetail: msChk.detail,
+			success: msChk.success, successDetail: msChk.detail, taskHash: computeTaskHash(block.task),
 		});
 		const lastCall = snap.calls[snap.calls.length - 1];
 		const curCtxTokens = lastCall ? (lastCall.usage.input + lastCall.usage.cacheRead + lastCall.usage.cacheWrite) : 0;

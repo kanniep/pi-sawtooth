@@ -56,6 +56,9 @@ Standard compaction on long sessions usually falls into one of three traps:
 - **Edit-aware provenance & supersession (`v5.1`)** — canonical repo-relative path keys, separated read/write namespaces, full `cmd:`/`search:` SHA-256 keying, workspace-epoch fault isolation, and nested `codemode` child-call provenance eliminate 90%+ false page faults and let superseded snapshots exit the hot window after 2 turns without ever breaking prefix-cache monotonicity.
 - **Compaction livelock governor (`v5.1`)** — tracks unseen tool-output hashes and mutating writes across fold epochs (`arXiv:2612.29384`); applies Stage-1 temporary working-set relief on epoch 2 and a Stage-2 loop-breaker warning (`LL!`) on epoch `>= 3`, plus live `usage.cacheWrite > 0` surcharge detection and deterministic unverified-path fold warnings.
 - **U-curve reset advisor (`v5.0`)** — emits a cooldown-gated `[m]` tip when multi-fold depth, repeated failed commands, or topic shifts indicate a fresh session is cleaner (and clears automatically after a clean fold below budget).
+- **Hardened paging & shell-mutation coherence (`v5.2`)** — exact head-snapshot suffix pricing, a solo-flush floor for superseded early-band refs, and narrow shell-mutation supersession (`git checkout/reset/pull/...`, `sed -i`/`rm`/`mv`/redirects, install-class commands) that preserves legitimate build-log fault pinning. EPR receipts prioritize error/failure signals and archive losslessly for `read_ref({id:"epr_<sha8>"})` recall.
+- **Image paging & scoped exploration (`v5.2`)** — large image tool results are archived and folded with a recall handle; `read_ref` returns the image block on demand. `/frame open|return|status|cancel` scopes an exploration span and folds it on return with **zero** tool-schema bloat. F2 plan-anchor extraction and unverified-symbol fold warnings guard summary fidelity.
+- **Modular economics & planner (`v5.2`)** — cache pricing/budget policy (`extensions/economics.ts`) and the two-regime curation planner (`extensions/planner.ts`) are extracted from `index.ts` as pure, independently testable modules.
 - **`[m]` budget meter** — shows context fill and suggests when to curate; includes a 3-turn grace window and a hard ceiling guard.
 
 ---
@@ -126,7 +129,7 @@ npm run sim -- --fast             # calibrated prefix-cache simulation
 
 - **[VERSIONS.md](./VERSIONS.md)** — tagged release history and test status.
 - **[TECHNICAL.md](./TECHNICAL.md)** — cache-economics equations, architecture, and benchmark tables.
-- **[PLAN.md](./PLAN.md)** — v5.1 engineering specification and verification results.
+- **[PLAN.md](./PLAN.md)** — v5.2 engineering specification and verification results.
 - **[RESEARCH.md](./RESEARCH.md)** — literature survey behind the design.
 - **[MEASUREMENT.md](./MEASUREMENT.md)** — evaluation methodology and metrics.
 - **[COMPARISON.md](./COMPARISON.md)** — comparison with `pi-vctx`.

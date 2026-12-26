@@ -15,6 +15,9 @@ export interface Usage {
 	cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
 }
 
+/** Frozen price-table snapshot date for telemetry provenance (v5.2 prereg). */
+export const PRICE_TABLE_VERSION = "2026-12-26";
+
 export type ArmName = "baseline-none" | "masking-only" | "summary-only" | "sawtooth-shipped" | "sawtooth";
 
 export interface ArmDef {
@@ -60,6 +63,13 @@ export interface RunResult {
 	cacheHitPostFoldPct?: number | null;
 	timedOut?: boolean;
 	gitSha?: string;
+	/** v5.2 telemetry subset (offline-computable from the event stream). */
+	thinkingTokens?: number;
+	auxCallCount?: number;
+	auxCostUsd?: number;
+	failedReason?: string | null;
+	priceTableVersion?: string;
+	taskHash?: string;
 }
 
 export interface AggregateMeta {
@@ -69,6 +79,7 @@ export interface AggregateMeta {
 	timedOut?: boolean; taskDir?: string; gitSha?: string;
 	milestonesPassed?: number; milestonesTotal?: number;
 	standingRulesPassed?: number; standingRulesTotal?: number;
+	taskHash?: string;
 }
 
 /** mulberry32 seeded PRNG (deterministic across arms/blocks). */
@@ -153,6 +164,7 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 	let sessionId: string | null = null;
 	let sessionFile: string | null = null;
 	let turns = 0, toolCalls = 0, toolErrors = 0, retries = 0, aborted = false;
+	let thinkingTokens = 0;
 	let compactCalls = 0, recallCalls = 0, reReadCalls = 0;
 	const seenReads = new Set<string>();
 	const pendingCompactById = new Map<string, "recall" | "compact">();
@@ -188,6 +200,14 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 					const ts = num(m.timestamp) || endedAt;
 					calls.push({ idx: calls.length, ts, usage: u });
 					endedAt = Math.max(endedAt, ts);
+					if (Array.isArray(m.content)) {
+						for (const block of m.content) {
+							if (block && block.type === "thinking") {
+								const txt = typeof block.thinking === "string" ? block.thinking : (typeof block.text === "string" ? block.text : "");
+								thinkingTokens += Math.ceil(txt.length / 3.8);
+							}
+						}
+					}
 					if (nextCallIsPostFold) {
 						postFoldCr += u.cacheRead;
 						postFoldDenom += promptTokens(u);
@@ -273,6 +293,8 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 	}
 	let summarizerCostUsd = 0, compactionCount = 0;
 	for (const c of compactions) { if (!c.aborted) compactionCount++; if (c.usage) summarizerCostUsd += c.usage.cost.total; }
+	const auxCallCount = compactions.filter((c) => c.usage !== null).length;
+	const failedReason = meta.timedOut ? "timeout" : aborted ? "aborted" : !meta.success ? "check_failed" : null;
 	const denom = totalCacheRead + totalInput + totalCacheWrite;
 	const cacheHitPct = denom > 0 ? Math.round((totalCacheRead / denom) * 1000) / 10 : 0;
 
@@ -293,5 +315,11 @@ export function aggregateEvents(events: readonly any[], meta: AggregateMeta): Ru
 		cacheHitPostFoldPct: postFoldCalls > 0 && postFoldDenom > 0 ? Math.round((postFoldCr / postFoldDenom) * 1000) / 10 : null,
 		...(meta.timedOut !== undefined ? { timedOut: meta.timedOut } : {}),
 		...(meta.gitSha ? { gitSha: meta.gitSha } : {}),
+		thinkingTokens,
+		auxCallCount,
+		auxCostUsd: Math.round(summarizerCostUsd * 1e6) / 1e6,
+		failedReason,
+		priceTableVersion: PRICE_TABLE_VERSION,
+		...(meta.taskHash ? { taskHash: meta.taskHash } : {}),
 	};
 }

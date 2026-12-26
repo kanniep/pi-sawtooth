@@ -216,11 +216,14 @@ function rawEntryText(entry: ActiveEntry): string {
 
 const FILE_PATH_RE = /(?:^|[\s"'\(\[\{,:])((?:\.?\/)?(?:src|lib|extensions|scripts|test|tests|docs|config|packages)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?=[\s"'\)\]\},;:#]|$)/g;
 const STANDING_RULE_LINE_RE = /(?:standing\s+(?:rule|charter|policy|requirement|invariant)|charter\s*#?\d*|compliance\s+(?:rule|charter|header|envelope)|must\s+(?:always|never)|all\s+endpoints?\s+must|do\s+not\s+(?:create|leave|modify|delete))/i;
+const PLAN_ANCHOR_RE = /^\s*(?:[-*•]|\d+[.)])?\s*(?:DECISION|NEXT STEP|VERIFIED|OPEN|MUST|PLAN)\b/i;
 
 export interface FolioL2Manifest {
 	files: string[];
 	commands: string[];
 	dossierRules: string[];
+	/** Active plan/rationale anchors (F2 architectural-plan continuity, arXiv:2611.38421). */
+	planAnchors: string[];
 }
 
 /**
@@ -234,6 +237,7 @@ export function extractFolioL2Manifest(
 	const filesSet = new Set<string>();
 	const cmdsSet = new Set<string>();
 	const rulesSet = new Set<string>();
+	const planSet = new Set<string>();
 	const [startId, endId] = range;
 
 	for (const e of entries) {
@@ -308,10 +312,26 @@ export function extractFolioL2Manifest(
 		}
 	}
 
+	// 4. Active plan / rationale anchors (mechanical F2 continuity preservation).
+	for (const e of entries) {
+		if (e.id < startId || e.id > endId) continue;
+		for (const rawLine of rawEntryText(e).split("\n")) {
+			const line = rawLine.trim();
+			if (line.length < 16 || line.length > 260) continue;
+			if (line.startsWith("[m]") || line.startsWith("[raw #")) continue;
+			if (PLAN_ANCHOR_RE.test(line)) {
+				planSet.add(line.replace(/^[-*•]\s*/, "").slice(0, 180));
+				if (planSet.size >= 4) break;
+			}
+		}
+		if (planSet.size >= 4) break;
+	}
+
 	return {
 		files: [...filesSet].slice(0, 10),
 		commands: [...cmdsSet].slice(0, 3),
 		dossierRules: [...rulesSet].slice(0, 4),
+		planAnchors: [...planSet].slice(0, 4),
 	};
 }
 
@@ -346,6 +366,11 @@ export function enrichSummaryWithFolioL2(
 		}
 	}
 
+	const missingPlan = manifest.planAnchors.filter((p) => !lower.includes(p.slice(0, 36).toLowerCase()));
+	for (const p of missingPlan.slice(0, 3)) {
+		additions.push("[L2 plan] " + p);
+	}
+
 	if (additions.length === 0) return summary;
 	return summary.trimEnd() + "\n" + additions.join("\n");
 }
@@ -361,18 +386,7 @@ export function findUnverifiedSummaryPaths(
 	range: [number, number],
 ): string[] {
 	if (!summary || !summary.trim() || range[1] <= range[0]) return [];
-	const [startId, endId] = range;
-	const sourceChunks: string[] = [];
-	for (const e of entries) {
-		if (e.id < startId || e.id > endId) continue;
-		sourceChunks.push(rawEntryText(e));
-		if (e.message.role === "toolResult") {
-			const recAny = e.message as unknown as { details?: { calls?: unknown }; nestedCalls?: unknown };
-			if (recAny.details?.calls) sourceChunks.push(JSON.stringify(recAny.details.calls));
-			if (recAny.nestedCalls) sourceChunks.push(JSON.stringify(recAny.nestedCalls));
-		}
-	}
-	const sourceLower = sourceChunks.join("\n").toLowerCase();
+	const sourceLower = collectRangeSourceLower(entries, range);
 	if (!sourceLower) return [];
 	const unverified: string[] = [];
 	const seen = new Set<string>();
@@ -385,6 +399,57 @@ export function findUnverifiedSummaryPaths(
 		seen.add(lower);
 		if (!sourceLower.includes(lower)) {
 			unverified.push(norm);
+			if (unverified.length >= 5) break;
+		}
+	}
+	return unverified;
+}
+
+function collectRangeSourceLower(entries: readonly ActiveEntry[], range: [number, number]): string {
+	const [startId, endId] = range;
+	const sourceChunks: string[] = [];
+	for (const e of entries) {
+		if (e.id < startId || e.id > endId) continue;
+		sourceChunks.push(rawEntryText(e));
+		if (e.message.role === "toolResult") {
+			const recAny = e.message as unknown as { details?: { calls?: unknown }; nestedCalls?: unknown };
+			if (recAny.details?.calls) sourceChunks.push(JSON.stringify(recAny.details.calls));
+			if (recAny.nestedCalls) sourceChunks.push(JSON.stringify(recAny.nestedCalls));
+		}
+	}
+	return sourceChunks.join("\n").toLowerCase();
+}
+
+const SYMBOL_STOPWORDS = new Set([
+	"true", "false", "null", "undefined", "string", "number", "boolean", "object", "any", "unknown",
+	"void", "never", "promise", "array", "record", "partial", "readonly", "keyof", "typeof",
+	"return", "import", "export", "const", "function", "class", "interface", "type", "async", "await",
+]);
+
+/**
+ * Deterministic fold-time hallucinated-symbol guard (Sokolov arXiv:2612.22551, F2):
+ * returns backtick-quoted identifiers mentioned in a model-authored summary that do not
+ * appear anywhere in the archived #start..#end raw entries (including nested codemode calls).
+ */
+export function findUnverifiedSummarySymbols(
+	summary: string | undefined,
+	entries: readonly ActiveEntry[],
+	range: [number, number],
+): string[] {
+	if (!summary || !summary.trim() || range[1] <= range[0]) return [];
+	const sourceLower = collectRangeSourceLower(entries, range);
+	if (!sourceLower) return [];
+	const unverified: string[] = [];
+	const seen = new Set<string>();
+	for (const m of summary.matchAll(/`([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*)`/g)) {
+		const sym = m[1]!;
+		const lower = sym.toLowerCase();
+		if (seen.has(lower)) continue;
+		seen.add(lower);
+		if (sym.length < 4 || SYMBOL_STOPWORDS.has(lower)) continue;
+		if (!/[A-Z_]/.test(sym) && sym.length < 6) continue;
+		if (!sourceLower.includes(lower)) {
+			unverified.push(sym);
 			if (unverified.length >= 5) break;
 		}
 	}
@@ -443,9 +508,19 @@ export function reduceBulkyShellOutput(
 	for (let i = 0; i < Math.min(headCount, lines.length); i++) keepIdx.add(i);
 	for (let i = Math.max(0, lines.length - tailCount); i < lines.length; i++) keepIdx.add(i);
 
+	// Prioritize failure/error lines over passing lines so the 20-line signal budget is
+	// never crowded out by early ✔/ok output (real npm test / rg logs).
+	const ERROR_SIGNAL_RE =
+		/\b(?:error|fail(?:ed|ure|s)?|exception|assert(?:ion)?|traceback|not\s+ok|typeerror|syntaxerror|referenceerror|err_[a-z0-9_]+)\b|[✗×✖]/i;
 	let signalAdded = 0;
 	for (let i = headCount; i < lines.length - tailCount && signalAdded < 20; i++) {
-		if (SIGNAL_LINE_RE.test(lines[i]!)) {
+		if (ERROR_SIGNAL_RE.test(lines[i]!)) {
+			keepIdx.add(i);
+			signalAdded++;
+		}
+	}
+	for (let i = headCount; i < lines.length - tailCount && signalAdded < 20; i++) {
+		if (!keepIdx.has(i) && SIGNAL_LINE_RE.test(lines[i]!)) {
 			keepIdx.add(i);
 			signalAdded++;
 		}
@@ -462,7 +537,9 @@ export function reduceBulkyShellOutput(
 		prev = idx;
 	}
 
-	const handle = archivePath ? ` | full log: ${archivePath}` : "";
+	const handle = archivePath
+		? ` | full log: ${archivePath} | recall: read_ref({id:"epr_${sha8}"})`
+		: "";
 	const header = `[EPR receipt ${toolName} #${sha8}: ${lines.length} lines, ${rawBytes}B -> ${sorted.length} key lines${handle}]`;
 	const receiptText = header + "\n" + bodyLines.join("\n");
 	const receiptBytes = Buffer.byteLength(receiptText, "utf8");

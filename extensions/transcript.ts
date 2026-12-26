@@ -1,5 +1,10 @@
 /**
  * Append-only JSONL editable transcript manager for pi-sawtooth.
+ *
+ * LEGACY FALLBACK (v5.2 audit): this sidecar transcript is the pre-1.10 storage path.
+ * On Pi >= 1.10 the NativeSessionBridge (session-bridge.ts) is the standard transport and
+ * this manager is retained only as a fallback for older hosts / offline replay. Do not add
+ * new features here; extend the bridge instead. Kept intentionally for backward compat.
  */
 
 import { createHash, randomUUID } from "node:crypto";

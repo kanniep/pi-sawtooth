@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isMutatingShellCommand } from "./livelock.ts";
 
 // ---- Message / Content Contracts (Pi-agnostic) ---- //
 
@@ -52,6 +53,8 @@ export interface RefRecord {
 	readPaths?: string[];
 	/** True when superseded by a subsequent file edit/write or fresher identical observation. */
 	superseded?: boolean;
+	/** Archived image snapshot for multimodal tool results (cold-image paging, MMPact arXiv:2611.36644). */
+	image?: { path: string; mimeType: string; count: number };
 }
 
 export interface ManifestEntry {
@@ -195,6 +198,7 @@ export interface PageInResult {
 	pinned: boolean;
 	faultRecorded: boolean;
 	artifactKey?: string;
+	imageBlock?: { type: "image"; data: string; mimeType: string };
 }
 
 export interface PagingCheckpoint {
@@ -256,6 +260,32 @@ export function extractTextAndMedia(content: unknown): { text: string; hasNonTex
 		}
 	}
 	return { text: parts.join("\n"), hasNonText };
+}
+
+/** Extract image blocks (data-URL or path-backed) from a tool-result content array. */
+export function extractImageInfo(content: unknown): {
+	count: number;
+	first: { data?: string; mimeType?: string; path?: string } | null;
+} {
+	if (!Array.isArray(content)) return { count: 0, first: null };
+	let count = 0;
+	let first: { data?: string; mimeType?: string; path?: string } | null = null;
+	for (const item of content) {
+		if (!item || typeof item !== "object") continue;
+		const blk = item as Record<string, unknown>;
+		if (blk.type !== "image" && blk.type !== "input_image") continue;
+		count += 1;
+		if (first) continue;
+		if (typeof blk.data === "string" && blk.data.length > 0) {
+			first = { data: blk.data, mimeType: typeof blk.mimeType === "string" ? blk.mimeType : "image/png" };
+		} else if (typeof blk.path === "string" && blk.path.length > 0) {
+			first = { path: blk.path, mimeType: typeof blk.mimeType === "string" ? blk.mimeType : "image/png" };
+		} else if (typeof blk.image_url === "string") {
+			const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(blk.image_url.trim());
+			if (m) first = { data: m[2]!, mimeType: m[1]! };
+		}
+	}
+	return { count, first };
 }
 
 interface CachedMsgStats {
@@ -590,6 +620,30 @@ function shortStableHash(text: string): string {
 	return createHash("sha256").update(text).digest("hex").slice(0, 12);
 }
 
+const SHELL_PATH_TOKEN_RE =
+	/^[A-Za-z0-9_.@/-]+\.[A-Za-z0-9]{1,10}$|^[A-Za-z0-9_.@-]+\/[A-Za-z0-9_./@-]*$/;
+
+/**
+ * Deterministically extract file paths targeted by common mutating shell forms
+ * (sed -i / perl -i, rm/mv/cp/touch/truncate/patch/install, > / >> / tee redirects).
+ * Conservative: only path-like tokens; unknown forms fall back to epoch-only advance.
+ */
+export function extractShellMutationPaths(command: string): string[] {
+	const paths = new Set<string>();
+	const addToken = (tok: string): void => {
+		const t = tok.replace(/^["']|["']$/g, "");
+		if (!t || t.startsWith("-") || t.startsWith("$") || /[*|;&<>]/.test(t)) return;
+		if (SHELL_PATH_TOKEN_RE.test(t)) paths.add(t);
+	};
+	for (const m of command.matchAll(/(?:^|[\s;|])>{1,2}\s*([^\s;|&]+)/g)) addToken(m[1]!);
+	for (const m of command.matchAll(/\btee\s+(?:-a\s+)?([^\s;|&]+)/g)) addToken(m[1]!);
+	const sedMatch = command.match(/\b(?:sed|perl)\s+((?:-[^\s]+\s+)+)(?:'[^']*'|"[^"]*"|\S+)\s+([^;|&]+)/i);
+	if (sedMatch && /i/.test(sedMatch[1]!)) for (const tok of sedMatch[2]!.trim().split(/\s+/)) addToken(tok);
+	const fileOpMatch = command.match(/\b(?:rm|mv|cp|touch|truncate|patch|install)\s+([^;|&]+)/i);
+	if (fileOpMatch) for (const tok of fileOpMatch[1]!.trim().split(/\s+/)) addToken(tok);
+	return [...paths];
+}
+
 export function normalizeRepoPath(rawPath: string, cwd?: string): string {
 	let norm = rawPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
 	if (cwd) {
@@ -727,10 +781,12 @@ function formatPagedOutHandle(
 	lines: number,
 	bytes: number,
 	supersededTag?: string,
+	imageCount?: number,
 ): string {
 	const kb = (bytes / 1024).toFixed(1);
 	const tag = supersededTag ? ` (${supersededTag})` : "";
-	return `[Paged out #${refId}${tag} | ${toolName} ${target} | ${lines} lines, ${kb}KB | read_ref({id:"${refId}"})]`;
+	const img = imageCount && imageCount > 0 ? ` | ${imageCount} image(s)` : "";
+	return `[Paged out #${refId}${tag} | ${toolName} ${target} | ${lines} lines, ${kb}KB${img} | read_ref({id:"${refId}"})]`;
 }
 
 function atomicWriteText(filePath: string, content: string): void {
@@ -895,7 +951,7 @@ export class VirtualPagingEngine {
 		ref.superseded = true;
 		// Prefix-cache monotonicity invariant: NEVER mutate an already-committed foldedMap handle.
 		if (!Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId)) {
-			ref.handle = formatPagedOutHandle(ref.refId, ref.toolName, ref.summaryTarget, ref.lines, ref.bytes, tag);
+			ref.handle = formatPagedOutHandle(ref.refId, ref.toolName, ref.summaryTarget, ref.lines, ref.bytes, tag, ref.image?.count);
 			const entry = this.manifest.find((m) => m.refId === ref.refId);
 			if (entry && (entry.status === "resident" || entry.status === "pinned")) entry.status = "superseded";
 		}
@@ -928,6 +984,103 @@ export class VirtualPagingEngine {
 				this.markRefSuperseded(ref, "superseded by edit");
 			}
 		}
+		this.checkpointDirty = true;
+	}
+
+	private clearCommandPins(): void {
+		for (const pinnedKey of [...this.pinnedArtifacts]) {
+			if (pinnedKey.startsWith("cmd:") || pinnedKey.startsWith("search:")) {
+				this.pinnedArtifacts.delete(pinnedKey);
+			}
+		}
+	}
+
+	/**
+	 * Record a successful mutating shell command (bash/powershell):
+	 * - Broad git working-tree ops (checkout/switch/reset/pull/merge/rebase/revert/apply/stash)
+	 *   advance the epoch, clear cmd/search pins, and supersede live file-read snapshots.
+	 * - Path-targeted mutations (sed -i, rm, mv, cp, touch, truncate, patch, > redirects)
+	 *   route extracted paths through recordFileMutation.
+	 * - Other mutating commands (npm install, make, docker, ...) advance the epoch and clear
+	 *   cmd/search pins so post-run verification never permanently pins stale logs.
+	 */
+	public recordShellMutation(command: string): void {
+		if (!command || !isMutatingShellCommand(command)) return;
+		if (/\bgit\s+(?:checkout|switch|reset|pull|merge|rebase|revert|apply|stash)\b/i.test(command)) {
+			this.workspaceEpoch += 1;
+			this.clearCommandPins();
+			for (const ref of Object.values(this.refs)) {
+				if (!ref.superseded && ref.readPaths && ref.readPaths.length > 0) {
+					this.markRefSuperseded(ref, "superseded by shell");
+				}
+			}
+			this.checkpointDirty = true;
+			return;
+		}
+		const paths = extractShellMutationPaths(command);
+		if (paths.length > 0) {
+			for (const p of paths) this.recordFileMutation(p);
+			return;
+		}
+		// Dependency installs change the workspace tree; pure verification runs
+		// (npm run/test/build, make, tsc, git add/commit/push) do NOT advance the epoch
+		// so legitimate build-log working-set fault pinning is preserved.
+		const installLike =
+			/\b(?:npm|pnpm|yarn|bun)\s+(?:install|add|remove|uninstall|update|ci)\b|\b(?:cargo|go)\s+(?:install|get|mod)\b|\bpip3?\s+install\b/i.test(
+				command,
+			);
+		if (!installLike) return;
+		this.workspaceEpoch += 1;
+		this.clearCommandPins();
+		this.checkpointDirty = true;
+	}
+
+	/**
+	 * Register an externally archived payload (e.g. EPR full log) under a stable refId so
+	 * read_ref can recall it losslessly. Never touches foldedMap, fault counters, or the
+	 * monotonic ref sequence.
+	 */
+	public registerExternalRef(input: {
+		refId: string;
+		toolName: string;
+		summaryTarget: string;
+		filePath: string;
+		bytes: number;
+		lines: number;
+	}): void {
+		if (this.refs[input.refId]) return;
+		const timestamp = new Date().toISOString();
+		const handle = `[EPR archive #${input.refId} | ${input.toolName} ${input.summaryTarget} | ${input.lines} lines, ${input.bytes}B | recall: read_ref({id:"${input.refId}"})]`;
+		this.refs[input.refId] = {
+			refId: input.refId,
+			toolCallId: `external:${input.refId}`,
+			toolName: input.toolName,
+			artifactKey: `epr:${input.refId}`,
+			summaryTarget: input.summaryTarget,
+			filePath: input.filePath,
+			lines: input.lines,
+			bytes: input.bytes,
+			estimatedTokens: Math.ceil(input.bytes / 3.8),
+			isError: false,
+			foldable: false,
+			createdAt: timestamp,
+			handle,
+			seq: this.nextRefSeq,
+			epoch: this.workspaceEpoch,
+		};
+		this.manifest.push({
+			seq: this.nextRefSeq,
+			refId: input.refId,
+			toolCallId: `external:${input.refId}`,
+			toolName: input.toolName,
+			artifactKey: `epr:${input.refId}`,
+			summaryTarget: input.summaryTarget,
+			lines: input.lines,
+			bytes: input.bytes,
+			isError: false,
+			status: "resident",
+			timestamp,
+		});
 		this.checkpointDirty = true;
 	}
 
@@ -978,6 +1131,13 @@ export class VirtualPagingEngine {
 						? input.input.file_path
 						: undefined;
 			const childPath = rawChildPath && rawChildPath.trim() ? normalizeRepoPath(rawChildPath, this.cwd) : undefined;
+			if (
+				!input.isError &&
+				(childTool === "bash" || childTool === "powershell") &&
+				typeof input.input?.command === "string"
+			) {
+				this.recordShellMutation(input.input.command);
+			}
 			if (!input.isError && childTool === "read" && childPath) {
 				bucket.reads.add(childPath);
 			} else if (!input.isError && (childTool === "edit" || childTool === "write") && childPath) {
@@ -994,6 +1154,7 @@ export class VirtualPagingEngine {
 		}
 
 		const { text: rawText, hasNonText } = extractTextAndMedia(effectiveContent);
+		const imageInfo = extractImageInfo(effectiveContent);
 		const info = extractArtifactInfo(input.toolName, input.input, input.toolCallId, this.cwd);
 		const { artifactKey, summaryTarget } = info;
 		const isErrorPayload = Boolean(input.isError) || isShellErrorOutput(input.toolName, rawText);
@@ -1005,6 +1166,15 @@ export class VirtualPagingEngine {
 		// Direct edit/write triggers file-mutation supersession & workspace epoch advance.
 		if (!isErrorPayload && info.writePaths.length > 0) {
 			for (const wp of info.writePaths) this.recordFileMutation(wp);
+		}
+
+		// Mutating shell commands advance workspace provenance too (git checkout, sed -i, rm, ...).
+		if (
+			!isErrorPayload &&
+			(input.toolName === "bash" || input.toolName === "powershell") &&
+			typeof input.input?.command === "string"
+		) {
+			this.recordShellMutation(input.input.command);
 		}
 
 		let readPaths = info.readPaths;
@@ -1074,12 +1244,33 @@ export class VirtualPagingEngine {
 			// continue in-memory if disk write fails
 		}
 
-		const estimatedTokens = estimateTextTokens(rawText);
-		const handle = formatPagedOutHandle(refId, input.toolName, summaryTarget, lines, bytes);
+		// Cold-image paging: archive the first image snapshot so the whole multimodal
+		// toolResult becomes foldable; read_ref pages the image back losslessly.
+		let imageArchive: RefRecord["image"] | undefined;
+		if (!isErrorPayload && imageInfo.count > 0 && imageInfo.first) {
+			const img = imageInfo.first;
+			try {
+				mkdirSync(this.refsDir, { recursive: true });
+				if (typeof img.data === "string" && img.data.length > 0) {
+					const ext = (img.mimeType ?? "image/png").split("/")[1]?.split("+")[0] ?? "png";
+					const imgPath = join(this.refsDir, `${refId}.img.${ext}`);
+					writeFileSync(imgPath, Buffer.from(img.data, "base64"));
+					imageArchive = { path: imgPath, mimeType: img.mimeType ?? "image/png", count: imageInfo.count };
+				} else if (typeof img.path === "string" && existsSync(img.path)) {
+					imageArchive = { path: img.path, mimeType: img.mimeType ?? "image/png", count: imageInfo.count };
+				}
+			} catch {
+				// archive failed -> keep multimodal result resident (non-foldable)
+			}
+		}
+
+		const estimatedTokens =
+			estimateTextTokens(rawText) + (imageArchive ? IMAGE_ESTIMATED_TOKENS * imageInfo.count : 0);
+		const handle = formatPagedOutHandle(refId, input.toolName, summaryTarget, lines, bytes, undefined, imageArchive?.count);
 		const handleTokens = estimateTextTokens(handle);
 		const foldable =
 			!isErrorPayload &&
-			!hasNonText &&
+			(!hasNonText || imageArchive != null) &&
 			estimatedTokens >= this.config.minFoldableTokens &&
 			estimatedTokens > handleTokens;
 
@@ -1101,6 +1292,7 @@ export class VirtualPagingEngine {
 			seq,
 			epoch: this.workspaceEpoch,
 			...(readPaths.length > 0 ? { readPaths } : {}),
+			...(imageArchive ? { image: imageArchive } : {}),
 		};
 
 		this.refs[refId] = record;
@@ -1179,8 +1371,7 @@ export class VirtualPagingEngine {
 		const scanLimit = Math.max(hotStartIdx, supersededHotStartIdx);
 
 		const candidates: ColdCandidate[] = [];
-		let coldTokensB = 0;
-		let earliestIdx = -1;
+		const earlyBand: ColdCandidate[] = [];
 
 		for (let i = 0; i < scanLimit; i++) {
 			const msg = messages[i]!;
@@ -1202,17 +1393,41 @@ export class VirtualPagingEngine {
 			const savingsTokens = Math.max(0, curTok - handleTok);
 			if (savingsTokens <= 0) continue;
 
-			candidates.push({ index: i, toolCallId: msg.toolCallId, ref, savingsTokens, retainedAfterTokens: 0 });
-			coldTokensB += savingsTokens;
-			if (earliestIdx < 0) earliestIdx = i;
+			const cand: ColdCandidate = { index: i, toolCallId: msg.toolCallId, ref, savingsTokens, retainedAfterTokens: 0 };
+			// Superseded refs inside the normal hot window (early-exit band) only join a sweep
+			// when piggybacking on regular cold candidates or when their combined savings clear
+			// 2x the adaptive min-batch floor — prevents end-of-session solo micro-flushes.
+			if (ref.superseded && i >= hotStartIdx) earlyBand.push(cand);
+			else candidates.push(cand);
+		}
+
+		const earlySavings = earlyBand.reduce((s, c) => s + c.savingsTokens, 0);
+		const bandMinBatch = computeAdaptiveMinBatchTokens(runtime.contextWindow, this.config.minBatchTokens);
+		if (earlyBand.length > 0 && (candidates.length > 0 || earlySavings >= 2 * bandMinBatch)) {
+			candidates.push(...earlyBand);
+			candidates.sort((a, b) => a.index - b.index);
+		}
+		let coldTokensB = 0;
+		let earliestIdx = -1;
+		for (const c of candidates) {
+			coldTokensB += c.savingsTokens;
+			if (earliestIdx < 0) earliestIdx = c.index;
 		}
 
 		let suffixTokensS = 0;
 		if (earliestIdx >= 0) {
 			if (runtime.headSnapshotCache) {
-				// Head-snapshot implicit caches (Gemini): any mutation behind head recomputes the entire remaining prompt.
-				suffixTokensS = Math.max(0, totalTokens - coldTokensB);
-				for (const c of candidates) c.retainedAfterTokens = suffixTokensS;
+				// Head-snapshot implicit caches (Gemini): any mutation behind head recomputes the
+				// entire dynamic prefix. A sweep starting at candidate j removes only savings[j..n-1],
+				// so its rewrite cost is totalTokens - sum(savings[j..n-1]); partial suffixes are
+				// never cheaper than the full sweep and must not be priced as if they were.
+				let coldFromJ = 0;
+				for (let j = candidates.length - 1; j >= 0; j--) {
+					const c = candidates[j]!;
+					coldFromJ += c.savingsTokens;
+					c.retainedAfterTokens = Math.max(0, totalTokens - coldFromJ);
+				}
+				suffixTokensS = candidates[0]!.retainedAfterTokens;
 			} else {
 				// LCP caches (Qwen, Claude, OpenAI): compute exact retained suffix A_t(c_j) from each candidate onward.
 				const suffixRawFrom = new Array<number>(messages.length + 1).fill(0);
@@ -1463,6 +1678,19 @@ export class VirtualPagingEngine {
 		const e = Math.min(total, Math.floor(endLine ?? Math.min(total, s + 249)));
 		const body = allLines.slice(s - 1, e).join("\n");
 
+		let imageBlock: PageInResult["imageBlock"];
+		if (ref.image && existsSync(ref.image.path)) {
+			try {
+				imageBlock = {
+					type: "image",
+					data: readFileSync(ref.image.path).toString("base64"),
+					mimeType: ref.image.mimeType,
+				};
+			} catch {
+				// text-only fallback
+			}
+		}
+
 		// Cache-safe fault pinning: NEVER remove ref.toolCallId from foldedMap.
 		this.pinnedArtifacts.add(ref.artifactKey);
 		const faultRecorded = Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId);
@@ -1478,6 +1706,7 @@ export class VirtualPagingEngine {
 			pinned: true,
 			faultRecorded,
 			artifactKey: ref.artifactKey,
+			...(imageBlock ? { imageBlock } : {}),
 		};
 	}
 }

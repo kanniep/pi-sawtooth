@@ -5,6 +5,7 @@
  * This is what makes cost-per-SOLVED-task the right primary metric under divergence.
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -26,15 +27,48 @@ export interface TaskAuditResult {
 	standingRulesTotal: number;
 }
 
+/** Recurring-detail probe: a fine-grained invariant re-checked across milestones. */
+export interface ProbeDef {
+	id: string;
+	check(dir: string): { success: boolean; detail: string };
+}
+
 export interface TaskDef {
 	id: string;
 	scenario: string;
 	long: boolean;
 	prompt: string;
 	milestones?: MilestoneDef[];
+	probes?: ProbeDef[];
 	setup(dir: string): void;
 	check(dir: string): { success: boolean; detail: string };
 	audit?(dir: string): TaskAuditResult;
+}
+
+/** Stable content hash of a task's prompt + setup/check/milestone/probe sources (telemetry provenance). */
+export function computeTaskHash(task: TaskDef): string {
+	const h = createHash("sha256");
+	h.update(task.id + "\n" + task.scenario + "\n" + task.prompt + "\n");
+	h.update(task.setup.toString() + "\n" + task.check.toString() + "\n");
+	if (task.milestones) for (const m of task.milestones) h.update(m.id + "\n" + m.prompt + "\n" + m.check.toString() + "\n");
+	if (task.probes) for (const p of task.probes) h.update(p.id + "\n" + p.check.toString() + "\n");
+	return h.digest("hex").slice(0, 16);
+}
+
+/** Grade recurring-detail probes against a materialized task dir (pure, offline). */
+export function gradeProbes(dir: string, probes: readonly ProbeDef[]): { passed: number; total: number; failures: string[] } {
+	let passed = 0;
+	const failures: string[] = [];
+	for (const p of probes) {
+		try {
+			const r = p.check(dir);
+			if (r.success) passed++;
+			else failures.push(p.id + ": " + r.detail);
+		} catch (e) {
+			failures.push(p.id + ": " + ((e as Error).message || "crash"));
+		}
+	}
+	return { passed, total: probes.length, failures };
 }
 
 export function grade(dir: string, script: string): { success: boolean; detail: string } {
