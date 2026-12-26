@@ -1,0 +1,270 @@
+/**
+ * Self-induced compaction livelock governor (arXiv:2612.29384).
+ *
+ * Tracks genuine task progress across compaction epochs via two deterministic signals:
+ *   1. Unseen tool-output payload hashes (normalized read-like observations), or
+ *   2. Unseen successful mutating actions ((tool, canonicalArgs) for edit/write/mutating shell).
+ *
+ * If two consecutive compaction epochs occur with zero unseen outputs and zero new
+ * mutating writes:
+ *   - Stage 1 (epoch 2): temporarily expands the soft compaction budget above the
+ *     stalled working-set footprint (capped at 60% of context window) for 12 turns.
+ *   - Stage 2 (epoch >= 3): activates the loop breaker (4-turn tool-call gate grace,
+ *     explicit [m] LIVELOCK WARNING, and compact footer LL! badge) until the agent
+ *     makes a new mutating write or the user sends a new prompt.
+ *
+ * Zero dependencies, $0 LLM spend, 0% prefix-cache mutation.
+ */
+
+import { createHash } from "node:crypto";
+
+export interface CompactionEpochInput {
+	turn: number;
+	tokensBefore: number;
+	softBudgetTokens: number;
+	contextWindow: number;
+}
+
+export interface CompactionEpochDecision {
+	stage: "healthy" | "relief" | "breaker";
+	progressed: boolean;
+	consecutiveStalledEpochs: number;
+	budgetReliefTokens: number;
+	reliefUntilTurn: number | null;
+	breakerGraceUntilTurn: number | null;
+	note?: string;
+}
+
+const MAX_TRACKED_HASHES = 4_096;
+const RELIEF_DURATION_TURNS = 12;
+const BREAKER_GRACE_TURNS = 4;
+
+const VOLATILE_LINE_RE = /^(?:\[m\]|\[Ref #obs_|\[Paged out #obs_|\[EPR receipt |\[Condensed |\[sawtooth)/;
+
+const READ_ONLY_CMD_RE =
+	/^(?:rg|ripgrep|grep|egrep|fgrep|fd|find|ls|ll|la|dir|cat|head|tail|less|more|wc|pwd|echo|printf|stat|file|which|whereis|type|env|printenv|uname|whoami|id|date|uptime|du|df|tree|realpath|readlink|basename|dirname|jq|awk|sed\s+-n)\b/i;
+
+const READ_ONLY_GIT_RE =
+	/^git\s+(?:status|log|diff|show|rev-parse|branch(?:\s+-[alrv]+)?|tag(?:\s+-l)?|ls-files|ls-tree|describe|blame|shortlog|remote\s+-v)\b/i;
+
+const MUTATION_OP_RE =
+	/(?:^|[^0-9])(?:>>?|\|\s*tee\b)|&&\s*(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|git\s+(?:add|commit|checkout|switch|reset|revert|merge|rebase|cherry-pick|apply|stash|push|pull))|\bsed\s+-i\b|\bperl\s+-[a-z]*i\b|\b(?:rm|mv|cp|mkdir|rmdir|touch|truncate|dd|patch|install)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:install|add|remove|uninstall|update|run|test|build)\b|\b(?:cargo|go|pytest|vitest|jest|tsc|make|cmake|ninja|docker)\b/i;
+
+function shortHash(text: string): string {
+	return createHash("sha256").update(text).digest("hex").slice(0, 12);
+}
+
+function stableJson(value: unknown): string {
+	if (value === null || typeof value !== "object") return JSON.stringify(value);
+	if (Array.isArray(value)) return "[" + value.map((v) => stableJson(v)).join(",") + "]";
+	const obj = value as Record<string, unknown>;
+	const keys = Object.keys(obj).sort();
+	return "{" + keys.map((k) => JSON.stringify(k) + ":" + stableJson(obj[k])).join(",") + "}";
+}
+
+function addBounded(set: Set<string>, value: string): boolean {
+	if (set.has(value)) return false;
+	if (set.size >= MAX_TRACKED_HASHES) {
+		const oldest = set.values().next().value;
+		if (oldest !== undefined) set.delete(oldest);
+	}
+	set.add(value);
+	return true;
+}
+
+/**
+ * Heuristic classifier separating read-only inspection shell commands from state-mutating
+ * or verification-executing commands (edits, builds, test runs, git mutations).
+ */
+export function isMutatingShellCommand(command: string): boolean {
+	const trimmed = command.trim();
+	if (!trimmed) return false;
+	if (MUTATION_OP_RE.test(trimmed)) return true;
+	const firstSegment = trimmed.split(/\|\||&&|;|\|/)[0]?.trim() ?? trimmed;
+	if (READ_ONLY_GIT_RE.test(firstSegment)) return false;
+	if (READ_ONLY_CMD_RE.test(firstSegment)) return false;
+	return true;
+}
+
+export function normalizePayloadForHash(rawText: string): string {
+	if (!rawText) return "";
+	const kept: string[] = [];
+	for (const line of rawText.split("\n")) {
+		const t = line.trim();
+		if (!t || VOLATILE_LINE_RE.test(t)) continue;
+		kept.push(t);
+		if (kept.length >= 200) break;
+	}
+	return kept.join("\n").slice(0, 8_192);
+}
+
+export class LivelockProgressMonitor {
+	private seenOutputHashes = new Set<string>();
+	private seenWriteSignatures = new Set<string>();
+	private initialized = false;
+	private epochHasNewRead = false;
+	private epochHasNewWrite = false;
+	private consecutiveStalledEpochs = 0;
+	private peakStalledTokens = 0;
+	private budgetReliefTokens = 0;
+	private reliefUntilTurn: number | null = null;
+	private breakerGraceUntilTurn: number | null = null;
+	private livelockBreakerActive = false;
+
+	public reset(): void {
+		this.seenOutputHashes.clear();
+		this.seenWriteSignatures.clear();
+		this.initialized = false;
+		this.epochHasNewRead = false;
+		this.epochHasNewWrite = false;
+		this.consecutiveStalledEpochs = 0;
+		this.peakStalledTokens = 0;
+		this.budgetReliefTokens = 0;
+		this.reliefUntilTurn = null;
+		this.breakerGraceUntilTurn = null;
+		this.livelockBreakerActive = false;
+	}
+
+	/** Clear active loop-breaker state when the user intervenes with a new prompt. */
+	public recordUserPrompt(): void {
+		this.livelockBreakerActive = false;
+		this.consecutiveStalledEpochs = 0;
+	}
+
+	/** Record a tool output payload; returns true if it carried unseen content. */
+	public recordReadLikeOutput(toolName: string, rawText: string): boolean {
+		const t = toolName.trim().toLowerCase();
+		if (t === "compact_context") return false;
+		const norm = normalizePayloadForHash(rawText);
+		if (!norm) return false;
+		const hash = shortHash(`${t}:${norm}`);
+		const isNew = addBounded(this.seenOutputHashes, hash);
+		if (isNew) {
+			this.epochHasNewRead = true;
+		}
+		return isNew;
+	}
+
+	/** Record a mutating action (edit, write, or mutating shell command); returns true if unseen. */
+	public recordWriteLikeAction(
+		toolName: string,
+		input: Record<string, unknown> | undefined,
+		isError = false,
+	): boolean {
+		if (isError) return false;
+		const t = toolName.trim().toLowerCase();
+		if (t !== "edit" && t !== "write" && t !== "bash" && t !== "powershell") return false;
+		if ((t === "bash" || t === "powershell") && typeof input?.command === "string") {
+			if (!isMutatingShellCommand(input.command)) return false;
+		}
+		const sig = shortHash(`${t}:${stableJson(input ?? {})}`);
+		const isNew = addBounded(this.seenWriteSignatures, sig);
+		if (isNew) {
+			this.epochHasNewWrite = true;
+			this.consecutiveStalledEpochs = 0;
+			this.livelockBreakerActive = false;
+		}
+		return isNew;
+	}
+
+	/** Evaluate progress at a compaction epoch boundary (fold, emergency sweep, or session_compact). */
+	public onCompactionEpoch(input: CompactionEpochInput): CompactionEpochDecision {
+		const progressed = this.epochHasNewRead || this.epochHasNewWrite;
+		this.epochHasNewRead = false;
+		this.epochHasNewWrite = false;
+
+		if (!this.initialized) {
+			this.initialized = true;
+			return {
+				stage: "healthy",
+				progressed: true,
+				consecutiveStalledEpochs: 0,
+				budgetReliefTokens: this.getActiveBudgetRelief(input.turn),
+				reliefUntilTurn: this.reliefUntilTurn,
+				breakerGraceUntilTurn: this.breakerGraceUntilTurn,
+			};
+		}
+
+		if (progressed) {
+			this.consecutiveStalledEpochs = 0;
+			this.livelockBreakerActive = false;
+			return {
+				stage: "healthy",
+				progressed: true,
+				consecutiveStalledEpochs: 0,
+				budgetReliefTokens: this.getActiveBudgetRelief(input.turn),
+				reliefUntilTurn: this.reliefUntilTurn,
+				breakerGraceUntilTurn: this.breakerGraceUntilTurn,
+			};
+		}
+
+		this.consecutiveStalledEpochs += 1;
+		this.peakStalledTokens = Math.max(this.peakStalledTokens, Math.max(0, input.tokensBefore));
+
+		if (this.consecutiveStalledEpochs === 1) {
+			return {
+				stage: "healthy",
+				progressed: false,
+				consecutiveStalledEpochs: 1,
+				budgetReliefTokens: this.getActiveBudgetRelief(input.turn),
+				reliefUntilTurn: this.reliefUntilTurn,
+				breakerGraceUntilTurn: this.breakerGraceUntilTurn,
+			};
+		}
+
+		const cap = input.contextWindow > 0 ? Math.round(input.contextWindow * 0.60) : Math.max(input.softBudgetTokens + 48_000, Math.round(this.peakStalledTokens * 1.25));
+		const desired = Math.max(Math.round(this.peakStalledTokens * 1.25), input.softBudgetTokens + 48_000);
+		this.budgetReliefTokens = Math.max(input.softBudgetTokens, Math.min(cap, desired));
+		this.reliefUntilTurn = input.turn + RELIEF_DURATION_TURNS;
+
+		if (this.consecutiveStalledEpochs === 2) {
+			return {
+				stage: "relief",
+				progressed: false,
+				consecutiveStalledEpochs: 2,
+				budgetReliefTokens: this.budgetReliefTokens,
+				reliefUntilTurn: this.reliefUntilTurn,
+				breakerGraceUntilTurn: this.breakerGraceUntilTurn,
+				note: `[m] livelock guard: 2 zero-progress folds detected; temporarily raising soft budget to ${Math.round(this.budgetReliefTokens / 1000)}k for ${RELIEF_DURATION_TURNS}t so active working set fits`,
+			};
+		}
+
+		this.livelockBreakerActive = true;
+		this.breakerGraceUntilTurn = input.turn + BREAKER_GRACE_TURNS;
+		return {
+			stage: "breaker",
+			progressed: false,
+			consecutiveStalledEpochs: this.consecutiveStalledEpochs,
+			budgetReliefTokens: this.budgetReliefTokens,
+			reliefUntilTurn: this.reliefUntilTurn,
+			breakerGraceUntilTurn: this.breakerGraceUntilTurn,
+			note: `[m] LIVELOCK WARNING: ${this.consecutiveStalledEpochs} zero-progress compaction epochs; gate paused for ${BREAKER_GRACE_TURNS}t (budget ${Math.round(this.budgetReliefTokens / 1000)}k) — make a concrete write/test or change strategy instead of re-reading and re-folding`,
+		};
+	}
+
+	public getActiveBudgetRelief(currentTurn: number): number {
+		if (this.reliefUntilTurn === null || currentTurn > this.reliefUntilTurn) return 0;
+		return this.budgetReliefTokens;
+	}
+
+	public isBreakerGraceActive(currentTurn: number): boolean {
+		return this.breakerGraceUntilTurn !== null && currentTurn <= this.breakerGraceUntilTurn;
+	}
+
+	public isLivelockWarningActive(): boolean {
+		return this.livelockBreakerActive;
+	}
+
+	public getState() {
+		return {
+			initialized: this.initialized,
+			consecutiveStalledEpochs: this.consecutiveStalledEpochs,
+			budgetReliefTokens: this.budgetReliefTokens,
+			reliefUntilTurn: this.reliefUntilTurn,
+			breakerGraceUntilTurn: this.breakerGraceUntilTurn,
+			livelockBreakerActive: this.livelockBreakerActive,
+			seenOutputs: this.seenOutputHashes.size,
+			seenWrites: this.seenWriteSignatures.size,
+		};
+	}
+}

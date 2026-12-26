@@ -257,8 +257,32 @@ compact_context({
 
 ### 5.3 CLI Evaluation & Replay Suite
 
-- `npm run check` — `tsc --noEmit` + 69 unit/integration tests (`test/{extension,transcript,v2-native,sim,ab,bench,report}.test.ts`).
+- `npm run check` — `tsc --noEmit` + 145 unit, integration, and 6,000-step randomized state-machine tests (`test/*.test.ts`).
+- `npm run bench:hotpath` — Per-turn CPU and checkpoint I/O microbenchmark across 50/200/300-turn sessions.
+- `npm run measure:offline` — Deterministic LazySweep + DP OPT replay against `test/fixtures/hindcast-real-v3.jsonl` and synthetic streams (`$0` API spend).
+- `npm run bench:holdout` — Shipped-code chronological Dev/Holdout counterfactual replay across local Pi sessions (`$0` API spend).
 - `npm run report [-- --json]` — Cross-session KPI aggregator with decontaminated meter parsing (assistant echo filtering + monotonic turn validation).
 - `npm run bench [-- --head-snapshot] [sessionPrefix]` — Counterfactual replay benchmark comparing `full`, `actual`, `planner`, `eager`, `immediate`, and `threshold` policies with auto-calibrated system/tool token overhead.
 - `npm run sim [-- --fast]` — Closed-loop prefix-cache digital twin (`KvPrefixCacheSimulator` supporting both 128-token LCP chaining and Gemini `headSnapshotCache`, spontaneous routing evictions, explicit `1.25×` `cacheWrite`, >200k tiered-pricing cliffs, and real-invoice hindcast validation).
-- `npm run ab` / `npm run ab:analyze -- --in <results.jsonl> [--baseline <arm>]` — Randomized paired-block live A/B runner (single-prompt JSON mode + persistent multi-milestone `--mode rpc`) and cluster-bootstrap + exact sign-flip statistical analyzer.
+- `npm run ab` / `npm run ab:analyze -- --in <results.jsonl> [--baseline <arm>]` — Randomized paired-block live A/B runner (fail-closed without `--allow-live-spend`) and statistical analyzer (paired-*t* / cluster-bootstrap CIs, exact sign-flip `p`, Holm correction, unbiased `pass@k`/`pass^k`, MDE, and `analyzeSha256` pinning).
+
+---
+
+## 6. v5.0 & v5.1 Architecture (Fast Path, Continuity, Edit-Aware Coherence & Livelock Governor)
+
+### 6.1 Per-Turn Fast Path & Two-Tier Cross-Session Continuity (`v5.0`)
+- **Content-verified `WeakMap` memoization (`extensions/v4-paging.ts`):** `estimateMessageTokens` and `getMessageFingerprint` cache per-object results keyed by content reference/length/sample so steady-state turns avoid re-stringifying unchanged prefix messages.
+- **3-tier `NativeSessionBridge.syncFromSession` (`extensions/session-bridge.ts`):** `O(1)` no-op when leaf/head unchanged, `O(Δ)` tail append on normal growth, and `O(N)` rebuild only after branch switch or rewrite; cuts per-turn CPU by **17.9×–25.4×** and checkpoint writes by **−99.2%** (`0.328 ms/turn` at 200 turns).
+- **Zero-startup-bloat continuity (`extensions/project-ledger.ts`):** Local BM25 session shards (`ProjectRecordStore`) and a repo-verified `LEDGER.md` (verbatim `MUST` check + live SHA-256/`#symbol` staleness verification) add **0 tokens** to the startup prompt and are paged in only via `read_ref`.
+- **Emergency overflow guard & U-curve reset advisor:** `forceEmergencySweep` protects `>=92%` context fill; cooldown-gated `[m]` reset tips surface multi-fold depth, repeated failures, or topic shifts (and clear automatically after a clean fold below budget).
+
+### 6.2 Edit-Aware Context Coherence & Fault Isolation (`v5.1`)
+- **Canonical repo-relative keys & read/write separation (`extensions/v4-paging.ts`):** `normalizeRepoPath` maps relative, `./`, and absolute workspace paths to one canonical key; `read` uses `file:<normPath>` while `edit`/`write` use `write:<tool>:<normPath>:<id>` so file mutations never collide with read keys or trigger false page faults.
+- **Full command/search hashing & workspace epochs:** `cmd:<sha256_12>` and `search:<tool>:<sha256_12>` eliminate 64-char prefix collisions across multiline shell scripts. Every file edit advances `workspaceEpoch` and clears prior-epoch `cmd:`/`search:` pins so post-edit build/test reruns never pin stale logs.
+- **Nested `codemode` provenance & prefix-cache-monotonic supersession:** Child `read`/`edit`/`write` calls inside `codemode` attach `readPaths` to the outer record. When every path in `readPaths` is mutated after `ref.seq` (or a fresher identical non-error full read/command arrives), the older unfolded ref is marked `superseded` without mutating `foldedMap` or historical prefix messages. Superseded refs exit the 8-turn hot hold after `supersededHotTurns = 2` turns for `LazySweep` and are prioritized in `planSurgicalCuration`.
+- **Verified impact (100-session Sealed Holdout, `v5.1` vs `c9990bf`):** false faults **−86.6% to −93.5%**, permanent pins **−91.2% to −97.6%**, billed eq **−0.92% to −1.03%** on Claude/OpenAI/Qwen (`p <= 2.1e-3`), **−0.16%** on Gemini (`p = 0.021`), **−0.06%** on DeepSeek; 27-session dev split **−4.69% to −5.05%** on Claude/OpenAI/Qwen.
+
+### 6.3 Compaction Livelock Governor & Runtime Calibration (`v5.1`)
+- **`LivelockProgressMonitor` (`extensions/livelock.ts`, `arXiv:2612.29384`):** Tracks unseen normalized output hashes and unseen mutating `(tool, args)` signatures across fold epochs. Two stalled epochs trigger Stage-1 temporary working-set relief (`12` turns); `>=3` stalled epochs activate the Stage-2 loop breaker (`4` grace turns + `LL!` footer badge). Resets immediately on new mutating writes or user turns.
+- **Irreducible working-set floor:** `computeEffectiveBudget` clamps `softBudgetTokens` above `pinnedResidentTokens + landingTokens + 20k` (capped at 55% of window) so pinned working sets cannot starve below budget.
+- **Live cache-write surcharge detection & fold audit:** Observing `assistant.usage.cacheWrite > 0` promotes `hasBilledCacheWrite` from implicit `1.0×` to billed `cost.cacheWrite / cost.input` automatically; `findUnverifiedSummaryPaths` flags summary file paths absent from the archived span's Folio L2 manifest.

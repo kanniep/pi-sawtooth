@@ -157,7 +157,7 @@ Use this stack for all evaluation. Live A/B spend is frozen; only re-enable it w
 
 ### 5.2 Concrete bugs & methodological gaps in `scripts/ab` (in priority order)
 0. **Three statistical bugs in `scripts/ab/analyze.ts` — Resolved:** `analyze.ts` now returns `null` for `costPerSolvedUsd` at `0` solves, runs paired ratio inference on `$/solved`, uses paired Student-*t* CIs at `N < 15` (cluster bootstrap at `N ≥ 15`), separates `zeroRegression` from Newcombe/Tango `formalNonInferior`, applies Holm-Bonferroni (`pHolm`), and reports unbiased `pass@k`, `pass^k`, and `mde80Pct`.
-1. **Pre-registration artifacts (`scripts/ab/prereg/`) — Partially resolved:** `TEMPLATE.md` and v3/v3.1/v4 preregs exist; still add **SHA-256 hash of `analyze.ts`** pre-run (`2612.28038` App. E).
+1. **Pre-registration artifacts (`scripts/ab/prereg/`) — Resolved:** `TEMPLATE.md` includes the pre-run **SHA-256 hash of `scripts/ab/analyze.ts`** (`2612.28038` App. E), and `analyze.ts` emits `analyzeSha256` in every `AnalysisReport` and formatted summary.
 2. **Offline DP hindsight-optimum (`OPT`) & cause-labelled cache replay — Resolved (`v4.3`):** `scripts/metrics.ts` implements `computeHindsightOptimalFullSweepDP`, `computeFramesCacheAttribution` (`rewriteSpendSharePct`, infinite-cache rewrite-vs-eviction oracle, quadratic prefill/decode proxies), and `auditSummaryIdentifierHallucinations`; wired into `scripts/report.ts` (`rewriteSpendSharePct`) and `scripts/replay-lazysweep.ts`; covered by `test/metrics.test.ts`.
 3. **Pseudoreplication risk.** Report milestones/330 as clustered within sessions; primary inference stays session/block level; use hierarchical/cluster bootstrap for milestone/charter/probe rates.
 4. **Single task family / no held-out final set.** Add at least one held-out task family + held-out provider/window for frozen-candidate evaluation; split acceptance vs final like SoL-Pi.
@@ -177,7 +177,7 @@ Use this stack for all evaluation. Live A/B spend is frozen; only re-enable it w
 ## 6. Upgrade plan for `scripts/ab` (concrete)
 
 ### P0 — statistical validity + pre-registration
-- `scripts/ab/prereg/TEMPLATE.md` and v3/v3.1/v4 preregs exist; add SHA-256 hash of `analyze.ts` to each prereg before any future authorized run.
+- `scripts/ab/prereg/TEMPLATE.md` pins the SHA-256 of `scripts/ab/analyze.ts` (and `analyze.ts` emits `analyzeSha256` on every report) for any future authorized run.
 - `analyze.ts` now implements `null` `$/solved` at 0 solves, paired ratio inference, paired Student-*t* CIs for `N < 15` (cluster bootstrap for `N ≥ 15`), Tango/Newcombe paired score lower bound + small-N zero-regression flag, Holm correction, unbiased `pass@k`/`pass^k`, and MDE (see §5.2 item 0).
 - Immutable trace fixture pinned (`test/fixtures/hindcast-real-v3.jsonl`); CI independent of local sessions (see §5.2 item 10).
 

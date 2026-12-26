@@ -8,6 +8,7 @@ Follows PREP-Eval v1.0 & `MEASUREMENT.md` §3.4. Committed **before** live API s
 
 ## 2. Frozen Artifacts & Configuration
 - **Candidate git SHA:** `<sha>`
+- **Analyzer SHA-256 (`scripts/ab/analyze.ts`):** `<sha256>`
 - **Baseline / shipped reference:** `<arm / git sha>`
 - **Model & thinking snapshot:** `<model>` (`--thinking <level>`)
 - **Tasks:** `<task-id(s)>`

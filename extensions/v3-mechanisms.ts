@@ -250,7 +250,7 @@ export function extractFolioL2Manifest(
 			if (filesSet.size >= 16) break;
 		}
 
-		// 2. Shell/test commands from tool calls
+		// 2. Shell/test commands and file paths from direct tool calls & nested codemode details.calls
 		if (e.message.role === "assistant" && Array.isArray(e.message.content)) {
 			for (const b of e.message.content) {
 				if (b && typeof b === "object" && (b as { type?: string }).type === "toolCall") {
@@ -262,6 +262,30 @@ export function extractFolioL2Manifest(
 						const p = tc.arguments.path.replace(/^\.\//, "");
 						if (p.length >= 2 && p.length <= 96 && filesSet.size < 16) filesSet.add(p);
 					}
+				}
+			}
+		} else if (e.message.role === "toolResult") {
+			const recAny = e.message as unknown as { details?: { calls?: Array<{ name?: string; args?: unknown; arguments?: unknown }> }; nestedCalls?: Array<{ name?: string; args?: unknown; arguments?: unknown }> };
+			const nested = Array.isArray(recAny.details?.calls)
+				? recAny.details!.calls!
+				: Array.isArray(recAny.nestedCalls)
+					? recAny.nestedCalls!
+					: [];
+			for (const c of nested) {
+				let cArgs: Record<string, unknown> = {};
+				const rawArgs = c.args ?? c.arguments;
+				if (typeof rawArgs === "string") {
+					try { cArgs = JSON.parse(rawArgs) as Record<string, unknown>; } catch { cArgs = {}; }
+				} else if (rawArgs && typeof rawArgs === "object") {
+					cArgs = rawArgs as Record<string, unknown>;
+				}
+				const cn = (c.name ?? "").toLowerCase();
+				if ((cn === "read" || cn === "edit" || cn === "write") && typeof (cArgs.path ?? cArgs.file_path) === "string") {
+					const p = String(cArgs.path ?? cArgs.file_path).replace(/^\.\//, "");
+					if (p.length >= 2 && p.length <= 96 && filesSet.size < 16) filesSet.add(p);
+				} else if (cn === "bash" && typeof cArgs.command === "string") {
+					const cmd = cArgs.command.trim().split("\n")[0]!.slice(0, 72);
+					if (cmd.length > 0 && cmdsSet.size < 4) cmdsSet.add(cmd);
 				}
 			}
 		}
@@ -324,6 +348,47 @@ export function enrichSummaryWithFolioL2(
 
 	if (additions.length === 0) return summary;
 	return summary.trimEnd() + "\n" + additions.join("\n");
+}
+
+/**
+ * Deterministic fold-time hallucinated-path guard (Sokolov arXiv:2612.22551):
+ * returns repo-like file paths mentioned in a model-authored summary that do not appear
+ * anywhere in the archived #start..#end raw entries (including nested codemode details.calls).
+ */
+export function findUnverifiedSummaryPaths(
+	summary: string | undefined,
+	entries: readonly ActiveEntry[],
+	range: [number, number],
+): string[] {
+	if (!summary || !summary.trim() || range[1] <= range[0]) return [];
+	const [startId, endId] = range;
+	const sourceChunks: string[] = [];
+	for (const e of entries) {
+		if (e.id < startId || e.id > endId) continue;
+		sourceChunks.push(rawEntryText(e));
+		if (e.message.role === "toolResult") {
+			const recAny = e.message as unknown as { details?: { calls?: unknown }; nestedCalls?: unknown };
+			if (recAny.details?.calls) sourceChunks.push(JSON.stringify(recAny.details.calls));
+			if (recAny.nestedCalls) sourceChunks.push(JSON.stringify(recAny.nestedCalls));
+		}
+	}
+	const sourceLower = sourceChunks.join("\n").toLowerCase();
+	if (!sourceLower) return [];
+	const unverified: string[] = [];
+	const seen = new Set<string>();
+	FILE_PATH_RE.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = FILE_PATH_RE.exec(summary)) !== null) {
+		const norm = m[1]!.replace(/^\.\//, "");
+		const lower = norm.toLowerCase();
+		if (seen.has(lower)) continue;
+		seen.add(lower);
+		if (!sourceLower.includes(lower)) {
+			unverified.push(norm);
+			if (unverified.length >= 5) break;
+		}
+	}
+	return unverified;
 }
 
 // ---- 3. Pre-Insertion Verified Deterministic Log Reduction (SoL-Pi EPR-lite) ---- //

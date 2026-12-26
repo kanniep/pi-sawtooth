@@ -21,7 +21,7 @@ Live paired benchmark on Gemini 4 Neon (5 blocks × 22-milestone coding sessions
 - **LCP provider pilot (Qwen4-Max):** **−52.8% cost** vs stock default (`$2.70` vs `$5.71`); stock built-in compaction dropped a standing-rule charter (2/3 rules kept) while pi-sawtooth kept 3/3.
 - **Tool-heavy workloads:** programmatic paging alone cuts offline 120-step coding cost by **−28% to −56%** depending on provider.
 
-*Live multi-block table is the v2 baseline; v4.3 adds a further **−3.0% to −5.2%** savings vs v4.2 across 47 held-out real sessions on 5 provider cache regimes. v5.0 keeps token cost flat (`+0.0%` offline delta) while cutting per-turn CPU overhead by **17.9x–25.4x** and checkpoint writes by **−99.2%** vs `v4.4`+hygiene (`f251641`).*
+*Live multi-block table is the v2 baseline; v4.3 adds a further **−3.0% to −5.2%** savings vs v4.2 across 47 held-out real sessions on 5 provider cache regimes. v5.0 keeps token cost flat (`+0.0%` offline delta) while cutting per-turn CPU overhead by **17.9x–25.4x** and checkpoint writes by **−99.2%** vs `v4.4`+hygiene (`f251641`). v5.1 cuts false page faults by **−86.6% to −93.5%** and permanent pins by **−91.2% to −97.6%** across 100 held-out real sessions (`−0.92% to −1.03%` billed eq on Claude/OpenAI/Qwen, `p <= 2.1e-3`; `−4.69% to −5.05%` on the 27-session dev split) with **0 extra hotpath latency** (`0.328 ms/turn` at 200 turns).*
 
 ---
 
@@ -53,7 +53,9 @@ Standard compaction on long sessions usually falls into one of three traps:
 - **Local image snapshots** — `{"type":"image","path":"..."}` inputs are pinned to session-local snapshots across rewrites, resumes, and reverts; raw JSONL stays free of base64 payloads.
 - **Per-turn fast path (`v5.0`)** — content-verified `WeakMap` message token/fingerprint cache, 3-tier `O(1) / O(Δ) / O(N)` `syncFromSession`, turn-deduped/dirty-gated rent checkpoints, and a `>=92%` overflow emergency sweep.
 - **Two-tier cross-session continuity (`v5.0`)** — zero dynamic startup prompt tokens. Local BM25 session shards (`ProjectRecordStore`) and a repo-verified `LEDGER.md` (`MUST` verbatim check + live SHA-256/`#symbol` staleness verification) are pulled on demand via `read_ref` (`query`, `id:"ledger"`, `id:"handoff"`, `sessionId`) and updated via `compact_context({ledger:[...]})`.
-- **U-curve reset advisor (`v5.0`)** — emits a cooldown-gated `[m]` tip when multi-fold depth, repeated failed commands, or topic shifts indicate a fresh session is cleaner.
+- **Edit-aware provenance & supersession (`v5.1`)** — canonical repo-relative path keys, separated read/write namespaces, full `cmd:`/`search:` SHA-256 keying, workspace-epoch fault isolation, and nested `codemode` child-call provenance eliminate 90%+ false page faults and let superseded snapshots exit the hot window after 2 turns without ever breaking prefix-cache monotonicity.
+- **Compaction livelock governor (`v5.1`)** — tracks unseen tool-output hashes and mutating writes across fold epochs (`arXiv:2612.29384`); applies Stage-1 temporary working-set relief on epoch 2 and a Stage-2 loop-breaker warning (`LL!`) on epoch `>= 3`, plus live `usage.cacheWrite > 0` surcharge detection and deterministic unverified-path fold warnings.
+- **U-curve reset advisor (`v5.0`)** — emits a cooldown-gated `[m]` tip when multi-fold depth, repeated failed commands, or topic shifts indicate a fresh session is cleaner (and clears automatically after a clean fold below budget).
 - **`[m]` budget meter** — shows context fill and suggests when to curate; includes a 3-turn grace window and a hard ceiling guard.
 
 ---
@@ -114,6 +116,7 @@ npm run sim -- --fast             # calibrated prefix-cache simulation
 - **`L4` / `L6!1`** — cached `LEDGER.md` entry count; `!<n>` (yellow) marks stale file/symbol entries.
 - **`HO`** — unread handoff baton from a prior session (clears once read via `read_ref({id:"handoff"})`).
 - **`reset?`** — U-curve reset advisor triggered (good point to run `/handoff`).
+- **`LL!`** — Stage-2 compaction livelock breaker active (stalled fold epochs without new payload/write progress).
 - **`EMG:1`** — `>=92%` overflow emergency sweep count.
 - **`⚠pending`** — a history rewrite is waiting for provider acceptance.
 
@@ -123,7 +126,7 @@ npm run sim -- --fast             # calibrated prefix-cache simulation
 
 - **[VERSIONS.md](./VERSIONS.md)** — tagged release history and test status.
 - **[TECHNICAL.md](./TECHNICAL.md)** — cache-economics equations, architecture, and benchmark tables.
-- **[PLAN.md](./PLAN.md)** — v5.0 architecture spec (fast path + two-tier cross-session continuity).
+- **[PLAN.md](./PLAN.md)** — v5.1 engineering specification and verification results.
 - **[RESEARCH.md](./RESEARCH.md)** — literature survey behind the design.
 - **[MEASUREMENT.md](./MEASUREMENT.md)** — evaluation methodology and metrics.
 - **[COMPARISON.md](./COMPARISON.md)** — comparison with `pi-vctx`.

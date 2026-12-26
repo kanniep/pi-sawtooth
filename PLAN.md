@@ -1,279 +1,164 @@
-# v5.0 Detailed Engineering Specification: Two-Tier Continuity & Per-Turn Fast Path
+# v5.1 Detailed Engineering Specification: Edit-Aware Coherence, Livelock Governor & Stateful Contracts
 
-Status: **Implementation-Ready Specification (awaiting execution go-ahead)**
-Base commit: `f251641` (`main`, post-`v4.4`; includes `messagesReadOnly` `e2132e9` + `extensions/prompt-hygiene.ts` `f251641`)
-Research basis: `RESEARCH.md` §3.9 & §5 (refs `#58–#71`)
-Verification policy: `MEASUREMENT.md` §3.9 (**$0 live API spend**; deterministic unit/integration suite + counterfactual replay + CPU/latency microbenchmarks)
+Status: **Implemented & Verified (`v5.1`)**
+Base commit: `c9990bf` (`main`, post-`v5.0` + `/handoff` git provenance & freshness)
+Research basis: `RESEARCH.md` §§3.2, 3.4, 3.7, 3.9 & §5 (refs `#72–#84`, `2026-12-25` sweep)
+Verification policy: `MEASUREMENT.md` §3.9 (**$0 live API spend**; deterministic unit/integration suite + seeded state-machine property tests + counterfactual `LazySweep` replay)
 
 ---
 
 ## 1. Executive Summary & Architectural Invariants
 
-Single endless sessions degrade along a **U-curve**: resetting on every micro-task pays `+33.5%..+129%` in cold-start cache writes and file re-exploration (`Zenodo 22759217`, `Zenodo 23489464`), while never clearing degrades solve rate (`83.7%` vs `97.0%` fresh-with-disk-state on `git-to-zig`), traps trajectories in local **idea basins** (`−39.8%` vs Fork-and-Flush `arXiv:2610.07447`), erodes mandatory constraints (`97.2%` multihop blocker deactivation, `arXiv:2608.24569v2`), and pays up to `11.8×` carrying unrelated prefix history (`Sunny Code`). Conversely, eager "auto-memory" startup injection loses to **memory OFF** in `11/12` pairings (`VibeMemBench` `arXiv:2609.23570`) due to `69.3%` form degradation.
+Late-December 2026 empirical and formal harness studies expose three concrete failure modes in long-horizon coding agents—two of which map directly onto live latent behaviors in `pi-sawtooth v5.0`:
 
-`v5.0` introduces a **Two-Tier Continuity Engine** paired with a **Per-Turn Runtime Fast Path**, governed by five hard invariants:
+1. **Edit-induced context incoherence & false-fault pinning (`Concord` `arXiv:2610.05281`, `StateTape` `arXiv:2609.36319`, `CORVUS` `arXiv:2607.22711` + 138-session Dev/Holdout ablation):**
+   - *Codebase audit finding 1 (`cmd:`/`search:` truncation & cross-epoch build pinning — 85–90% of false faults on real traces!):* `extensions/v4-paging.ts:593` keys `bash` outputs by `cmd:` + first 64 chars of line 1 (`input.command.trim().split("\n")[0].slice(0, 64)`), causing unrelated multi-line `node -e` / `docker exec` / `export PATH=...` scripts to collide, AND treats post-edit verification runs (`make build`, `tsc`, `npm test`) as page faults against pre-edit logs—permanently pinning `80k+` tokens of stale compiler logs.
+   - *Codebase audit finding 2 (`file:` read/write collision & post-edit re-read faults):* `extensions/v4-paging.ts:590` assigns `artifactKey = "file:<path>"` to `edit`/`write` as well as `read`, and misclassifies post-edit `read` verification as a page fault on pre-edit folded refs.
+   - *Codebase audit finding 3 (superseded hot-window hold):* Pre-edit `read` dumps and superseded duplicate `cmd:<fullHash>` / full `file:<path>` logs linger inside the 8-turn hot window instead of exiting after a 2-turn post-edit verification guard (`supersededHotTurns = 2`).
+2. **Self-induced compaction livelock (`arXiv:2612.29384`, tested directly on `pi`):**
+   - When an agent's active working set exceeds the compaction trigger ($W_{\text{req}} > B_{\text{trig}}$), even a cooperative scripted agent enters unbounded `read/recall → compact/fold → read/recall` cycles (**2,731 compactions & 0 writes in 180s on `pi`**). A progress monitor checking unseen tool-output hashes or new `(tool, args)` writes stopped **48/48** loops (`−86.8%..−99.8%` tokens) with **0/48** false positives.
+3. **Multi-transition state-coupling bugs (`KiroLean` `arXiv:2612.33911`, `SMASH` `arXiv:2612.38062`):**
+   - Isolated unit fixtures miss cross-module transition bugs (`context → edit → fold → model_select → handoff`). Deterministic model-based state-machine testing with counterexample seed replay catches transition-order invariant violations at implementation time.
+4. **Live-observed cache-write surcharge calibration (`RESEARCH.md` §3.7):**
+   - Providers now mix implicit `1.0×` caching and billed write tiers under the same provider family (e.g. OpenAI `12h` extended cache at `2.5×` write; Gemini 4 Hydrogen reported at `1.25×` vs Neon/Carbon at `1.0×`). Observing `assistant.usage.cacheWrite > 0` live lets `computeCacheWriteRatio` and `computeEffectiveCacheDiscount` switch from `1.0×` implicit to billed `cost.cacheWrite / cost.input` automatically without brittle model-name regexes.
 
-1. **`0` startup memory bloat:** new sessions inject **0 tokens** of past memory dumps into system/startup prompts. Even `HANDOFF.md` is surfaced via a 0-token UI notification and pulled only on demand.
-2. **`100%` prefix-cache stability:** system instructions, tool schemas, and cached prefixes never mutate mid-session (`Frames` `arXiv:2612.25352`). Cross-session lookups enter strictly as tool results at the conversation tail.
-3. **`$0` background LLM spend:** indexing, provenance verification, BM25 ranking, and `/handoff` assembly are 100% deterministic TypeScript.
-4. **`0` new top-level tools:** extend existing `read_ref` and `compact_context` parameters (and update `COMPACT_TOOL_SIGNATURES` in `extensions/prompt-hygiene.ts` in lockstep) so static tool-schema overhead grows by `< 35` tokens total.
-5. **Multi-agent / parallel-worktree concurrency safety:** per-session sharded index files (`shards/<sessionId>.json`) and atomic lock-retried ledger writes allow multiple concurrent Pi agents or git worktrees on the same repo with zero lost writes.
+### Hard Invariants Preserved
+1. **`100%` prefix-cache monotonicity:** Marking an earlier snapshot `superseded` **never** mutates historical prefix messages immediately and **never** rewrites an already-committed `foldedMap[toolCallId]` handle in place. Superseded snapshots exit the 8-turn hot hold after a **2-turn** post-edit verification guard (`supersededHotTurns = 2`) and sweep together at the next `LazySweep` rent break-even point.
+
+### Post-Implementation Shipped-Code Verification (`$0` API Spend)
+Direct replay of the exact shipped `extensions/v4-paging.ts` (`v5.1`) against `git show c9990bf:extensions/v4-paging.ts` (`v5.0`) across **127 real Pi sessions** (`>= 40 KB`, `>= 15` turns, capped at `<= 250` turns; chronological `27` Dev / `100` Sealed Holdout):
+- **100-Session Sealed Holdout (`v5.1` vs `v5.0`):**
+  - **Claude (`LCP 0.10/1.25, 200k`):** billed eq **`-0.93%`**, context area **`-1.46%`**, peak context **`-2.26%`**, meaningful (`|Δ|>0.1%`) **`27W / 5L` (`p = 1.13e-4`)**, faults `367 → 34` (**`-90.7%`**), permanent pins `129 → 8` (**`-93.8%`**).
+  - **OpenAI (`LCP 0.10/1.00, 200k`):** billed eq **`-1.03%`**, context area **`-1.72%`**, peak context **`-2.50%`**, meaningful **`27W / 7L` (`p = 8.21e-4`)**, faults `421 → 31` (**`-92.6%`**), pins `139 → 8` (**`-94.2%`**).
+  - **Qwen (`LCP 0.10/1.00, 1M`):** billed eq **`-0.92%`**, context area **`-1.70%`**, peak context **`-2.53%`**, meaningful **`25W / 7L` (`p = 2.10e-3`)**, faults `419 → 29` (**`-93.1%`**), pins `137 → 6` (**`-95.6%`**).
+  - **Gemini (`HeadSnap 0.05/1.00, 1M`):** billed eq **`-0.16%`**, context area **`-0.62%`**, peak context **`-0.60%`**, meaningful **`13W / 3L` (`p = 2.13e-2`)**, faults `260 → 17` (**`-93.5%`**), pins `83 → 2` (**`-97.6%`**).
+  - **DeepSeek (`LCP 0.02/1.00, 128k`):** billed eq **`-0.06%`**, context area **`-0.28%`**, peak context **`-0.28%`**, meaningful **`7W / 2L` (`p = 0.180`)**, faults `157 → 21` (**`-86.6%`**), pins `57 → 5` (**`-91.2%`**).
+- **27-Session Dev Split (`v5.1` vs `v5.0`):** Claude **`-4.69%`** (area `-7.48%`, peak `-7.71%`, `14W/2L`, `p = 4.18e-3`, faults `179 → 11`), OpenAI & Qwen **`-5.05%`** (area `-7.57%`, peak `-7.47%`, `16W/1L`, `p = 2.75e-4`, faults `312 → 10`), Gemini **`-0.66%`** (faults `105 → 6`), DeepSeek **`-0.33%`** (faults `72 → 3`).
+- **CPU Hotpath (`npm run bench:hotpath`):** `0.165 ms/t` at 50t (`7.04×`), `0.328 ms/t` at 200t (`9.34×`), `0.513 ms/t` at 300t (`7.82×`) — zero overhead added vs `v5.0`.
+- **Verification suite (`npm run check`):** `145/145` tests passing across `44` suites (`tsc --noEmit` clean), including `6,000` randomized state-machine transitions (`100` seeds × `60` steps) in `test/state-machine.test.ts`.
+
+### Pre-Implementation Prototype Validation (Historical, `$0` API Spend)
+Evaluated chronologically across **138 qualifying real Pi sessions** (`38` Dev / `100` Sealed Holdout, zero post-hoc Holdout tuning) plus **162-session Livelock Specificity Audit** (`244` real folds):
+- **100-Session Sealed Holdout (`v5.1_FROZEN(2t)` vs `v5.0`):**
+  - **Claude-5m (`200k`, `0.10x/1.25x`):** interactive `<=250t` cost **`-3.75%`** (active mean **`-6.27%`**, **`-3.71%`** even with adversarial refetch penalty), **`24 W / 71 T / 5 L` (`p = 5.46e-4`)**, false faults `361 → 36` (`-90.0%`), pins `126 → 7` (`-94.4%`). Wins every bucket (`<40t`, `40–79t`, `80+t`).
+  - **OpenAI/Sol (`200k`, `0.05x/1.0x`):** `<=250t` **`-1.74%`** (active mean **`-4.83%`**, **`-1.72%`** with refetch penalty), **`20 W / 79 T / 1 L` (`p = 2.10e-5`)**, faults `208 → 34`, pins `80 → 8`.
+  - **Qwen4-Max (`1M`, `0.05x/1.0x`):** `<=250t` **`-1.74%`** (active mean **`-5.07%`**), **`19 W / 80 T / 1 L` (`p = 4.01e-5`)**, faults `203 → 34`, pins `76 → 8`.
+  - **Gemini-Neon (`HeadSnap 1M`, `0.05x/1.0x`):** `<=250t` **`-1.14%`** (`-$8.77` total, active mean **`-3.73%`**), **`13 W / 84 T / 3 L` (`p = 0.0213`)**, faults `213 → 29`, pins `68 → 5`.
+  - **DeepSeek (`128k`, `0.02x/1.0x`):** total `-0.03%`, **`7 W / 90 T / 3 L`**, faults `147 → 32`, pins `58 → 7`.
+- **Livelock Specificity (`162` real sessions, `244` folds):** **`0 / 244` (`0.00%`)** false Stage-1 expansions or Stage-2 pauses.
+2. **`0` new top-level tools & `0` startup prompt bloat:** static prompt and tool-schema tokens grow by **`0` tokens**.
+3. **`$0` background LLM spend:** all provenance tracking, progress hashing, budget relief, and state-machine checks are deterministic TypeScript.
 
 ---
 
-## 2. System Dataflow & File Map
-
-```text
-Repo / Worktree (cwd)
-  │  resolveProjectKey(cwd) via git --git-common-dir (shared across worktrees!)
-  ▼
-~/.pi/agent/pi-sawtooth/projects/<repo-name>-<sha256_12>/
-  ├── shards/
-  │     ├── <sessionId-A>.json   <-- Written ONLY by Session A (atomic tmp+rename)
-  │     └── <sessionId-B>.json   <-- Written ONLY by Session B (0 write contention)
-  ├── LEDGER.md                  <-- Human-editable <=10L rules (or .pi/sawtooth-ledger.md)
-  └── HANDOFF.md                 <-- Optional <=40L baton written by /handoff
-```
+## 2. File Map & Module Responsibilities
 
 | File | Action | Responsibility |
 |---|---|---|
-| `extensions/v4-paging.ts` | Modify | Shared `WeakMap` message token/fingerprint cache; turn-deduped & dirty-gated `paidRent` checkpointing; `forceEmergencySweep()` for overflow |
-| `extensions/session-bridge.ts` | Modify | `O(1)` unchanged-leaf fast-return + `O(Δ)` incremental descendant sync in `NativeSessionBridge.syncFromSession` |
-| `extensions/project-record.ts` | **Create** | Worktree-aware `resolveProjectKey`, sharded high-signal document extractor, incremental in-memory BM25 (`k1=1.5, b=0.75`) engine, cross-session raw span reader |
-| `extensions/project-ledger.ts` | **Create** | Typed `MUST` / `DECISION` / `DEAD_END` parser/writer (`<=10` lines/item), verbatim substring guard, deterministic `MemTrace` file/symbol provenance verifier, `HANDOFF.md` compiler, U-curve reset detector |
-| `extensions/prompt-hygiene.ts` | Modify | Update `COMPACT_TOOL_SIGNATURES.read_ref` & `compact_context` to match extended optional args |
-| `extensions/index.ts` | Modify | Wire Phase 1 fast path + `overflow` safety valve; wire `read_ref({ query, session })`, `compact_context({ ledger })`, `/handoff`, `/ledger`, and U-curve `[m]` hint |
-| `scripts/bench-hotpath.ts` | **Create** | Deterministic CPU/latency benchmark (`50 / 200 / 500` turns hot-path; `10 / 100 / 500` sessions BM25) |
-| `test/project-continuity.test.ts` | **Create** | Unit & integration tests for Phase 1 equivalence, sharded BM25, `MUST` verbatim guard, `MemTrace` staleness, `<=10L` form-degradation firewall, and `/handoff` |
-| `test/prompt-hygiene.test.ts` / `test/extension.test.ts` | Modify | Update expected compacted signature / `<transcript>` assertions |
+| `extensions/v4-paging.ts` | Modify | Separate read vs write `artifactKey`s; track nested `codemode` child `read`/`edit`/`write` file provenance; mark pre-edit `RefRecord`s `superseded` with `(superseded by edit)` handle tags on future sweeps; 1-turn hot-window exit for `superseded` snapshots; unpin/ignore pre-edit snapshots in fault detection |
+| `extensions/livelock.ts` | **Create** | Zero-dependency `LivelockProgressMonitor` (`arXiv:2612.29384`): tracks unseen output payload hashes + unseen mutating `(tool, args)` signatures across compaction epochs; computes Stage-1 working-set budget relief (epoch 2) and Stage-2 loop-breaker warning/grace (epoch `>= 3`) |
+| `extensions/index.ts` | Modify | Wire `cwd` path normalization into `VirtualPagingEngine`; wire `LivelockProgressMonitor` across `tool_result`, `compact_context` (`fold` & `recall`), `read_ref`, `context`, `turn_end`, and `tool_call`; add static working-set feasibility floor & live `observedBilledCacheWrite` detection in `computeCacheWriteRatio` / `computeEffectiveCacheDiscount`; prioritize `superseded` entries in `planSurgicalCuration` |
+| `extensions/footer.ts` | Modify | Optional compact `LL!` warning badge when Stage-2 livelock breaker is active (0 impact when healthy) |
+| `test/state-machine.test.ts` | **Create** | `KiroLean`-style seeded PRNG model-based test driver (`100` seeds × `60` transitions = `6,000` checked states) asserting 10 cross-cutting contracts with deterministic seed counterexample replay |
+| `test/v4-paging.test.ts` & `test/invariants.test.ts` | Modify | Unit & integration coverage for edit-superseded coherence, `codemode` multi-read invalidation rules, livelock Stage-1/Stage-2 relief, and live `usage.cacheWrite > 0` surcharge promotion |
 
 ---
 
 ## 3. Phase-by-Phase Technical Specification
 
-### Phase 1 — Per-Turn Runtime & Safety Fast Path
+### Phase 1 — Edit-Aware Context Coherence & Fault Isolation (`extensions/v4-paging.ts`)
 
-#### 1.1 Content-Verified `WeakMap` Token & Fingerprint Memoization (`extensions/v4-paging.ts`)
-- **Problem:** On every `context` event, `VirtualPagingEngine.analyzeColdCandidates` (`v4-paging.ts:757`) runs `estimateMessageTokens` on every message, and immediately afterward `OwnCacheLcpMeter.measure` (`v4-paging.ts:1013`) runs `JSON.stringify` + `estimateMessageTokens` again across the entire conversation ($2 \times O(N \cdot \text{bytes})$ per turn).
-- **Design:**
-  ```ts
-  interface CachedMsgStats {
-    role: string;
-    toolCallId: string | undefined;
-    contentRef: unknown;
-    fingerprint?: string;
-    tokensByCpt: Map<number, number>;
-  }
-  const MSG_STATS_CACHE = new WeakMap<object, CachedMsgStats>();
-  ```
-- **Safety against in-place test mutations:** Lookup checks `entry.role === msg.role && entry.toolCallId === msg.toolCallId && entry.contentRef === msg.content`. Under `messagesReadOnly: true` (`e2132e9`) and `projectMessages` structural sharing (`return msg`), all unmodified historical messages hit in $O(1)$. If a unit test mutates `msg.content = ...` in place, `contentRef` mismatches and cleanly recomputes.
-- **Helpers:**
-  - `estimateMessageTokens(msg, cpt = 3.8)`: checks/populates `tokensByCpt.get(cpt)`.
-  - `getMessageFingerprint(msg)`: checks/populates `fingerprint = JSON.stringify({ role: msg.role, toolCallId: msg.toolCallId, content: msg.content })` and is used by `OwnCacheLcpMeter.measure`.
+#### 1.1 Canonical Path Normalization, Full Command Hashing & Read/Write Key Separation
+- Add `normalizeRepoPath(rawPath: string, cwd?: string): string`:
+  - Normalizes `\\` -> `/`, strips `./`, resolves against `cwd` when relative or strips leading `${cwd}/` when absolute inside the workspace, so `"extensions/index.ts"`, `"./extensions/index.ts"`, and `"/abs/repo/extensions/index.ts"` map to the exact same key `"extensions/index.ts"`.
+- Update `extractArtifactInfo(toolName, input, toolCallId, cwd?)`:
+  - **File-read tool (`read`):** `artifactKey: "file:<normPath>"`, `readPaths: [normPath]`.
+  - **File-mutating tools (`edit`, `write`):** `artifactKey: "write:<tool>:<normPath>:<toolCallIdOrHash>"` (distinct namespace from `"file:<normPath>"`), `writePaths: [normPath]`.
+  - **Command & search tools (`bash`, `grep`, `find`):**
+    - `artifactKey: "cmd:" + shortStableHash(input.command.trim())` (never truncate key at 64 chars / line 1; `summaryTarget` retains readable 64-char first line).
+    - `artifactKey: "search:" + t + ":" + shortStableHash(canonicalJson(input))` (`summaryTarget` retains readable pattern).
 
-#### 1.2 Incremental `O(1) / O(Δ)` `NativeSessionBridge.syncFromSession` (`extensions/session-bridge.ts`)
-- **Problem:** `syncFromSession()` (`session-bridge.ts:203`) is invoked up to 4 times per turn (`ensureManager`, `context`, `compact_context`, `turn_end`) and currently walks the entire `sm.getBranch()` running `rawEntryToMessage` + `decomposeMessage` every time.
-- **State additions on `NativeSessionBridge`:**
-  - `private syncedBranchEntryIds: string[] = []`
-  - `private contextEstimateDirty = true` (set `true` on `stageEdit`, `discardStaged`, or leaf change)
-- **3-tier sync algorithm:**
-  1. **`O(1)` Unchanged Leaf:** If `(!sm || sm === this.sm) && leafId !== null && leafId === this.syncedLeafId`:
-     - Skip branch traversal completely.
-     - Recompute `contextEstimate` **only** if `this.contextEstimateDirty || this.meta.lastContextTokens === 0`.
-  2. **`O(Δ)` Descendant Append:** Let `prevLen = this.syncedBranchEntryIds.length`. If `prevLen > 0 && branch.length >= prevLen && branch[prevLen - 1]?.id === this.syncedLeafId`:
-     - Process only `for (let i = prevLen; i < branch.length; i++)`:
-       - Append new indexable entries to `this.rawEntries` and `this.intIdBySessionId`.
-       - Fold new `NATIVE_PINS_CUSTOM_TYPE` / `NATIVE_EDIT_CUSTOM_TYPE` entries into persisted pin/edit state.
-       - Incrementally accumulate usage counters from newly appended `assistant` entries instead of re-scanning `0..branch.length` in `rehydrateUsageFromBranch`.
-     - Append new IDs to `this.syncedBranchEntryIds`, update `syncedLeafId` / `usageHydratedLeafId`, mark `contextEstimateDirty = true`.
-  3. **`O(N)` Full Rebuild Fallback:** Executed on startup, `/reload`, `/tree` rewind/branch switch (`branch[prevLen - 1]?.id !== this.syncedLeafId`), or `session_compact`. Preserves 100% bit-identical state on non-linear history jumps.
+#### 1.2 Nested `codemode` Child-Call Provenance Aggregation
+- In Pi-Bolt, `tools.read`, `tools.edit`, and `tools.write` frequently execute inside `codemode` (`parentToolCallId = outerCodemodeTcId`).
+- Maintain an ephemeral in-memory map on `VirtualPagingEngine` (`pendingChildren: Map<string, { reads: Set<string>; writes: Set<string>; hasOtherCalls: boolean }>`):
+  - When `recordAndWrapToolResult` receives `input.parentToolCallId` and `!input.isError`:
+    - `toolName === "read"` with `path` -> `entry.reads.add(normPath)`
+    - `toolName === "edit" || toolName === "write"` with `path` -> `entry.writes.add(normPath)` and immediately call `this.recordFileMutation(normPath)`
+    - Any other child tool (`bash`, `read_ref`, `compact_context`, etc.) -> `entry.hasOtherCalls = true`
+  - When the outer `codemode` `tool_result` arrives (`!input.parentToolCallId && toolName === "codemode"`):
+    - Pop `child = this.pendingChildren.get(input.toolCallId)`.
+    - If `child && child.reads.size > 0 && child.writes.size === 0 && !child.hasOtherCalls`: attach `readPaths = [...child.reads]` to the outer `codemode` `RefRecord`.
+  - **Multi-file batch safety rule:** A `RefRecord` with `readPaths` is marked `superseded = true` **iff every path** in `ref.readPaths` has been mutated after `ref.seq` (`ref.readPaths.every(p => (this.lastMutationSeq[p] ?? 0) > ref.seq)`). If a `codemode` script read both `a.ts` and `b.ts` and only `a.ts` was edited, `b.ts`'s snapshot remains live until `b.ts` is also edited or the normal 8-turn hot window expires.
 
-#### 1.3 Turn-Deduped & Dirty-Gated `v4-paging.json` Checkpointing (`extensions/v4-paging.ts`, `extensions/index.ts`)
-- **Problem:** On ~90% of turns where `candidates.length > 0` and `LazySweep` does not flush (`v4-paging.ts:910`), `projectMessages` increments `paidRent` and immediately calls `this.saveCheckpoint()`, synchronously serializing and atomically renaming the entire `v4-paging.json` before the LLM request. In addition, if `context` runs twice on the same turn (retry/probe), `paidRent` double-accrues.
-- **Backward-compatible design:**
-  - Extend `PagingRuntimeInfo` with `turn?: number; deferRentCheckpoint?: boolean`.
-  - Add `private lastRentTurn: number | null = null` and `private checkpointDirty = false` to `VirtualPagingEngine`.
-  - Add `public flushCheckpointIfDirty(): boolean` (calls `saveCheckpoint()` iff `checkpointDirty`; `saveCheckpoint()` resets `checkpointDirty = false`).
-  - When `runtime.turn !== undefined`: accrue `paidRent` at most once per `runtime.turn` (`if (this.lastRentTurn !== runtime.turn)`).
-  - When `runtime.deferRentCheckpoint === true` on a non-flushing rent-only update: set `this.checkpointDirty = true` instead of writing disk inside `context`.
-  - When `runtime.turn === undefined` (standalone `test/v4.test.ts` and `scripts/replay-lazysweep.ts`): accrue on every call and write `saveCheckpoint()` immediately — **0 existing test or replay changes**.
-  - In `extensions/index.ts`: pass `turn: m.meta.turn, deferRentCheckpoint: true` in `context`, and call `pagingEngine?.flushCheckpointIfDirty()` in `turn_end` and `session_shutdown`.
-
-#### 1.4 `overflow`-Only Compaction Safety Valve (`extensions/v4-paging.ts`, `extensions/index.ts`)
-- **Method on `VirtualPagingEngine`:**
-  - `public forceEmergencySweep(messages: readonly PagingMessageLike[], runtime: PagingRuntimeInfo): { reclaimedTokens: number; foldedInBatch: number }`
-  - Analyses foldable tool outputs keeping only `minHotWindowTurns` (2 turns) hot, sweeps all remaining cold/warm foldable `refs` regardless of rent payback, saves checkpoint, and returns `reclaimedTokens`.
-- **Handler in `extensions/index.ts` (`session_before_compact`):**
-  - `if (event.reason === "manual") return;`
-  - `if (event.reason === "overflow")`: run `pe.forceEmergencySweep(activeMsgs, runtime)`. If `reclaimedTokens >= Math.max(4_000, 0.08 * contextWindow)`, return `{ cancel: true }` (emergency paging freed enough room without wiping conversation history!); otherwise `return;` (allow Pi's native overflow compaction as last-resort crash prevention).
-  - For `event.reason === "threshold"` (default auto-compaction): keep `return { cancel: true }`.
+#### 1.3 Workspace Epoch, Mutation/Duplicate Supersession & `LazySweep` Eligibility
+- Extend `RefRecord` and `PagingCheckpoint` (backward-compatible optional fields on `version: 1`):
+  - `RefRecord.seq?: number`, `RefRecord.epoch?: number`, `RefRecord.readPaths?: string[]`, `RefRecord.superseded?: boolean`
+  - `PagingCheckpoint.lastMutationSeq?: Record<string, number>`, `PagingCheckpoint.workspaceEpoch?: number`
+- **Workspace Mutation Epoch (`recordFileMutation(normPath)`):**
+  1. `const mutSeq = this.nextRefSeq++; this.lastMutationSeq[normPath] = mutSeq; this.workspaceEpoch += 1;`
+  2. **Clear stale pins:** `this.pinnedArtifacts.delete("file:" + normPath)` and delete `cmd:*` / `search:*` pins earned in prior workspace epochs so post-edit build/test verifications (`make build`, `tsc`, `npm test`) are never locked forever.
+  3. **Mark pre-edit file snapshots superseded:** Any `ref` whose `readPaths` were all mutated after `ref.seq` gets `ref.superseded = true` (and if not yet in `foldedMap`, tags `ref.handle` with `(superseded)`).
+- **Duplicate fresh observation supersession:**
+  - When a non-error `cmd:<fullHash>` or full-file `file:<normPath>` (`offset === undefined`) arrives, mark older *unfolded* refs of that exact `artifactKey` `superseded = true` (the fresher output is now resident in the hot window).
+- **Fault check refinement (`hasFoldedArtifact`):**
+  - Only count a repeat `artifactKey` as a working-set page fault when a folded `ref` has `!ref.superseded` AND (for `cmd:`/`search:`) `ref.epoch === this.workspaceEpoch` (i.e. zero workspace edits intervened since `ref` was recorded).
+- **`analyzeColdCandidates` 2-turn hot-window exit (`supersededHotTurns: 2`) for `superseded` refs:**
+  - Compute `supersededHotStartIdx = computeHotStartIndex(messages, 2, { minHotTurns: 2 })` (retains superseded snapshots across immediate post-edit verification turns, reducing adversarial refetch risk to near zero while releasing dead tokens 6 turns earlier to `LazySweep`).
 
 ---
 
-### Phase 2 — Sharded Cross-Session BM25 Record (`extensions/project-record.ts`)
+### Phase 2 — Self-Induced Compaction Livelock Governor (`extensions/livelock.ts`, `extensions/index.ts`)
 
-#### 2.1 Worktree-Aware Project Key Resolution
-```ts
-export function resolveProjectStorageDir(cwd: string, envOverride = process.env.PI_SAWTOOTH_PROJECT_DIR): string
-```
-- If `envOverride` is set, return `envOverride` (enables isolated parallel unit tests).
-- Otherwise resolve canonical repo identity via `git -C <cwd> rev-parse --git-common-dir` (cached per `cwd` in a `Map`), normalized with `realpathSync`; fallback to `realpathSync(cwd)` outside git repos.
-- Why `--git-common-dir`: linked `git worktree` checkouts share the same common `.git` directory, so sessions across worktrees of the same project share cross-session recall automatically.
-- Directory path: `join(getAgentDir(), "pi-sawtooth", "projects", `${slug}-${sha256_12}`)`.
+#### 2.1 `LivelockProgressMonitor` (`arXiv:2612.29384`)
+- Create `extensions/livelock.ts` with a pure, deterministic state machine tracking progress between compaction epochs:
+  1. `recordReadLikeOutput(toolName, rawText)`: strips volatile wrapper lines (`[Ref #obs_...]`, `[Condensed ...]`, `[m] ...`), hashes normalized text (`sha256_12`), and if unseen in `seenOutputHashes`, marks `epochHasNewRead = true`.
+  2. `recordWriteLikeAction(toolName, canonicalArgs, isError)`: for non-error `edit`, `write`, and mutating `bash`/`powershell` calls (excluding read-only inspection commands `rg`, `fd`, `find`, `ls`, `cat`, `head`, `tail`, `wc`, `pwd`, `echo`, `git status|log|diff|show|rev-parse|branch`), hashes `toolName + ":" + canonicalArgs`; if unseen in `seenWriteSignatures`, marks `epochHasNewWrite = true` and resets `consecutiveStalledEpochs = 0`.
+- **Epoch boundary evaluation (`onCompactionEpoch({ turn, tokensBefore, softBudgetTokens, contextWindow })`):**
+  - Invoked when a `compact_context` range fold applies (or `forceEmergencySweep` / `session_compact` fires).
+  - Epoch 1 initializes the baseline (`stage: "healthy"`).
+  - On subsequent epochs, `progressed = epochHasNewRead || epochHasNewWrite` (then reset per-epoch flags):
+    - If `progressed`: `consecutiveStalledEpochs = 0`, `stage = "healthy"`.
+    - If `!progressed`: `consecutiveStalledEpochs += 1`, `peakStalledTokens = Math.max(peakStalledTokens, tokensBefore)`:
+      - **Stage 1 (`consecutiveStalledEpochs === 2` — Working-Set Budget Relief):** raises `budgetReliefTokens = Math.min(Math.round(contextWindow * 0.60), Math.max(Math.round(peakStalledTokens * 1.25), softBudgetTokens + 48_000))` for `12` turns (`reliefUntilTurn = turn + 12`), emits `[m] livelock guard` note + `telemetry: { type: "livelock_relief" }`.
+      - **Stage 2 (`consecutiveStalledEpochs >= 3` — Active Loop Breaker):** maintains `budgetReliefTokens`, grants `4` grace turns so `tool_call` never traps the agent in a block-compact loop, lights compact footer `LL!` warning (cleared on next new write or user prompt), and emits `[m] LIVELOCK WARNING` + `telemetry: { type: "livelock_detected" }`.
 
-#### 2.2 Per-Session Shard Format & Form-Degradation Firewall
-- Path: `<projectStorageDir>/shards/<sessionId>.json` (version `1`).
-- `ProjectRecordDoc`:
-  ```ts
-  export type RecordDocKind =
-    | "user_prompt"
-    | "assistant_conclusion"
-    | "fold_summary"
-    | "l2_manifest"
-    | "failed_command";
-
-  export interface ProjectRecordDoc {
-    docId: string;          // "<sessionId>#<entryId>" or "<sessionId>:fold:<seq>"
-    sessionId: string;
-    sessionPath?: string;   // backing transcript.jsonl / Pi session jsonl path for drill-down
-    entryId: number;
-    refId?: string;         // optional #obs_NNN handle
-    kind: RecordDocKind;
-    timestamp: number;
-    files: string[];        // extracted repo-relative file paths & symbols (max 12)
-    snippet: string;        // normalized high-signal text, HARD CAP <= 10 lines & <= 600 chars
-  }
-  ```
-- **`VibeMemBench` Form-Degradation Firewall (`sanitizeForIndex`):**
-  - Never index successful raw `read`, `grep`, `find`, `ls`, or `bash` stdout dumps.
-  - Strip ANSI escape codes, base64 runs (`>=64` chars), and JSON lines `>200` chars.
-  - For `failed_command`: store `cmd` (1 line) + exit status + last `<= 6` non-empty error lines (`<= 500` chars).
-  - Deduplicate within a shard by `docId`.
-
-#### 2.3 Incremental In-Memory BM25 Engine (`k1 = 1.5, b = 0.75`)
-- **Code-aware tokenizer (`tokenizeCodeQuery`):**
-  - Preserves exact lowered tokens (`evaluatelazysweepgate`, `v4-paging.ts`, `obs_012`, `enospc`) **plus** sub-tokens split on camelCase, `_`, `-`, `/`, `.` (`evaluate`, `lazy`, `sweep`, `gate`, `paging`).
-  - Drops 1-char noise tokens and common English stopwords while keeping technical keywords (`must`, `not`, `never`, `error`, `fail`, `stale`, `opt`, `dp`, `lcp`).
-- **Mtime-cached shard loader:**
-  - Keeps `Map<shardFilename, { mtimeMs: number; docs: ProjectRecordDoc[] }>` in memory.
-  - On query, `readdirSync(shardsDir)` + `statSync` reloads **only** shards whose `mtimeMs` changed, then scores docs (excluding `currentSessionId` by default unless `includeCurrent: true`).
-- **Scoring:**
-  - Standard Okapi BM25:
-    $$\text{score}(D, Q) = \text{kindBoost}(D) \cdot \sum_{q \in Q} \text{IDF}(q) \cdot \frac{f(q, D) \cdot (k_1 + 1)}{f(q, D) + k_1 \cdot (1 - b + b \cdot |D| / \text{avgdl})}$$
-  - `kindBoost`: `fold_summary = 1.35`, `failed_command = 1.25`, `l2_manifest = 1.15`, `assistant_conclusion = 1.05`, `user_prompt = 1.0`; `+25%` bonus when `D.files` matches a path/symbol token in `Q`; gentle recency multiplier `1 / (1 + 0.015 * ageDays)`.
-
-#### 2.4 Cross-Session Drill-Down (`readPriorSessionSpan`)
-- When `read_ref({ session: "<sessionId>", id?: "#obs_NNN", startLine?, endLine? })` is called:
-  - If `id` starts with `obs_` or `#obs_`: locate `~/.pi/agent/pi-sawtooth/sessions/<sessionId>/refs/` via `v4-paging.json` and return lines `[startLine, endLine]` (read-only; does not mutate current session's `foldedMap`).
-  - Otherwise: read archived entries `[startLine, endLine]` from `sessionPath` recorded in that session's shard (`<= 8,000` chars cap), giving lossless raw drill-down across sessions (`arXiv:2611.39334`).
+#### 2.2 Static Working-Set Feasibility Floor (`extensions/index.ts`)
+- Add `VirtualPagingEngine.estimatePinnedResidentTokens(messages, charsPerToken)` summing resident unfolded `toolResult` tokens whose `artifactKey` is pinned.
+- In `computeEffectiveBudget`: clamp `softBudgetTokens = Math.max(softBudgetTokens, irreducibleFloor, activeRelief)` where `irreducibleFloor = Math.min(Math.round(win * 0.55), pinnedResidentTokens + landingTokens + 20_000)` so the soft budget never sits below an irreducible pinned working set.
 
 ---
 
-### Phase 3 — Typed Repo-Verified Ledger & U-Curve `/handoff` (`extensions/project-ledger.ts`)
+### Phase 3 — Live Cache-Write Surcharge Calibration (`extensions/index.ts`)
 
-#### 3.1 Ledger Location & Human-Editable Markdown Format (`MemoSync`)
-- Resolution order:
-  1. `join(cwd, ".pi", "sawtooth-ledger.md")` **if that file already exists** (opt-in git-tracked team mode).
-  2. `join(projectStorageDir, "LEDGER.md")` (default zero-repo-pollution user-local mode).
-- Structured Markdown block format (human-readable, trivially revocable by deleting a `###` block in any editor):
-  ```markdown
-  ### [MUST] id=m_8f2a1c | src=01a29be1#14 | ts=2026-12-24
-  quote: "Never run live API benchmarks without --allow-live-spend"
-
-  ### [DECISION] id=d_3c91e0 | src=01a29be1#210 | ts=2026-12-24
-  files: extensions/v4-paging.ts#evaluateLazySweepGate
-  prov: extensions/v4-paging.ts@a91c04f2b8e1:34120
-  choice: Cap LazySweep payback horizon at maxPaybackTurns=20
-  why: Eliminates r=0.05 late tiny-batch P90 tail while keeping -3.0%..-5.2% held-out savings
-
-  ### [DEAD_END] id=x_71b40d | src=01a29be1#389 | ts=2026-12-24
-  files: extensions/project-record.ts
-  prov: package.json@44e19b0c2d11:1420
-  tried: node:sqlite DatabaseSync FTS5 for BM25 index
-  failed_because: Emits ExperimentalWarning to stderr on Node v22.24.0
-  revisit_only_if: Minimum supported Node version unflags node:sqlite
-  ```
-
-#### 3.2 Validation Guards (Enforced on Every Write)
-1. **`<= 10`-line / `<= 600`-char hard cap per entry:** rejects noisy dumps (`VibeMemBench` `69.3%` form-degradation cause).
-2. **Verbatim `MUST` guard (`arXiv:2608.24569v2`):**
-   - `quote` is stored verbatim in quotes and never rewritten.
-   - When written via `compact_context({ ledger })` with a current-session `sourceEntryId`, verifies that whitespace-normalized `quote` appears verbatim inside that source entry (or active user messages); otherwise rejects with an actionable message instructing the model to pass the exact verbatim substring.
-3. **Deduplication & cap:** deduplicates identical normalized `quote` / `(files, choice)` / `(files, tried)`; retains active `MUST` entries plus up to `50` most recent `DECISION` / `DEAD_END` entries (archiving older evicted blocks to `LEDGER.archive.md`).
-
-#### 3.3 Deterministic `MemTrace` Provenance Verifier (`$0`)
-- At write time, for each repo-relative path in `files` (up to 4 files, optional `#symbolName` suffix):
-  - Compute `sha256_12` (first 12 hex chars of file SHA-256) and byte `size`.
-- At read time (`verifyLedgerEntry(entry, cwd)`):
-  - File missing on disk $\rightarrow$ `status = "STALE"`, `reason = "missing <path>"`
-  - `sha256_12` unchanged $\rightarrow$ `status = "VERIFIED-CURRENT"`
-  - `sha256_12` changed, `#symbol` specified and regex `\b<symbol>\b` still present in file $\rightarrow$ `status = "MODIFIED-SYMBOL-PRESENT"`
-  - `sha256_12` changed and `#symbol` absent (or unspecified) $\rightarrow$ `status = "STALE"`, `reason = "<path> modified since note"`
-- `read_ref({ query })` searches **both** `LEDGER.md` (scored with `1.6×` boost for `MUST`, `1.4×` for `VERIFIED-CURRENT` `DEAD_END`/`DECISION`, `0.7×` penalty for `STALE`) and `ProjectRecordStore` BM25 shards, returning a unified ranked response prefixed with provenance tags!
-
-#### 3.4 U-Curve Reset Advisor & Deterministic `/handoff`
-- **Reset heuristic (`evaluateSessionResetSignal`):**
-  Evaluated in `turn_end` (appended only to volatile `[m]` tail, at most once every 15 turns):
-  1. `multi_fold_depth`: `transcriptEdits >= 3` and current fill ratio `>= 0.12`.
-  2. `idea_basin`: `>= 3` consecutive failed shell commands sharing the same normalized test/build prefix within the last 6 turns (`arXiv:2610.07447`).
-  3. `topic_shift`: `transcriptEdits >= 1`, `turn >= 35`, `>= 3` distinct repo files touched in last 8 turns with Jaccard overlap `< 0.10` against L2 folded-prefix files.
-  - Emits: `[m] boundary tip (<reason>): /handoff writes a verified baton for a fresh 0-carry session`
-- **`/handoff [optional next-step note]` command & `read_ref({ id: "handoff" })`:**
-  - Compiles `<projectStorageDir>/HANDOFF.md` (`<= 40` lines):
-    1. Active verbatim `MUST` clauses
-    2. Latest fold/session 4-anchor state (`VERIFIED` files/tests vs `OPEN` items + `next`)
-    3. `[VERIFIED-CURRENT]` `DEAD_END`s from this session
-    4. Pointer: `previous_session: <sessionId>` (drill down via `read_ref({ query })` or `read_ref({ session: "<sessionId>", startLine, endLine })`)
-  - On `session_start` of a new session: if `HANDOFF.md` is `< 24h` old and `previous_session !== currentSessionId`, shows a **UI-only notice** (`ctx.ui.notify`) — **0 prompt tokens injected automatically** — while `read_ref({ id: "handoff" })` or `/handoff show` pulls it at tail on demand.
+- Track `observedBilledCacheWrite = false` (reset in `resetGateState()` and `recordModelSwitch()`).
+- When live `assistant.usage.cacheWrite > 0` is reported by the provider, set `observedBilledCacheWrite = true`.
+- Export `hasBilledCacheWrite(model, observedBilledWrite = false)`: returns `true` when `(!isImplicitCacheModel(model) || observedBilledWrite) && (model?.cost?.cacheWrite ?? 0) > (model?.cost?.input ?? 0)`.
+- Feed into `computeEffectiveCacheDiscount` and `computeCacheWriteRatio` so implicit `0`-write sessions stay `w = 1.0` while billed write tiers (Anthropic `1.25×`/`2.0×`, OpenAI `12h` `2.5×`, Gemini Hydrogen `1.25×`) self-calibrate automatically from turn 1 usage.
 
 ---
 
-### Phase 4 — Tool Wiring, Prompt Hygiene & Zero-Spend Verification
+### Phase 4 — Model-Based Stateful Property Testing (`test/state-machine.test.ts`)
 
-#### 4.1 Tool & Prompt Hygiene Updates (`extensions/index.ts`, `extensions/prompt-hygiene.ts`)
-- **`ReadRefParams` (`extensions/index.ts`):**
-  - `id?: string` (`#obs_NNN`, `"manifest"`, or `"handoff"`)
-  - `query?: string` (cross-session BM25 + `LEDGER.md` search)
-  - `session?: string` (target prior `sessionId` for ref or transcript line-range drill-down)
-  - `startLine?: number`, `endLine?: number`, `limit?: number` (default `5`, max `10`)
-- **`CompactContextParams` (`extensions/index.ts`):**
-  - Optional `ledger?: Array<{ kind: "MUST" | "DECISION" | "DEAD_END"; quote?: string; sourceId?: number; files?: string[]; choice?: string; why?: string; tried?: string; failedBecause?: string; revisitOnlyIf?: string }>`
-  - Allows persisting durable rules/decisions/dead-ends inside the exact same `compact_context` fold call (**0 extra tool turns**).
-- **`extensions/prompt-hygiene.ts` (`COMPACT_TOOL_SIGNATURES`):**
-  - Update `read_ref` and `compact_context` 1-line TS signatures in lockstep; update `test/prompt-hygiene.test.ts`.
-- **`buildTranscriptSection` (`extensions/index.ts`):**
-  - Append 1 clause (`+17` tokens): `"Across sessions, search prior decisions/constraints/failures via read_ref({query}) before guessing."`
-
-#### 4.2 Verification & Benchmark Matrix (`$0` API Spend)
-1. **`scripts/bench-hotpath.ts`:**
-   - Benchmark 1: 300-turn synthetic conversation (`~180k` tokens) running `projectMessages` + `OwnCacheLcpMeter.measure` + `NativeSessionBridge.syncFromSession` per turn. Target: **`>= 5×` speedup** on per-turn harness CPU latency and **`> 85%` reduction** in synchronous checkpoint bytes written.
-   - Benchmark 2: BM25 + Ledger query across `100` sharded sessions (`2,500` docs). Target: **`< 5 ms` P95** query time.
-2. **`test/project-continuity.test.ts`:**
-   - `WeakMap` memoization equivalence (including in-place `msg.content` mutation fallback).
-   - `NativeSessionBridge` incremental `O(Δ)` sync bit-for-bit equivalence vs fresh full-rebuild across normal appends, `stageEdit`/`commitStaged`, and `/tree` branch rewinds.
-   - Turn-deduped `paidRent` (duplicate `context` call on same `turn` accrues once; standalone `turn: undefined` accrues every call; `flushCheckpointIfDirty` persists cleanly).
-   - `session_before_compact`: `threshold` canceled; `overflow` runs `forceEmergencySweep` and cancels native compaction when enough tokens are reclaimed, or falls through when irreducible.
-   - Parallel multi-session shard safety: two `ProjectRecordStore` instances indexing concurrently into `shards/<s1>.json` and `shards/<s2>.json` lose 0 documents and rank cross-session hits accurately.
-   - `VibeMemBench` firewall: raw 20KB tool output excluded from BM25 terms; `>10`-line ledger entry rejected.
-   - `arXiv:2608.24569v2` guard: paraphrased `MUST` rejected when not a verbatim substring of `sourceId`; exact verbatim `MUST` survives 5 simulated session handoffs unchanged.
-   - `MemTrace` provenance: `[VERIFIED-CURRENT]` $\rightarrow$ `[MODIFIED-SYMBOL-PRESENT]` (other function edited) $\rightarrow$ `[STALE]` (anchored symbol removed or file deleted).
-   - U-curve advisor triggers on `3` folds, `3×` consecutive test-command failure basin, and low-Jaccard file shift, respecting 15-turn cooldown.
-3. **Full repo gates:**
-   - `npm run check` (`tsc --noEmit` exit 0 + all existing 116 tests + new continuity tests pass).
-   - `npm run measure:offline` (`scripts/offline-diff.ts` shows **0.00% cost regression** across all Tier 1 scenarios and DP gaps).
+Following `KiroLean` (`arXiv:2612.33911`), add a zero-dependency deterministic PRNG state-machine suite (`mulberry32(seed)`, `100` seeds × `60` steps = `6,000` checked states) driving `piSawtoothExtension` + `NativeSessionBridge` + `VirtualPagingEngine` + `OwnCacheLcpMeter` across randomized sequences of `read`/`edit`/`write` (direct & nested `codemode`), `bash` (ok/error/EPR/HSA), `image` blocks, `context` + `turn_end`, `compact_context` (fold/recall), `read_ref`, `model_select`, and `/handoff`, checking 10 invariants at every step:
+1. **C1 — Monotonic `foldedMap`** (no unfolding, no in-place handle string mutation)
+2. **C2 — `paidRent` Liveness** (`keys(paidRent)` subset of active resident unfolded unpinned `toolCallId`s)
+3. **C3 — Write-Fault Isolation** (`edit`/`write` never increments `faultCount` or pins `"file:<path>"`)
+4. **C4 — Edit Coherence** (`edit(p)` marks earlier single-file `read(p)` `superseded`, and post-edit `read(p)` does not false-fault)
+5. **C5 — 15% Sub-Floor Freedom** (`ctxTok < 0.15 * window` never nudges `OVER` or blocks `tool_call`)
+6. **C6 — Model-Switch Hygiene** (`model_select` zeroes excess rent, suppresses turn+1 false cold-miss, grants 1-turn downsize grace)
+7. **C7 — Media Token Bound** (480KB base64 image `<= 3,000` tokens across all estimators)
+8. **C8 — Incremental Bridge Equivalence** (`NativeSessionBridge` equals fresh `O(N)` rebuild bit-for-bit)
+9. **C9 — Livelock Termination** (zero-progress `read → fold → read` triggers Stage-1 relief at epoch 2 and Stage-2 breaker at epoch 3)
+10. **C10 — Handoff Provenance & Cap** (`<= 40` lines, preserves `MUST` + `Next`, detects `CURRENT` vs `MOVED` git HEAD)
 
 ---
 
-## 4. Execution Order & Parallelization Boundaries
+## 4. Execution Order & Verification Gates
 
-Phases are structured with clean module boundaries so either **1 single agent** can execute sequentially or **2 parallel agents** can build without merge conflicts:
-
-- **Track A (Core Hot-Path — touches existing `v4-paging.ts` & `session-bridge.ts`):**
-  - Step A1: Phase 1.1 (`WeakMap` cache) + Phase 1.3 (turn-deduped dirty checkpoint) + Phase 1.4 (`forceEmergencySweep`) in `extensions/v4-paging.ts`.
-  - Step A2: Phase 1.2 (incremental `syncFromSession`) in `extensions/session-bridge.ts`.
-  - Step A3: `scripts/bench-hotpath.ts` (hot-path benchmark).
-- **Track B (Greenfield Tier-2 Modules — 0 overlap with Track A files):**
-  - Step B1: `extensions/project-record.ts` (worktree key, sharded BM25, cross-session span reader).
-  - Step B2: `extensions/project-ledger.ts` (typed `<=10L` ledger, verbatim `MUST` guard, `MemTrace` verifier, `/handoff` compiler, U-curve signal).
-- **Integration Step C (Single agent merges Track A + Track B into `index.ts`):**
-  - Wire `extensions/index.ts` + `extensions/prompt-hygiene.ts` + `test/project-continuity.test.ts` + `test/prompt-hygiene.test.ts` + `test/extension.test.ts`, then run `npm run check` and `npm run measure:offline`.
+1. **Step 1 (Phase 1):** `extensions/v4-paging.ts` + `test/v4-paging.test.ts` (edit-aware coherence, nested `codemode` provenance, fault isolation).
+2. **Step 2 (Phase 2 & 3):** `extensions/livelock.ts` + `extensions/index.ts` + `extensions/footer.ts` (`LivelockProgressMonitor`, static working-set floor, live `observedBilledCacheWrite`).
+3. **Step 3 (Phase 4):** `test/state-machine.test.ts` + `test/invariants.test.ts` (`6,000`-state randomized contract check + targeted regressions).
+4. **Step 4 (Verification Gates — `$0` API spend):**
+   - `npm run check` (`tsc --noEmit` + full `node --test "test/*.test.ts"`)
+   - `npm run measure:offline` (**`0.00%` cost regression** across all 5 provider regimes and DP optimality gaps)
+   - `npm run bench:hotpath` (per-turn CPU `< 1 ms` at 300 turns)

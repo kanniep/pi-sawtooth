@@ -6,7 +6,9 @@
  * small-N percentile bootstrap undercoverage), Holm-Bonferroni multiplicity adjustment,
  * unbiased finite-sample pass@k / pass^k, and achieved 80%-power MDE.
  */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { createRng, type ArmName, type RunResult } from "./protocol.ts";
 
 export interface ArmSummary {
@@ -32,6 +34,16 @@ export interface PairedComparison {
 export interface AnalysisReport {
 	blocks: number; arms: ArmSummary[]; comparisons: PairedComparison[];
 	byTask: Record<string, ArmSummary[]>; marginPp: number;
+	analyzeSha256: string;
+}
+
+let cachedAnalyzeSha256: string | null = null;
+/** SHA-256 of `scripts/ab/analyze.ts` for pre-registration pinning (MEASUREMENT.md §5.2 #1). */
+export function getAnalyzeSha256(): string {
+	if (!cachedAnalyzeSha256) {
+		cachedAnalyzeSha256 = createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex");
+	}
+	return cachedAnalyzeSha256;
 }
 
 const mean = (a: readonly number[]): number => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0);
@@ -329,13 +341,13 @@ export function analyze(
 		byTask[g] = [...new Set(rs.map((r) => r.arm))].map((a) => summarize(a, rs.filter((r) => r.arm === a)));
 	}
 
-	return { blocks: blocks.length, arms, comparisons, byTask, marginPp };
+	return { blocks: blocks.length, arms, comparisons, byTask, marginPp, analyzeSha256: getAnalyzeSha256() };
 }
 
 export function formatReport(rep: AnalysisReport): string {
 	const L: string[] = [];
 	L.push("=== A/B RESULTS (real provider billing; block = task x seed) ===");
-	L.push("blocks=" + rep.blocks + "  non-inferiority margin=" + rep.marginPp + "pp");
+	L.push("blocks=" + rep.blocks + "  non-inferiority margin=" + rep.marginPp + "pp  analyze.ts sha256=" + rep.analyzeSha256.slice(0, 16));
 	L.push("\narm              | n | solved | pass^k | ms%   | rules% | mean$  | $/solved | turns | hit%  | peakK | areaM | folds(n+cc) | recalls | reReads | summ$");
 	for (const a of rep.arms) {
 		const msStr = a.meanMilestonePct !== null ? a.meanMilestonePct + "%" : "-";

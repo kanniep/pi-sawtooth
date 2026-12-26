@@ -65,6 +65,7 @@ export interface SawtoothFooterInput {
 	handoffPending?: boolean;
 	resetAdvised?: boolean;
 	emergencySweeps?: number;
+	livelockActive?: boolean;
 	modelId?: string | null;
 	modelProvider?: string | null;
 	reasoning?: boolean;
@@ -168,6 +169,7 @@ export function renderSawtoothFooter(input: SawtoothFooterInput): string[] {
 	if (input.resetAdvised) right1Parts.push(paint("warn", "reset?"));
 	const emergencySweeps = input.emergencySweeps ?? 0;
 	if (emergencySweeps > 0) right1Parts.push(paint("bad", "EMG:" + emergencySweeps));
+	if (input.livelockActive) right1Parts.push(paint("bad", "LL!"));
 	if (meta.editedPending) right1Parts.push(paint("warn", "⚠pending"));
 	const right1 = right1Parts.join(" ");
 	const row1 = joinLeftRight(left1, right1, width, ellipsis, "right");

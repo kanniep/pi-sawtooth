@@ -44,6 +44,14 @@ export interface RefRecord {
 	foldable: boolean;
 	createdAt: string;
 	handle: string;
+	/** Monotonic sequence counter at record creation (used for edit-supersession ordering). */
+	seq?: number;
+	/** Workspace mutation epoch at record creation (prevents post-edit verification cmd false-faults). */
+	epoch?: number;
+	/** Canonical workspace-relative file paths read by this tool call (single-file or pure-read codemode). */
+	readPaths?: string[];
+	/** True when superseded by a subsequent file edit/write or fresher identical observation. */
+	superseded?: boolean;
 }
 
 export interface ManifestEntry {
@@ -56,7 +64,7 @@ export interface ManifestEntry {
 	lines: number;
 	bytes: number;
 	isError: boolean;
-	status: "resident" | "folded" | "pinned" | "error";
+	status: "resident" | "folded" | "pinned" | "error" | "superseded";
 	timestamp: string;
 }
 
@@ -68,12 +76,16 @@ export interface PagingConfig {
 	maxPaybackTurns?: number;
 	hotWindowTurns: number;
 	minHotWindowTurns: number;
+	/** Short hot-window guard (turns) for superseded pre-edit reads / duplicate command logs. */
+	supersededHotTurns: number;
 	hotWindowMaxRatio: number;
 	minBatchTokens: number;
 	estimatedRemainingTurns: number;
 	hardCeilingRatio: number;
 	minFoldableTokens: number;
 	enableHsaEmptyWrap: boolean;
+	/** Optional workspace root for canonicalizing absolute vs relative file paths. */
+	cwd?: string;
 }
 
 export const DEFAULT_PAGING_CONFIG: PagingConfig = {
@@ -81,6 +93,7 @@ export const DEFAULT_PAGING_CONFIG: PagingConfig = {
 	maxPaybackTurns: 20,
 	hotWindowTurns: 8,
 	minHotWindowTurns: 2,
+	supersededHotTurns: 2,
 	hotWindowMaxRatio: 0.30,
 	minBatchTokens: 20_000,
 	estimatedRemainingTurns: 12,
@@ -197,6 +210,10 @@ export interface PagingCheckpoint {
 	tokensSavedTotal: number;
 	/** Accumulated LazySweep rent p_i (input-token-equivalent) per unswept toolCallId. */
 	paidRent?: Record<string, number>;
+	/** Last mutation sequence number per canonical workspace path. */
+	lastMutationSeq?: Record<string, number>;
+	/** Monotonic workspace mutation epoch (bumped on successful edit/write). */
+	workspaceEpoch?: number;
 }
 
 // ---- Token & Text Helpers ---- //
@@ -573,11 +590,29 @@ function shortStableHash(text: string): string {
 	return createHash("sha256").update(text).digest("hex").slice(0, 12);
 }
 
+export function normalizeRepoPath(rawPath: string, cwd?: string): string {
+	let norm = rawPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+	if (cwd) {
+		const normCwd = cwd.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+		if (normCwd && norm.startsWith(normCwd + "/")) {
+			norm = norm.slice(normCwd.length + 1);
+		}
+	}
+	return norm;
+}
+
 function extractArtifactInfo(
 	toolName: string,
 	input?: Record<string, unknown>,
 	toolCallId?: string,
-): { artifactKey: string; summaryTarget: string } {
+	cwd?: string,
+): {
+	artifactKey: string;
+	summaryTarget: string;
+	readPaths: string[];
+	writePaths: string[];
+	isFullFileRead: boolean;
+} {
 	const t = toolName.trim().toLowerCase();
 	if (input && typeof input === "object") {
 		const rawPath =
@@ -586,24 +621,64 @@ function extractArtifactInfo(
 				: typeof input.file_path === "string"
 					? input.file_path
 					: undefined;
-		if (rawPath) {
-			const norm = rawPath.replace(/^\.\//, "");
+		if (rawPath && rawPath.trim().length > 0) {
+			const norm = normalizeRepoPath(rawPath, cwd);
+			if (t === "edit" || t === "write") {
+				const unique = toolCallId || shortStableHash(JSON.stringify(input));
+				return {
+					artifactKey: `write:${t}:${norm}:${unique}`,
+					summaryTarget: norm,
+					readPaths: [],
+					writePaths: [norm],
+					isFullFileRead: false,
+				};
+			}
 			const offset = input.offset !== undefined ? `:${String(input.offset)}` : "";
-			return { artifactKey: `file:${norm}`, summaryTarget: `${norm}${offset}` };
+			const isFullFileRead = t === "read" && input.offset === undefined && input.limit === undefined;
+			return {
+				artifactKey: `file:${norm}`,
+				summaryTarget: `${norm}${offset}`,
+				readPaths: t === "read" ? [norm] : [],
+				writePaths: [],
+				isFullFileRead,
+			};
 		}
 		if (typeof input.command === "string") {
-			const cmd = input.command.trim().split("\n")[0]!.slice(0, 64);
-			return { artifactKey: `cmd:${cmd}`, summaryTarget: cmd };
+			const fullCmd = input.command.trim();
+			const firstLine = fullCmd.split("\n")[0]!.slice(0, 64);
+			return {
+				artifactKey: `cmd:${shortStableHash(fullCmd)}`,
+				summaryTarget: firstLine,
+				readPaths: [],
+				writePaths: [],
+				isFullFileRead: false,
+			};
 		}
 		if (typeof input.pattern === "string") {
 			const pat = input.pattern.slice(0, 48);
-			return { artifactKey: `search:${t}:${pat}`, summaryTarget: pat };
+			const keys = Object.keys(input).sort();
+			let serialized = pat;
+			try {
+				serialized = JSON.stringify(input, keys);
+			} catch {
+				serialized = pat;
+			}
+			return {
+				artifactKey: `search:${t}:${shortStableHash(serialized)}`,
+				summaryTarget: pat,
+				readPaths: [],
+				writePaths: [],
+				isFullFileRead: false,
+			};
 		}
 		if (typeof input.code === "string" && input.code.trim().length > 0) {
 			const normCode = input.code.trim();
 			return {
 				artifactKey: `${t}:${shortStableHash(normCode)}`,
 				summaryTarget: extractCodeSummaryTarget(normCode),
+				readPaths: [],
+				writePaths: [],
+				isFullFileRead: false,
 			};
 		}
 		const keys = Object.keys(input).sort();
@@ -614,22 +689,48 @@ function extractArtifactInfo(
 			} catch {
 				serialized = keys.join(",");
 			}
-			return { artifactKey: `${t}:${shortStableHash(serialized)}`, summaryTarget: t };
+			return {
+				artifactKey: `${t}:${shortStableHash(serialized)}`,
+				summaryTarget: t,
+				readPaths: [],
+				writePaths: [],
+				isFullFileRead: false,
+			};
 		}
 	}
 	if (toolCallId) {
-		return { artifactKey: `call:${t}:${toolCallId}`, summaryTarget: t };
+		return {
+			artifactKey: `call:${t}:${toolCallId}`,
+			summaryTarget: t,
+			readPaths: [],
+			writePaths: [],
+			isFullFileRead: false,
+		};
 	}
-	return { artifactKey: `tool:${t}`, summaryTarget: t };
+	return {
+		artifactKey: `tool:${t}`,
+		summaryTarget: t,
+		readPaths: [],
+		writePaths: [],
+		isFullFileRead: false,
+	};
 }
 
 function formatRefId(seq: number): string {
 	return `obs_${String(seq).padStart(3, "0")}`;
 }
 
-function formatPagedOutHandle(refId: string, toolName: string, target: string, lines: number, bytes: number): string {
+function formatPagedOutHandle(
+	refId: string,
+	toolName: string,
+	target: string,
+	lines: number,
+	bytes: number,
+	supersededTag?: string,
+): string {
 	const kb = (bytes / 1024).toFixed(1);
-	return `[Paged out #${refId} | ${toolName} ${target} | ${lines} lines, ${kb}KB | read_ref({id:"${refId}"})]`;
+	const tag = supersededTag ? ` (${supersededTag})` : "";
+	return `[Paged out #${refId}${tag} | ${toolName} ${target} | ${lines} lines, ${kb}KB | read_ref({id:"${refId}"})]`;
 }
 
 function atomicWriteText(filePath: string, content: string): void {
@@ -662,6 +763,10 @@ export class VirtualPagingEngine {
 	private faultCount = 0;
 	private tokensSavedTotal = 0;
 	private paidRent: Record<string, number> = {};
+	private lastMutationSeq: Record<string, number> = {};
+	private workspaceEpoch = 0;
+	private cwd?: string;
+	private pendingChildren = new Map<string, { reads: Set<string>; writes: Set<string>; hasOtherCalls: boolean }>();
 	private lastRentTurn: number | null = null;
 	private checkpointDirty = false;
 	private foldedProjectionCache = new WeakMap<
@@ -671,10 +776,33 @@ export class VirtualPagingEngine {
 
 	public constructor(sessionDir: string, configInput: Partial<PagingConfig> = {}) {
 		this.config = { ...DEFAULT_PAGING_CONFIG, ...configInput };
+		this.cwd = configInput.cwd;
 		this.refsDir = join(sessionDir, "refs");
 		this.checkpointPath = join(sessionDir, "v4-paging.json");
 		mkdirSync(this.refsDir, { recursive: true });
 		this.loadCheckpoint();
+	}
+
+	public setCwd(cwd?: string): void {
+		if (cwd) this.cwd = cwd;
+	}
+
+	public getManifest(): readonly ManifestEntry[] {
+		return this.manifest;
+	}
+
+	/**
+	 * Return toolCallIds of resident (unfolded) refs marked superseded by a later edit
+	 * or fresher duplicate observation so surgical curation can prioritize them.
+	 */
+	public getSupersededToolCallIds(): Set<string> {
+		const out = new Set<string>();
+		for (const ref of Object.values(this.refs)) {
+			if (!ref.superseded) continue;
+			if (Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId)) continue;
+			out.add(ref.toolCallId);
+		}
+		return out;
 	}
 
 	public getStats() {
@@ -705,6 +833,8 @@ export class VirtualPagingEngine {
 			this.faultCount = typeof raw.faultCount === "number" ? raw.faultCount : 0;
 			this.tokensSavedTotal = typeof raw.tokensSavedTotal === "number" ? raw.tokensSavedTotal : 0;
 			this.paidRent = raw.paidRent && typeof raw.paidRent === "object" ? { ...raw.paidRent } : {};
+			this.lastMutationSeq = raw.lastMutationSeq && typeof raw.lastMutationSeq === "object" ? { ...raw.lastMutationSeq } : {};
+			this.workspaceEpoch = typeof raw.workspaceEpoch === "number" ? raw.workspaceEpoch : 0;
 			this.checkpointDirty = false;
 			return true;
 		} catch {
@@ -726,6 +856,8 @@ export class VirtualPagingEngine {
 			faultCount: this.faultCount,
 			tokensSavedTotal: this.tokensSavedTotal,
 			paidRent: { ...this.paidRent },
+			lastMutationSeq: { ...this.lastMutationSeq },
+			workspaceEpoch: this.workspaceEpoch,
 		};
 		try {
 			mkdirSync(this.refsDir, { recursive: true });
@@ -742,10 +874,13 @@ export class VirtualPagingEngine {
 	}
 
 	private hasFoldedArtifact(artifactKey: string): boolean {
+		const isEpochScoped = artifactKey.startsWith("cmd:") || artifactKey.startsWith("search:");
 		for (const ref of Object.values(this.refs)) {
-			if (ref.artifactKey === artifactKey && Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId)) {
-				return true;
-			}
+			if (ref.artifactKey !== artifactKey) continue;
+			if (!Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId)) continue;
+			if (ref.superseded) continue;
+			if (isEpochScoped && ref.epoch !== undefined && ref.epoch !== this.workspaceEpoch) continue;
+			return true;
 		}
 		return false;
 	}
@@ -753,6 +888,61 @@ export class VirtualPagingEngine {
 	private updateManifestStatus(refId: string, status: ManifestEntry["status"]): void {
 		const entry = this.manifest.find((m) => m.refId === refId);
 		if (entry) entry.status = status;
+	}
+
+	private markRefSuperseded(ref: RefRecord, tag: string): void {
+		if (ref.superseded) return;
+		ref.superseded = true;
+		// Prefix-cache monotonicity invariant: NEVER mutate an already-committed foldedMap handle.
+		if (!Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId)) {
+			ref.handle = formatPagedOutHandle(ref.refId, ref.toolName, ref.summaryTarget, ref.lines, ref.bytes, tag);
+			const entry = this.manifest.find((m) => m.refId === ref.refId);
+			if (entry && (entry.status === "resident" || entry.status === "pinned")) entry.status = "superseded";
+		}
+	}
+
+	/**
+	 * Record a successful file mutation (direct edit/write or nested codemode child edit/write):
+	 * - Bumps workspaceEpoch & lastMutationSeq[normPath].
+	 * - Clears stale pre-edit file pin and prior-epoch cmd/search pins.
+	 * - Marks earlier snapshots superseded iff EVERY path in ref.readPaths has been mutated after ref.seq.
+	 */
+	public recordFileMutation(rawPath: string): void {
+		const norm = normalizeRepoPath(rawPath, this.cwd);
+		if (!norm) return;
+		const mutSeq = this.nextRefSeq++;
+		this.lastMutationSeq[norm] = mutSeq;
+		this.workspaceEpoch += 1;
+
+		this.pinnedArtifacts.delete(`file:${norm}`);
+		for (const pinnedKey of [...this.pinnedArtifacts]) {
+			if (pinnedKey.startsWith("cmd:") || pinnedKey.startsWith("search:")) {
+				this.pinnedArtifacts.delete(pinnedKey);
+			}
+		}
+
+		for (const ref of Object.values(this.refs)) {
+			if (ref.superseded || !ref.readPaths || ref.readPaths.length === 0) continue;
+			const refSeq = ref.seq ?? 0;
+			if (ref.readPaths.every((p) => (this.lastMutationSeq[p] ?? 0) > refSeq)) {
+				this.markRefSuperseded(ref, "superseded by edit");
+			}
+		}
+		this.checkpointDirty = true;
+	}
+
+	public estimatePinnedResidentTokens(messages: readonly PagingMessageLike[], charsPerToken = 3.8): number {
+		let total = 0;
+		for (const msg of messages) {
+			if (msg.role !== "toolResult" || !msg.toolCallId) continue;
+			if (Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)) continue;
+			const refId = this.toolCallToRef[msg.toolCallId];
+			if (!refId) continue;
+			const ref = this.refs[refId];
+			if (!ref || ref.superseded || !this.pinnedArtifacts.has(ref.artifactKey)) continue;
+			total += estimateMessageTokens(msg, charsPerToken);
+		}
+		return total;
 	}
 
 	public recordAndWrapToolResult(input: RecordToolResultInput): RecordToolResultOutput {
@@ -769,15 +959,67 @@ export class VirtualPagingEngine {
 			}
 		}
 
-		// Nested calls (e.g. inside codemode) or read_ref itself never appear as foldable top-level toolResults.
-		if (input.parentToolCallId || input.toolName === "read_ref" || input.toolName === "compact_context") {
+		// Nested calls inside codemode: aggregate file read/write provenance and record mutations immediately.
+		if (input.parentToolCallId) {
+			let bucket = this.pendingChildren.get(input.parentToolCallId);
+			if (!bucket) {
+				bucket = { reads: new Set<string>(), writes: new Set<string>(), hasOtherCalls: false };
+				this.pendingChildren.set(input.parentToolCallId, bucket);
+				if (this.pendingChildren.size > 64) {
+					const oldest = this.pendingChildren.keys().next().value;
+					if (oldest !== undefined) this.pendingChildren.delete(oldest);
+				}
+			}
+			const childTool = input.toolName.trim().toLowerCase();
+			const rawChildPath =
+				typeof input.input?.path === "string"
+					? input.input.path
+					: typeof input.input?.file_path === "string"
+						? input.input.file_path
+						: undefined;
+			const childPath = rawChildPath && rawChildPath.trim() ? normalizeRepoPath(rawChildPath, this.cwd) : undefined;
+			if (!input.isError && childTool === "read" && childPath) {
+				bucket.reads.add(childPath);
+			} else if (!input.isError && (childTool === "edit" || childTool === "write") && childPath) {
+				bucket.writes.add(childPath);
+				this.recordFileMutation(childPath);
+			} else if (childTool !== "grep" && childTool !== "find" && childTool !== "ls") {
+				bucket.hasOtherCalls = true;
+			}
+			return { wrappedContent, didWrapHsa, detectedFault: false };
+		}
+
+		if (input.toolName === "read_ref" || input.toolName === "compact_context") {
 			return { wrappedContent, didWrapHsa, detectedFault: false };
 		}
 
 		const { text: rawText, hasNonText } = extractTextAndMedia(effectiveContent);
-		const { artifactKey, summaryTarget } = extractArtifactInfo(input.toolName, input.input, input.toolCallId);
+		const info = extractArtifactInfo(input.toolName, input.input, input.toolCallId, this.cwd);
+		const { artifactKey, summaryTarget } = info;
+		const isErrorPayload = Boolean(input.isError) || isShellErrorOutput(input.toolName, rawText);
 
-		// Fault detection: re-reading an already-folded artifact pins it without mutating historical handles.
+		// Consume any buffered nested codemode provenance for this outer tool call.
+		const childProv = this.pendingChildren.get(input.toolCallId);
+		if (childProv) this.pendingChildren.delete(input.toolCallId);
+
+		// Direct edit/write triggers file-mutation supersession & workspace epoch advance.
+		if (!isErrorPayload && info.writePaths.length > 0) {
+			for (const wp of info.writePaths) this.recordFileMutation(wp);
+		}
+
+		let readPaths = info.readPaths;
+		if (
+			!isErrorPayload &&
+			readPaths.length === 0 &&
+			childProv &&
+			childProv.reads.size > 0 &&
+			childProv.writes.size === 0 &&
+			!childProv.hasOtherCalls
+		) {
+			readPaths = [...childProv.reads];
+		}
+
+		// Fault detection: re-reading an already-folded non-superseded artifact pins it without mutating handles.
 		let detectedFault = false;
 		if (this.hasFoldedArtifact(artifactKey)) {
 			detectedFault = true;
@@ -785,9 +1027,32 @@ export class VirtualPagingEngine {
 			this.pinnedArtifacts.add(artifactKey);
 		}
 
+		// Fresher non-error duplicate cmd:<fullHash> or full/identical-slice file read supersedes older unfolded copies.
+		if (
+			!isErrorPayload &&
+			(artifactKey.startsWith("cmd:") || (artifactKey.startsWith("file:") && info.isFullFileRead))
+		) {
+			for (const prev of Object.values(this.refs)) {
+				if (prev.artifactKey === artifactKey && prev.toolCallId !== input.toolCallId && !prev.superseded) {
+					this.markRefSuperseded(prev, "superseded");
+				}
+			}
+		} else if (!isErrorPayload && artifactKey.startsWith("file:")) {
+			for (const prev of Object.values(this.refs)) {
+				if (
+					prev.artifactKey === artifactKey &&
+					prev.summaryTarget === summaryTarget &&
+					prev.toolCallId !== input.toolCallId &&
+					!prev.superseded
+				) {
+					this.markRefSuperseded(prev, "superseded");
+				}
+			}
+		}
+
 		const existingRefId = this.toolCallToRef[input.toolCallId];
 		if (existingRefId && this.refs[existingRefId]) {
-			if (detectedFault) this.saveCheckpoint();
+			if (detectedFault || this.checkpointDirty) this.saveCheckpoint();
 			return {
 				refRecord: this.refs[existingRefId],
 				wrappedContent,
@@ -810,7 +1075,6 @@ export class VirtualPagingEngine {
 		}
 
 		const estimatedTokens = estimateTextTokens(rawText);
-		const isErrorPayload = Boolean(input.isError) || isShellErrorOutput(input.toolName, rawText);
 		const handle = formatPagedOutHandle(refId, input.toolName, summaryTarget, lines, bytes);
 		const handleTokens = estimateTextTokens(handle);
 		const foldable =
@@ -834,6 +1098,9 @@ export class VirtualPagingEngine {
 			foldable,
 			createdAt: timestamp,
 			handle,
+			seq,
+			epoch: this.workspaceEpoch,
+			...(readPaths.length > 0 ? { readPaths } : {}),
 		};
 
 		this.refs[refId] = record;
@@ -902,12 +1169,20 @@ export class VirtualPagingEngine {
 			maxHotTokens,
 			minHotTurns: Math.min(hotTurns, Math.max(1, this.config.minHotWindowTurns)),
 		});
+		const supHotTurns =
+			hotTurnsOverride !== undefined
+				? Math.min(hotTurnsOverride, Math.max(0, this.config.supersededHotTurns))
+				: Math.max(1, this.config.supersededHotTurns);
+		const supersededHotStartIdx = computeHotStartIndex(messages, supHotTurns, {
+			minHotTurns: supHotTurns,
+		});
+		const scanLimit = Math.max(hotStartIdx, supersededHotStartIdx);
 
 		const candidates: ColdCandidate[] = [];
 		let coldTokensB = 0;
 		let earliestIdx = -1;
 
-		for (let i = 0; i < hotStartIdx; i++) {
+		for (let i = 0; i < scanLimit; i++) {
 			const msg = messages[i]!;
 			if (msg.role !== "toolResult" || !msg.toolCallId) continue;
 			if (Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)) continue;
@@ -915,7 +1190,12 @@ export class VirtualPagingEngine {
 			if (!refId) continue;
 			const ref = this.refs[refId];
 			if (!ref || !ref.foldable || ref.isError) continue;
-			if (this.pinnedArtifacts.has(ref.artifactKey)) continue;
+			if (ref.superseded) {
+				if (i >= supersededHotStartIdx) continue;
+			} else {
+				if (i >= hotStartIdx) continue;
+				if (this.pinnedArtifacts.has(ref.artifactKey)) continue;
+			}
 
 			const curTok = projectedTokensPerMessage[i]!;
 			const handleTok = MESSAGE_FRAMING_TOKENS + estimateTextTokens(ref.handle, cpt);
