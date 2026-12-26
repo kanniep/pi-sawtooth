@@ -94,11 +94,24 @@ Inside Pi:
 - `/memory [status | init <git-remote-url> | sync]` — inspect the shared `~/.tinymemory` store or initialize/run multi-machine git sync (`memories/` tracked, machine-local `state/` excluded).
 - `/footer` — toggle the sawtooth footer (off restores the stock Pi footer).
 
+### Multi-machine sync & dotfiles managers
+
+`~/.tinymemory` is its own standalone git repository (one private repo, e.g. `kanniep/tinymemory-private`), **not** a submodule or nested repo inside a dotfiles manager such as `yadm`:
+
+- `git` cannot track files inside a nested `.git` directory (adding it to `yadm` would record a broken gitlink), and every memory write would dirty the dotfiles submodule pointer.
+- Keeping it standalone preserves Pi's detached `0 ms` background auto-sync on `session_start` / `LEDGER` writes / `session_shutdown`.
+- On a new machine, run `/memory init <private-git-remote-url>` once (or `git clone <url> ~/.tinymemory`).
+- If you use `yadm`, exclude it so `yadm status` stays clean:
+  ```bash
+  echo '.tinymemory' >> ~/.local/share/yadm/repo.git/info/exclude
+  ```
+
 From a checkout:
 
 ```bash
 npm install && npm run check      # typecheck + test suite
 npm run bench:hotpath             # per-turn CPU & checkpoint I/O microbenchmark
+npm run bench:memory              # tinymemory bridge rent/staleness/latency fixture benchmark
 npm run report                    # cross-session cost, cache-hit%, and fold KPIs
 npm run bench                     # counterfactual replay benchmark
 npm run sim -- --fast             # calibrated prefix-cache simulation
