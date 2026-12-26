@@ -722,9 +722,11 @@ export async function runSimulation(opts: {
 	const root = opts.rootDir ?? mkdtempSync(join(tmpdir(), "sawtooth-sim-"));
 	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
-	// v5.4: hermetic tinymemory bridge isolation (never touch the real shared store).
+	// v5.4: hermetic tinymemory bridge isolation (never touch the real shared store or spawn bg git).
 	const prevTinyHome = process.env.TINYMEMORY_HOME;
+	const prevDisableBgSync = process.env.PI_SAWTOOTH_DISABLE_BG_SYNC;
 	process.env.TINYMEMORY_HOME = join(root, "tinymemory");
+	process.env.PI_SAWTOOTH_DISABLE_BG_SYNC = "1";
 
 	const seed = opts.seed ?? 1337;
 	const rng = createRng(seed);
@@ -1244,6 +1246,8 @@ export async function runSimulation(opts: {
 		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 		if (prevTinyHome === undefined) delete process.env.TINYMEMORY_HOME;
 		else process.env.TINYMEMORY_HOME = prevTinyHome;
+		if (prevDisableBgSync === undefined) delete process.env.PI_SAWTOOTH_DISABLE_BG_SYNC;
+		else process.env.PI_SAWTOOTH_DISABLE_BG_SYNC = prevDisableBgSync;
 		if (ownRoot && !opts.keepFiles) rmSync(root, { recursive: true, force: true });
 	}
 }

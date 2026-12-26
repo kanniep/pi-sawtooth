@@ -20,7 +20,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { tokenizeCodeQuery } from "./project-record.ts";
 
 // ---- 3.1 Ledger Location & Types ---- //
@@ -200,14 +200,42 @@ function stripSymbol(spec: string): string {
 	return i >= 0 ? spec.slice(0, i) : spec;
 }
 
-/** Compute sha256_12 + byte size for 'path/file.ts' or 'path/file.ts#symbol'. */
+/** Canonicalize a file path to a repo-relative POSIX path when inside cwd (portable across machines/OSes). */
+export function normalizeRepoRelPath(cwd: string, rawPath: string): string {
+	const trimmed = stripSymbol(rawPath).trim();
+	if (!trimmed) return "";
+	const posix = trimmed.replace(/\\/g, "/");
+	const abs = isAbsolute(trimmed) || /^[A-Za-z]:\//.test(posix) ? resolve(posix) : resolve(cwd, posix);
+	const rel = relative(resolve(cwd), abs).replace(/\\/g, "/");
+	if (rel && rel !== "." && !rel.startsWith("../") && rel !== ".." && !isAbsolute(rel)) {
+		return rel;
+	}
+	return posix.replace(/^(?:\.\/)+/, "");
+}
+
+/**
+ * LF-normalize text buffers (\r\n -> \n) before hashing so prov anchors stay valid across
+ * Linux/macOS (LF) and Windows (core.autocrlf CRLF) checkouts. Zero-copy no-op on LF/binary files.
+ */
+export function lfNormalizeBuffer(buf: Buffer): Buffer {
+	if (!buf.includes(0x0d) || buf.includes(0x00)) return buf;
+	const bytes: number[] = [];
+	for (let i = 0; i < buf.length; i++) {
+		if (buf[i] === 0x0d && i + 1 < buf.length && buf[i + 1] === 0x0a) continue;
+		bytes.push(buf[i]!);
+	}
+	return Buffer.from(bytes);
+}
+
+/** Compute sha256_12 + LF-normalized byte size for 'path/file.ts' or 'path/file.ts#symbol'. */
 export function computeFileProvenance(cwd: string, fileSpec: string): FileProvenance {
 	const i = fileSpec.indexOf("#");
-	const path = i >= 0 ? fileSpec.slice(0, i) : fileSpec;
+	const rawPath = i >= 0 ? fileSpec.slice(0, i) : fileSpec;
+	const path = normalizeRepoRelPath(cwd, rawPath);
 	const symbol = i >= 0 ? fileSpec.slice(i + 1) : undefined;
 	const abs = isAbsolute(path) ? path : join(cwd, path);
 	try {
-		const buf = readFileSync(abs);
+		const buf = lfNormalizeBuffer(readFileSync(abs));
 		const sha = createHash("sha256").update(buf).digest("hex").slice(0, 12);
 		return { path, symbol, sha256_12: sha, size: buf.length, exists: true, prov: `${path}@${sha}:${buf.length}` };
 	} catch {
@@ -258,7 +286,7 @@ export function verifyLedgerEntry(entry: LedgerEntry, cwd: string): { status: Ve
 	const symByPath = new Map<string, string>();
 	for (const f of files) {
 		const i = f.indexOf("#");
-		if (i >= 0) symByPath.set(f.slice(0, i), f.slice(i + 1));
+		if (i >= 0) symByPath.set(normalizeRepoRelPath(cwd, f.slice(0, i)), f.slice(i + 1));
 	}
 	const specs =
 		provs.length > 0
@@ -269,8 +297,10 @@ export function verifyLedgerEntry(entry: LedgerEntry, cwd: string): { status: Ve
 	const bump = (s: VerifyStatus): void => {
 		if (STATUS_RANK[s] > STATUS_RANK[worst]) worst = s;
 	};
-	for (const { path, sha } of specs.slice(0, 4)) {
-		const symbol = symByPath.get(path);
+	for (const { path: rawSpecPath, sha } of specs.slice(0, 4)) {
+		const specSymIdx = rawSpecPath.indexOf("#");
+		const path = normalizeRepoRelPath(cwd, rawSpecPath);
+		const symbol = (specSymIdx >= 0 ? rawSpecPath.slice(specSymIdx + 1) : undefined) ?? symByPath.get(path);
 		const cur = computeFileProvenance(cwd, symbol ? `${path}#${symbol}` : path);
 		if (!cur.exists) {
 			bump("STALE");
@@ -365,7 +395,11 @@ function genId(kind: LedgerKind, key: string): string {
 }
 
 function normalizeEntry(input: LedgerEntryInput, cwd: string): LedgerEntry {
-	const files = (input.files ?? []).slice(0, 4);
+	const files = (input.files ?? []).slice(0, 4).map((f) => {
+		const i = f.indexOf("#");
+		const p = normalizeRepoRelPath(cwd, i >= 0 ? f.slice(0, i) : f);
+		return i >= 0 ? `${p}#${f.slice(i + 1)}` : p;
+	});
 	const prov = files.map((f) => computeFileProvenance(cwd, f).prov);
 	const provisional: LedgerEntry = {
 		kind: input.kind,

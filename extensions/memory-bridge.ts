@@ -10,15 +10,20 @@
  * keys are ignored by the binary's parser ("forward compatibility", verified
  * against src/memory.rs v0.3.0), so Claude Code / Codex readers are unaffected.
  *
- * Principles: 0 startup prompt bloat (fault-in via tail notes only),
+ * Principles: 0 net startup prompt bloat (fault-in via tail notes only),
  * prefix-cache monotonicity (never mutates the prompt mid-session),
- * staleness firewall (prov hash verification before any memory surfaces),
+ * 3-tier staleness firewall (VERIFIED-CURRENT / MODIFIED-SYMBOL-PRESENT / STALE,
+ * LF-normalized + repo-relative POSIX paths for multi-machine portability),
+ * multi-machine split-slug union + mtimeMs-gated live reload,
  * write safety without locks (O_EXCL create-new, same as the binary).
  */
 
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	accessSync,
 	closeSync,
+	constants,
 	existsSync,
 	mkdirSync,
 	openSync,
@@ -29,17 +34,75 @@ import {
 	unlinkSync,
 	writeSync,
 } from "node:fs";
-import { basename, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
-import { execFileSync } from "node:child_process";
-import type { LedgerEntry, LedgerEntryInput, LedgerKind } from "./project-ledger.ts";
+import { basename, delimiter, isAbsolute, join } from "node:path";
+import {
+	lfNormalizeBuffer,
+	normalizeRepoRelPath,
+	type LedgerEntry,
+	type LedgerEntryInput,
+	type LedgerKind,
+} from "./project-ledger.ts";
 
-// ---- Store location & project identity (mirrors tinymemory src/store.rs + project.rs) ---- //
+// ---- Store location, binary probe & project identity (mirrors tinymemory src/store.rs + project.rs) ---- //
 
 export function tinyMemoryHome(): string {
 	const env = process.env.TINYMEMORY_HOME;
-	if (env && env.trim()) return env;
+	if (env && env.trim()) return env.trim();
+	// Hermetic test/harness isolation: never leak test writes into real ~/.tinymemory
+	// when PI_SAWTOOTH_PROJECT_DIR or a non-default PI_CODING_AGENT_DIR is active.
+	const projOverride = process.env.PI_SAWTOOTH_PROJECT_DIR;
+	if (projOverride && projOverride.trim()) {
+		return join(projOverride.trim(), "_tinymemory");
+	}
+	const agentOverride = process.env.PI_CODING_AGENT_DIR;
+	if (agentOverride && agentOverride.trim()) {
+		const trimmed = agentOverride.trim();
+		if (trimmed !== join(homedir(), ".pi", "agent")) {
+			return join(trimmed, "_tinymemory");
+		}
+	}
 	return join(homedir(), ".tinymemory");
+}
+
+let cachedBinaryCheck: boolean | null = null;
+
+/**
+ * Zero-spawn PATH + common user bin probe (<0.05 ms) so fresh installs where the
+ * `tinymemory` binary is installed — before `~/.tinymemory` has been created by
+ * a first save — still enable the bridge instead of deadlocking at startup.
+ */
+export function hasTinyMemoryBinary(): boolean {
+	if (process.env.PI_SAWTOOTH_FORCE_NO_TINYMEMORY_BIN === "1") return false;
+	if (cachedBinaryCheck !== null) return cachedBinaryCheck;
+	const exe = process.platform === "win32" ? "tinymemory.exe" : "tinymemory";
+	const home = homedir();
+	const dirs = [
+		...(process.env.PATH ?? "").split(delimiter).filter(Boolean),
+		join(home, ".cargo", "bin"),
+		join(home, ".local", "share", "mise", "shims"),
+		join(home, ".local", "bin"),
+	];
+	for (const d of dirs) {
+		try {
+			accessSync(join(d, exe), constants.X_OK);
+			cachedBinaryCheck = true;
+			return true;
+		} catch {
+			/* try next */
+		}
+	}
+	cachedBinaryCheck = false;
+	return false;
+}
+
+/** Whether the tinymemory bridge can operate (explicit TINYMEMORY_HOME, existing store, or installed binary). */
+export function isTinyMemoryAvailable(home = tinyMemoryHome()): boolean {
+	if (process.env.TINYMEMORY_HOME && process.env.TINYMEMORY_HOME.trim()) {
+		if (process.env.PI_SAWTOOTH_FORCE_NO_TINYMEMORY_BIN === "1") return existsSync(home);
+		return true;
+	}
+	return existsSync(home) || hasTinyMemoryBinary();
 }
 
 /** tinymemory sanitize(): unicode alphanumerics + `-`/`_`, lowercased, collapsed. */
@@ -59,14 +122,20 @@ function tinySanitize(s: string): string {
 	return out || "project";
 }
 
-/** FNV-1a 64-bit hex (8 chars) — tinymemory's non-git path hash. */
-function fnv8(s: string): string {
-	let h = 0xcbf29ce484222335n;
-	for (let i = 0; i < s.length; i++) {
-		h ^= BigInt(s.charCodeAt(i));
-		h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+/**
+ * FNV-1a 64-bit XOR-folded to 32-bit hex (8 chars) — exact match to
+ * tinymemory `src/project.rs::fnv8` (UTF-8 bytes, 0xcbf29ce484222325 offset basis,
+ * `((h >> 32) as u32) ^ (h as u32)`).
+ */
+export function fnv8(s: string): string {
+	let h = 0xcbf29ce484222325n;
+	for (const b of Buffer.from(s, "utf8")) {
+		h ^= BigInt(b);
+		h = (h * 0x00000100000001b3n) & 0xffffffffffffffffn;
 	}
-	return h.toString(16).padStart(16, "0").slice(0, 8);
+	const hi = Number((h >> 32n) & 0xffffffffn) >>> 0;
+	const lo = Number(h & 0xffffffffn) >>> 0;
+	return ((hi ^ lo) >>> 0).toString(16).padStart(8, "0");
 }
 
 /** Canonicalize without ever throwing (session_start must stay non-fatal). */
@@ -100,60 +169,76 @@ function rootCommitSha8s(root: string): string[] {
 	return roots;
 }
 
-/** Reuse an existing memories/<dir> whose name ends with `-<sha8>` (repo renamed/moved). */
-function findSlugBySuffix(sha8: string): string | null {
-	const dir = join(tinyMemoryHome(), "memories");
-	if (!existsSync(dir)) return null;
+/**
+ * Find ALL existing `memories/*-<sha8>` directories sorted lexicographically.
+ * If two machines cloned a repo under different folder names offline before first
+ * sync, sorting guarantees deterministic write target selection while `loadTinySlug`
+ * unions reads across all sibling `*-<sha8>` dirs.
+ */
+export function findSlugsBySuffix(sha8: string, home = tinyMemoryHome()): string[] {
+	const dir = join(home, "memories");
+	if (!existsSync(dir)) return [];
 	try {
+		const matches: string[] = [];
 		for (const entry of readdirSync(dir, { withFileTypes: true })) {
-			if (entry.isDirectory() && entry.name.endsWith("-" + sha8)) return entry.name;
+			if (entry.isDirectory() && entry.name.endsWith("-" + sha8)) matches.push(entry.name);
 		}
+		matches.sort();
+		return matches;
 	} catch {
-		/* unreadable store dir -> fall through to fresh slug */
+		return [];
 	}
-	return null;
 }
 
 export interface TinySlug {
 	slug: string;
 	name: string;
 	how: string;
+	sha8?: string;
 }
 
-const slugCache = new Map<string, TinySlug>();
+interface CachedGitIdentity {
+	top: string;
+	name: string;
+	roots: string[];
+}
 
-/**
- * Resolve the tinymemory project slug for cwd, mirroring tinymemory's own
- * identity scheme: git root-commit SHA8 (stable across clones, moves, renames,
- * worktrees, branch checkouts), else FNV-1a path hash. Cached per cwd.
- */
+const gitIdentityCache = new Map<string, CachedGitIdentity>();
+
 export function resolveTinySlug(cwd: string): TinySlug | null {
-	const cached = slugCache.get(cwd);
-	if (cached) return cached;
-	let result: TinySlug | null;
-	let top = git(cwd, ["rev-parse", "--show-toplevel"]);
-	if (top) {
-		for (let i = 0; i < 10; i++) {
-			const sup = git(top, ["rev-parse", "--show-superproject-working-tree"]);
-			if (!sup) break;
-			top = sup;
+	let gitInfo = gitIdentityCache.get(cwd);
+	if (!gitInfo) {
+		let top = git(cwd, ["rev-parse", "--show-toplevel"]);
+		if (top) {
+			for (let i = 0; i < 10; i++) {
+				const sup = git(top, ["rev-parse", "--show-superproject-working-tree"]);
+				if (!sup) break;
+				top = sup;
+			}
+			const name = basename(top);
+			const roots = rootCommitSha8s(top);
+			gitInfo = { top, name, roots };
+			if (roots.length > 0) gitIdentityCache.set(cwd, gitInfo);
 		}
-		const name = basename(top);
-		const roots = rootCommitSha8s(top);
-		if (roots.length > 0) {
-			const reuse = roots.map((s) => findSlugBySuffix(s)).find(Boolean);
-			result = { slug: reuse ?? `${tinySanitize(name)}-${roots[0]}`, name, how: "git root-commit" };
-		} else {
-			const canon = realpathOrSelf(top);
-			result = { slug: `${tinySanitize(name)}-${fnv8(canon)}`, name, how: "path hash (empty git repo)" };
-		}
-	} else {
-		const canon = realpathOrSelf(cwd);
-		const name = basename(canon);
-		result = { slug: `${tinySanitize(name)}-${fnv8(canon)}`, name, how: "path hash (not a git repo)" };
 	}
-	slugCache.set(cwd, result);
-	return result;
+	if (gitInfo) {
+		if (gitInfo.roots.length > 0) {
+			const home = tinyMemoryHome();
+			for (const sha8 of gitInfo.roots) {
+				const existing = findSlugsBySuffix(sha8, home);
+				if (existing.length > 0) {
+					return { slug: existing[0]!, name: gitInfo.name, how: "git root-commit", sha8 };
+				}
+			}
+			const sha8 = gitInfo.roots[0]!;
+			return { slug: `${tinySanitize(gitInfo.name)}-${sha8}`, name: gitInfo.name, how: "git root-commit", sha8 };
+		}
+		const canon = realpathOrSelf(gitInfo.top);
+		return { slug: `${tinySanitize(gitInfo.name)}-${fnv8(canon)}`, name: gitInfo.name, how: "path hash (empty git repo)" };
+	}
+	const canon = realpathOrSelf(cwd);
+	const name = basename(canon);
+	return { slug: `${tinySanitize(name)}-${fnv8(canon)}`, name, how: "path hash (not a git repo)" };
 }
 
 // ---- Memory file format (mirrors tinymemory src/memory.rs, + prov extension key) ---- //
@@ -172,19 +257,18 @@ export interface TinyMemory {
 	session?: string;
 	transcript?: string;
 	branch?: string;
-	/** pi-sawtooth extension: "path@sha256_12:size" repo provenance (binary ignores). */
+	/** pi-sawtooth extension: "path[#symbol]@sha256_12:size" repo provenance (binary ignores). */
 	prov?: string[];
 	body: string;
 	/** File the memory was loaded from. */
 	path?: string;
 }
 
-/** YAML scalar: plain when safe, JSON-quoted otherwise (same rules as memory.rs). */
 function yamlScalar(s: string): string {
 	const needsQuote =
 		s.length === 0 ||
 		/[:#"\n\r\t]/.test(s) ||
-		/^[-?!|>%@`'{},\[\s]/.test(s) ||
+		/^[-?!|>%@`'{},\[\s&*]/.test(s) ||
 		/\s$/.test(s);
 	return needsQuote ? JSON.stringify(s) : s;
 }
@@ -223,7 +307,6 @@ export function serializeTinyMemory(mem: TinyMemory): string {
 	return lines.join("\n");
 }
 
-/** Lenient parse mirroring Memory::parse — unknown keys ignored, never fatal. */
 export function parseTinyMemory(text: string, fallbackCreated: number): TinyMemory | null {
 	const t = text.startsWith("\uFEFF") ? text.slice(1) : text;
 	if (!t.startsWith("---")) return null;
@@ -261,9 +344,11 @@ export function parseTinyMemory(text: string, fallbackCreated: number): TinyMemo
 			case "id":
 				mem.id = unquote(value);
 				break;
-			case "type":
-				if (value === "session" || value === "fact" || value === "card") mem.type = value;
+			case "type": {
+				const uv = unquote(value);
+				if (uv === "session" || uv === "fact" || uv === "card") mem.type = uv;
 				break;
+			}
 			case "title":
 				mem.title = unquote(value);
 				break;
@@ -296,24 +381,50 @@ export function parseTinyMemory(text: string, fallbackCreated: number): TinyMemo
 				mem.prov = parseTags(value);
 				break;
 			default:
-				break; // unknown keys: forward compatibility
+				break;
 		}
 	}
 	if (mem.title.length === 0) mem.title = "(untitled)";
 	return mem;
 }
 
-// ---- Load (newest-per-slot recall collapse, same semantics as the binary) ---- //
+// ---- Load (newest-per-slot recall collapse + multi-machine split-slug union) ---- //
 
-function sameSlot(a: TinyMemory, b: TinyMemory): boolean {
+export function sameSlot(a: TinyMemory, b: TinyMemory): boolean {
 	if (a.type !== b.type || a.title !== b.title) return false;
 	if (a.type !== "session") return true;
 	return a.branch == null || b.branch == null || a.branch === b.branch;
 }
 
-/** Load one slug dir; unparseable files skipped, newest entry per slot wins. */
-export function loadTinySlug(slug: string): TinyMemory[] {
-	const dir = join(tinyMemoryHome(), "memories", slug);
+export function collapseSuperseded(mems: TinyMemory[]): TinyMemory[] {
+	const sorted = [...mems].sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+	const byTitle = new Map<string, TinyMemory[]>();
+	const current: TinyMemory[] = [];
+	for (const m of sorted) {
+		const newer = byTitle.get(m.title) ?? [];
+		if (!newer.some((n) => sameSlot(n, m))) {
+			newer.push(m);
+			byTitle.set(m.title, newer);
+			current.push(m);
+		}
+	}
+	return current;
+}
+
+function resolveMatchingSlugDirs(slug: string, home = tinyMemoryHome()): string[] {
+	const memRoot = join(home, "memories");
+	if (slug !== "_global") {
+		const m = /-([0-9a-f]{8})$/.exec(slug);
+		if (m) {
+			const siblings = findSlugsBySuffix(m[1]!, home);
+			if (siblings.length > 0) return siblings.map((s) => join(memRoot, s));
+		}
+	}
+	const single = join(memRoot, slug);
+	return existsSync(single) ? [single] : [];
+}
+
+function readRawSlugDir(dir: string): TinyMemory[] {
 	if (!existsSync(dir)) return [];
 	const out: TinyMemory[] = [];
 	try {
@@ -342,56 +453,132 @@ export function loadTinySlug(slug: string): TinyMemory[] {
 	} catch {
 		return [];
 	}
-	// Recall collapse: newest per slot (created desc, then id desc for determinism).
-	out.sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : -1));
-	const newest = new Map<string, TinyMemory>();
-	for (const mem of out) {
-		const key = `${mem.type}|\u0000|${mem.title}`;
-		if (!newest.has(key)) newest.set(key, mem);
-	}
-	return [...newest.values()].sort((a, b) => b.created - a.created);
+	return out;
 }
 
-/** Project memories plus the global store (mirrors load_project_and_global). */
+export function loadTinySlug(slug: string): TinyMemory[] {
+	const dirs = resolveMatchingSlugDirs(slug);
+	if (dirs.length === 0) return [];
+	const raw: TinyMemory[] = [];
+	for (const d of dirs) raw.push(...readRawSlugDir(d));
+	return collapseSuperseded(raw);
+}
+
 export function loadProjectAndGlobal(slug: string): TinyMemory[] {
 	const mems = loadTinySlug(slug);
 	if (slug !== "_global") mems.push(...loadTinySlug("_global"));
 	return mems;
 }
 
-// ---- Staleness firewall ---- //
+export function computeTinyStoreStamp(slug: string, home = tinyMemoryHome()): string {
+	const memRoot = join(home, "memories");
+	const statMtime = (p: string): string => {
+		try {
+			const st = statSync(p);
+			return `${Math.round(st.mtimeMs)}:${st.size}`;
+		} catch {
+			return "0";
+		}
+	};
+	const dirs = resolveMatchingSlugDirs(slug, home);
+	const parts = [statMtime(memRoot), ...dirs.map((d) => `${basename(d)}=${statMtime(d)}`)];
+	if (slug !== "_global") parts.push(`_global=${statMtime(join(memRoot, "_global"))}`);
+	return parts.join("|");
+}
 
-export type TinyVerifyStatus = "VERIFIED-CURRENT" | "STALE" | "UNVERIFIED";
+// ---- 3-tier Staleness Firewall (LF-normalized + #symbol survival) ---- //
 
-/** Verify every prov anchor ("path@sha256_12:size") against the working tree. */
+export type TinyVerifyStatus = "VERIFIED-CURRENT" | "MODIFIED-SYMBOL-PRESENT" | "STALE" | "UNVERIFIED";
+
+function escapeRegex(s: string): string {
+	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractBodyFileSymbols(body: string, cwd: string): Map<string, string> {
+	const map = new Map<string, string>();
+	for (const line of body.split("\n")) {
+		const m = /^files:\s*(.+)$/.exec(line.trim());
+		if (!m) continue;
+		for (const item of m[1]!.split(",")) {
+			const spec = item.trim();
+			const hashIdx = spec.indexOf("#");
+			if (hashIdx > 0 && hashIdx < spec.length - 1) {
+				const rel = normalizeRepoRelPath(cwd, spec.slice(0, hashIdx));
+				if (rel) map.set(rel, spec.slice(hashIdx + 1).trim());
+			}
+		}
+	}
+	return map;
+}
+
 export function verifyTinyMemory(mem: TinyMemory, cwd: string): TinyVerifyStatus {
 	if (!mem.prov || mem.prov.length === 0) return "UNVERIFIED";
+	const bodySymbols = extractBodyFileSymbols(mem.body, cwd);
+	let worst: TinyVerifyStatus = "VERIFIED-CURRENT";
 	for (const p of mem.prov) {
 		const at = p.lastIndexOf("@");
 		if (at < 0) return "UNVERIFIED";
-		const path = p.slice(0, at);
+		const rawSpec = p.slice(0, at);
 		const tail = p.slice(at + 1);
+		if (tail === "missing") return "STALE";
 		const colon = tail.indexOf(":");
 		if (colon < 0) return "UNVERIFIED";
 		const sha12 = tail.slice(0, colon);
 		const size = tail.slice(colon + 1);
-		const abs = isAbsolute(path) ? path : join(cwd, path);
-		let st;
+		const hashIdx = rawSpec.indexOf("#");
+		const rawPath = hashIdx >= 0 ? rawSpec.slice(0, hashIdx) : rawSpec;
+		const relPath = normalizeRepoRelPath(cwd, rawPath);
+		const symbol = (hashIdx >= 0 ? rawSpec.slice(hashIdx + 1).trim() : "") || bodySymbols.get(relPath);
+		const abs = isAbsolute(relPath) ? relPath : join(cwd, relPath);
+		let buf: Buffer;
 		try {
-			st = statSync(abs);
+			buf = lfNormalizeBuffer(readFileSync(abs));
 		} catch {
 			return "STALE";
 		}
-		if (String(st.size) !== size) return "STALE";
-		let cur = "";
-		try {
-			cur = createHash("sha256").update(readFileSync(abs)).digest("hex").slice(0, 12);
-		} catch {
-			return "STALE";
+		const curSha = createHash("sha256").update(buf).digest("hex").slice(0, 12);
+		if (String(buf.length) === size && curSha === sha12) {
+			continue;
 		}
-		if (cur !== sha12) return "STALE";
+		if (symbol) {
+			const text = buf.toString("utf8");
+			if (new RegExp(`\\b${escapeRegex(symbol)}\\b`).test(text)) {
+				worst = "MODIFIED-SYMBOL-PRESENT";
+				continue;
+			}
+		}
+		return "STALE";
 	}
-	return "VERIFIED-CURRENT";
+	return worst;
+}
+
+// ---- Untrusted-memory sanitization (OWASP ASI06:2026 + [m] telemetry protection) ---- //
+
+const FAKE_ROLE_TAG_RE = /<\/?\s*(?:system|instructions?|developer|tool_call|tool_result|transcript|project_instructions)\b[^>]*>/gi;
+
+export function sanitizeMemoryLine(text: string, maxChars = 140): string {
+	const cleaned = text
+		.replace(/[\x00-\x1f\x7f]+/g, " ")
+		.replace(FAKE_ROLE_TAG_RE, "")
+		.replace(/\[m\]/g, "[mem]")
+		.replace(/\s+/g, " ")
+		.trim();
+	return cleaned.length > maxChars ? cleaned.slice(0, maxChars - 1) + "…" : cleaned;
+}
+
+export function sanitizeMemorySnippet(body: string, maxLines = 4): string {
+	return body
+		.split("\n")
+		.map((l) =>
+			l
+				.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, "")
+				.replace(FAKE_ROLE_TAG_RE, "")
+				.replace(/^(\s*)\[m\]/, "$1[mem]")
+				.trim(),
+		)
+		.filter((l) => l.length > 0)
+		.slice(0, maxLines)
+		.join("\n");
 }
 
 // ---- Save (O_EXCL create-new, duplicate guard, supersession — no locks) ---- //
@@ -409,12 +596,6 @@ function generateId(): string {
 	return `${stamp}-${((Math.random() * 0xffff) | 0).toString(16).padStart(4, "0")}`;
 }
 
-/**
- * Save a memory into memories/<slug>/<id>.md. Concurrency safety without locks:
- * whole file buffered, written with O_EXCL ("wx"); on collision a new id is
- * generated. Duplicate guard: same type + identical body => duplicate.
- * Superseded same-slot entries remain on disk (hidden by recall collapse).
- */
 export function saveTinyMemory(mem: TinyMemory, slug: string): TinySaveResult {
 	const dir = join(tinyMemoryHome(), "memories", slug);
 	mkdirSync(dir, { recursive: true });
@@ -422,7 +603,12 @@ export function saveTinyMemory(mem: TinyMemory, slug: string): TinySaveResult {
 	const existing = loadTinySlug(slug);
 	for (const e of existing) {
 		if (e.type !== mem.type) continue;
-		const retry = mem.type === "fact" ? true : mem.type === "session" ? e.branch == null || mem.branch == null || e.branch === mem.branch : sameSlot(e, mem);
+		const retry =
+			mem.type === "fact"
+				? true
+				: mem.type === "session"
+					? e.branch == null || mem.branch == null || e.branch === mem.branch
+					: sameSlot(e, mem);
 		if (retry && e.body === mem.body) return { outcome: "duplicate", id: e.id, superseded: [] };
 	}
 	const superseded = existing.filter((e) => sameSlot(e, mem)).map((e) => e.id).sort();
@@ -438,7 +624,6 @@ export function saveTinyMemory(mem: TinyMemory, slug: string): TinySaveResult {
 		} catch (err) {
 			lastErr = err;
 			if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
-			// Never leave a partial file behind (create-new guarantees we own the path).
 			try {
 				if (fd !== undefined) closeSync(fd);
 			} catch {
@@ -463,7 +648,7 @@ export function saveTinyMemory(mem: TinyMemory, slug: string): TinySaveResult {
 	throw new Error(`tinymemory: could not allocate a unique memory id after 5 attempts: ${String(lastErr)}`);
 }
 
-// ---- Ledger <-> tinymemory conversion ---- //
+// ---- Ledger <-> tinymemory conversion & cross-store deduplication ---- //
 
 export interface TinySessionMeta {
 	project: string;
@@ -472,9 +657,13 @@ export interface TinySessionMeta {
 	branch?: string;
 }
 
-/** Convert a repo-verified LEDGER entry into a prov-anchored tinymemory fact. */
 export function ledgerEntryToFact(entry: LedgerEntry, meta: TinySessionMeta): TinyMemory {
-	const head = entry.kind === "DECISION" ? entry.choice ?? entry.id : entry.tried ?? entry.id;
+	const head =
+		entry.kind === "DECISION"
+			? entry.choice ?? entry.id
+			: entry.kind === "DEAD_END"
+				? entry.tried ?? entry.id
+				: entry.quote ?? entry.id;
 	const title = `${entry.kind}: ${head}`.slice(0, 100);
 	const bodyLines: string[] = [];
 	if (entry.kind === "DECISION") {
@@ -488,6 +677,24 @@ export function ledgerEntryToFact(entry: LedgerEntry, meta: TinySessionMeta): Ti
 		bodyLines.push(`quote: ${entry.quote ?? ""}`);
 	}
 	if (entry.files && entry.files.length > 0) bodyLines.push(`files: ${entry.files.join(", ")}`);
+
+	let prov = entry.prov;
+	if (entry.prov && entry.files && entry.files.length > 0) {
+		const symByPath = new Map<string, string>();
+		for (const f of entry.files) {
+			const i = f.indexOf("#");
+			if (i > 0) symByPath.set(f.slice(0, i), f.slice(i + 1));
+		}
+		prov = entry.prov.map((p) => {
+			const at = p.lastIndexOf("@");
+			if (at < 0) return p;
+			const spec = p.slice(0, at);
+			if (spec.includes("#")) return p;
+			const sym = symByPath.get(spec);
+			return sym ? `${spec}#${sym}${p.slice(at)}` : p;
+		});
+	}
+
 	const now = new Date();
 	return {
 		id: "",
@@ -501,46 +708,115 @@ export function ledgerEntryToFact(entry: LedgerEntry, meta: TinySessionMeta): Ti
 		session: meta.session,
 		transcript: meta.transcript,
 		branch: meta.branch,
-		prov: entry.prov,
+		prov,
 		body: bodyLines.join("\n") + "\n",
 	};
 }
 
-/**
- * Strict deterministic harvest channel from fold summaries. Only lines of the
- * exact form are harvested (anything else is a no-op — never best-effort
- * extraction from free prose):
- *   - LEDGER DECISION: <choice> | why: <why> | files: a.ts, b.ts
- *   - LEDGER DEAD_END: <tried> | failed_because: <reason> | files: c.ts
- *   - LEDGER MUST: <verbatim rule>   (verbatim guard passes: line is in the summary)
- */
+export function factToLedgerEntry(mem: TinyMemory): LedgerEntry | null {
+	if (mem.type !== "fact") return null;
+	const isSawtooth = mem.source === "pi-sawtooth" || mem.tags.includes("sawtooth");
+	if (!isSawtooth) return null;
+	const fields = new Map<string, string>();
+	for (const line of mem.body.split("\n")) {
+		const idx = line.indexOf(":");
+		if (idx > 0) fields.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
+	}
+	let kind: LedgerKind | null = null;
+	if (fields.has("choice") || mem.title.startsWith("DECISION:")) kind = "DECISION";
+	else if (fields.has("tried") || mem.title.startsWith("DEAD_END:")) kind = "DEAD_END";
+	else if (fields.has("quote") || mem.title.startsWith("MUST:")) kind = "MUST";
+	if (!kind) return null;
+
+	const files = (fields.get("files") ?? "")
+		.split(",")
+		.map((f) => f.trim())
+		.filter(Boolean);
+	const prov = mem.prov?.map((p) => {
+		const at = p.lastIndexOf("@");
+		if (at < 0) return p;
+		const spec = p.slice(0, at);
+		const h = spec.indexOf("#");
+		return (h >= 0 ? spec.slice(0, h) : spec) + p.slice(at);
+	});
+	const ts = (mem.createdRaw || new Date(mem.created).toISOString()).slice(0, 10);
+	const keyText =
+		kind === "MUST"
+			? fields.get("quote") ?? ""
+			: kind === "DECISION"
+				? `${files.join(",")}|${fields.get("choice") ?? ""}`
+				: `${files.join(",")}|${fields.get("tried") ?? ""}`;
+	const prefix = kind === "MUST" ? "m" : kind === "DECISION" ? "d" : "x";
+	const sha6 = createHash("sha256").update(`${kind}|${keyText.toLowerCase()}`).digest("hex").slice(0, 6);
+	return {
+		kind,
+		id: `${prefix}_${sha6}`,
+		src: `tm:${mem.id}`,
+		ts,
+		quote: fields.get("quote"),
+		files: files.length > 0 ? files : undefined,
+		prov,
+		choice: fields.get("choice"),
+		why: fields.get("why"),
+		tried: fields.get("tried"),
+		failedBecause: fields.get("failed_because"),
+		revisitOnlyIf: fields.get("revisit_only_if"),
+	};
+}
+
+function normKey(s: string): string {
+	return s.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+export function canonicalLedgerKey(entry: LedgerEntry): string {
+	if (entry.kind === "MUST") return `MUST|${normKey(entry.quote ?? "")}`;
+	if (entry.kind === "DECISION") return `DECISION|${normKey(entry.choice ?? "")}`;
+	return `DEAD_END|${normKey(entry.tried ?? "")}`;
+}
+
+export function canonicalTinyMemoryKey(mem: TinyMemory): string | null {
+	const asEntry = factToLedgerEntry(mem);
+	if (asEntry) return canonicalLedgerKey(asEntry);
+	return null;
+}
+
 export function strictAnchorHarvest(summary: string): LedgerEntryInput[] {
 	const out: LedgerEntryInput[] = [];
 	for (const line of summary.split("\n")) {
 		const m = /^- LEDGER (MUST|DECISION|DEAD_END):\s*(.+)$/.exec(line.trim());
 		if (!m) continue;
 		const kind = m[1] as LedgerKind;
-		const rest = m[2]!;
+		const rest = m[2]!.trim();
+		if (!rest) continue;
 		if (kind === "MUST") {
-			out.push({ kind, quote: rest.slice(0, 400), sourceText: summary });
+			out.push({ kind, quote: rest.slice(0, 360), sourceText: summary });
 			continue;
 		}
 		const parts = rest.split(" | ");
 		const head = (parts[0] ?? "").trim();
+		if (!head) continue;
 		const fields = new Map<string, string>();
 		for (const part of parts.slice(1)) {
 			const idx = part.indexOf(":");
 			if (idx > 0) fields.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
 		}
-		const files = (fields.get("files") ?? "").split(",").map((f) => f.trim()).filter(Boolean);
+		const files = (fields.get("files") ?? "")
+			.split(",")
+			.map((f) => f.trim())
+			.filter(Boolean)
+			.slice(0, 4);
 		if (kind === "DECISION") {
-			out.push({ kind, choice: head.slice(0, 300), why: (fields.get("why") ?? "").slice(0, 300), files });
+			const why = (fields.get("why") ?? "").trim();
+			if (!why) continue;
+			out.push({ kind, choice: head.slice(0, 200), why: why.slice(0, 200), files });
 		} else {
+			const failedBecause = (fields.get("failed_because") ?? fields.get("failedBecause") ?? "").trim();
+			if (!failedBecause) continue;
 			out.push({
 				kind,
-				tried: head.slice(0, 300),
-				failedBecause: (fields.get("failed_because") ?? fields.get("failedBecause") ?? "").slice(0, 300),
-				revisitOnlyIf: (fields.get("revisit_only_if") ?? "").slice(0, 200) || undefined,
+				tried: head.slice(0, 200),
+				failedBecause: failedBecause.slice(0, 200),
+				revisitOnlyIf: (fields.get("revisit_only_if") ?? "").trim().slice(0, 140) || undefined,
 				files,
 			});
 		}
@@ -556,7 +832,6 @@ export interface TinySearchHit {
 	status: TinyVerifyStatus;
 }
 
-/** Token search over title+body; STALE entries are skipped, verified ones boosted. */
 export function searchTinyMemories(mems: TinyMemory[], cwd: string, query: string, limit: number): TinySearchHit[] {
 	const tokens = query
 		.toLowerCase()
@@ -571,20 +846,73 @@ export function searchTinyMemories(mems: TinyMemory[], cwd: string, query: strin
 		let score = 0;
 		for (const t of tokens) if (hay.includes(t)) score += 1;
 		if (score > 0) {
-			hits.push({ mem, score: score / tokens.length + (status === "VERIFIED-CURRENT" ? 0.25 : 0), status });
+			const boost = status === "VERIFIED-CURRENT" ? 0.25 : status === "MODIFIED-SYMBOL-PRESENT" ? 0.15 : 0;
+			hits.push({ mem, score: score / tokens.length + boost, status });
 		}
 	}
 	hits.sort((a, b) => b.score - a.score || (a.mem.created < b.mem.created ? 1 : -1));
 	return hits.slice(0, limit);
 }
 
-// ---- Fault-in (0-turn, tail-note delivery; caller caps + dedupes) ---- //
+// ---- Tool-call path extraction & 0-turn fault-in ---- //
 
-/**
- * Verified memories whose prov anchors match the files being touched.
- * Returns short one-line hints for queueNote trailers; caller is responsible
- * for per-session dedupe and count caps.
- */
+export function extractTouchedPathsFromToolCall(toolName: string, input: unknown): string[] {
+	const inp = input as { path?: unknown; code?: unknown } | null | undefined;
+	if ((toolName === "read" || toolName === "edit" || toolName === "write") && typeof inp?.path === "string") {
+		const p = inp.path.trim();
+		return p ? [p] : [];
+	}
+	if (toolName !== "codemode" || typeof inp?.code !== "string") return [];
+	const code = inp.code;
+	const seen = new Set<string>();
+	const callRe = /\btools\.(?:read|edit|write)\s*\(/g;
+	let cm: RegExpExecArray | null;
+	while ((cm = callRe.exec(code)) !== null) {
+		const openIdx = cm.index + cm[0].length - 1;
+		let depth = 0;
+		let quote: string | null = null;
+		let esc = false;
+		let endIdx = Math.min(code.length, openIdx + 8192);
+		for (let i = openIdx; i < endIdx; i++) {
+			const ch = code[i]!;
+			if (quote) {
+				if (esc) {
+					esc = false;
+				} else if (ch === "\\") {
+					esc = true;
+				} else if (ch === quote) {
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === '"' || ch === "'" || ch === "`") {
+				quote = ch;
+				continue;
+			}
+			if (ch === "(") depth++;
+			else if (ch === ")") {
+				depth--;
+				if (depth === 0) {
+					endIdx = i + 1;
+					break;
+				}
+			}
+		}
+		const argSlice = code.slice(openIdx, endIdx);
+		for (const pm of argSlice.matchAll(/\bpath\s*:\s*(?:"([^"\\\n]+)"|'([^'\\\n]+)'|`([^`$\\\n]+)`)/g)) {
+			const val = (pm[1] ?? pm[2] ?? pm[3] ?? "").trim();
+			if (val) seen.add(val);
+		}
+	}
+	return [...seen];
+}
+
+function mentionsRepoPath(text: string, relPath: string): boolean {
+	if (!relPath || relPath.length < 3) return false;
+	const re = new RegExp(`(^|[\\s"'\`(\\[,:])${escapeRegex(relPath)}($|[\\s"'\`)\\],:;#])`);
+	return re.test(text);
+}
+
 export function tinyMemoryFaultIn(
 	mems: TinyMemory[],
 	cwd: string,
@@ -592,17 +920,46 @@ export function tinyMemoryFaultIn(
 	shownIds: Set<string>,
 	maxNotes = 2,
 ): string[] {
-	const wanted = new Set(filePaths.map((f) => f.replace(/^[.\/]+/, "")));
+	const wanted = new Set(filePaths.map((f) => normalizeRepoRelPath(cwd, f)).filter(Boolean));
+	if (wanted.size === 0) return [];
 	const notes: string[] = [];
+	const unverifiedCandidates: TinyMemory[] = [];
+
 	for (const mem of mems) {
 		if (notes.length >= maxNotes) break;
-		if (shownIds.has(mem.id) || !mem.prov) continue;
-		if (verifyTinyMemory(mem, cwd) !== "VERIFIED-CURRENT") continue;
-		const hit = mem.prov.some((p) => wanted.has(p.slice(0, p.lastIndexOf("@")).replace(/^[.\/]+/, "")));
+		if (shownIds.has(mem.id)) continue;
+		if (!mem.prov || mem.prov.length === 0) {
+			unverifiedCandidates.push(mem);
+			continue;
+		}
+		const status = verifyTinyMemory(mem, cwd);
+		if (status !== "VERIFIED-CURRENT" && status !== "MODIFIED-SYMBOL-PRESENT") continue;
+		const hit = mem.prov.some((p) => {
+			const at = p.lastIndexOf("@");
+			const rawSpec = at >= 0 ? p.slice(0, at) : p;
+			return wanted.has(normalizeRepoRelPath(cwd, rawSpec));
+		});
 		if (!hit) continue;
 		shownIds.add(mem.id);
 		const first = mem.body.split("\n").find((l) => l.trim().length > 0) ?? "";
-		notes.push(`[tm] ${mem.title} — ${first.slice(0, 140)} (id ${mem.id})`);
+		const tag = status === "MODIFIED-SYMBOL-PRESENT" ? "[tm ~sym]" : "[tm]";
+		notes.push(`${tag} ${sanitizeMemoryLine(mem.title, 100)} — ${sanitizeMemoryLine(first, 140)} (id ${sanitizeMemoryLine(mem.id, 32)})`);
 	}
+
+	if (notes.length < maxNotes && unverifiedCandidates.length > 0) {
+		const existingWanted = [...wanted].filter((w) => existsSync(isAbsolute(w) ? w : join(cwd, w)));
+		if (existingWanted.length > 0) {
+			for (const mem of unverifiedCandidates) {
+				if (notes.length >= maxNotes) break;
+				if (shownIds.has(mem.id) || mem.type === "card") continue;
+				const hay = `${mem.title}\n${mem.body}`;
+				if (!existingWanted.some((w) => mentionsRepoPath(hay, w))) continue;
+				shownIds.add(mem.id);
+				const first = mem.body.split("\n").find((l) => l.trim().length > 0) ?? "";
+				notes.push(`[tm unverified] ${sanitizeMemoryLine(mem.title, 100)} — ${sanitizeMemoryLine(first, 140)} (id ${sanitizeMemoryLine(mem.id, 32)})`);
+			}
+		}
+	}
+
 	return notes;
 }
