@@ -262,6 +262,44 @@ export function initMemoryGitSync(remoteUrl?: string, home = memoryStoreHome()):
 	return syncMemoryNow(home);
 }
 
+/**
+ * v6.4 rewrite-safe reconciliation: when local and remote share no merge-base
+ * (remote history was rewritten / force-pushed), adopt remote as the new base:
+ *  - paths in LOCAL history but absent from remote HEAD: respect the deletion (no resurrection);
+ *  - paths present in remote HEAD but missing locally: restore from remote;
+ *  - truly local-only paths (in neither history) and local edits: preserved (ours semantics).
+ * Recommit preserved local content on top so the next push fast-forwards. Zero manual steps.
+ */
+function adoptRewrittenRemote(home: string, remoteBranch: string, preserve: ReadonlySet<string>): { ok: boolean; recomitted: number } {
+	const everRes = runGit(home, ["log", "--pretty=", "--name-only", "HEAD"]);
+	const headRes = runGit(home, ["ls-tree", "-r", "--name-only", "origin/" + remoteBranch]);
+	if (!everRes.ok || !headRes.ok) return { ok: false, recomitted: 0 };
+	const localEver = new Set(everRes.stdout.split("\n").filter(Boolean));
+	const remoteHead = new Set(headRes.stdout.split("\n").filter(Boolean));
+	if (!runGit(home, ["reset", "--mixed", "origin/" + remoteBranch]).ok) return { ok: false, recomitted: 0 };
+	const st = runGit(home, ["status", "--porcelain", "--", "memories", ".gitignore"]);
+	for (const line of (st.stdout || "").split("\n").filter(Boolean)) {
+		const code = line.slice(0, 2);
+		const p = line.slice(3).replace(/^"|"$/g, "");
+		if (code.includes("D") && remoteHead.has(p)) {
+			runGit(home, ["checkout", "--", p]);
+		} else if (code === "??") {
+			// tracked in local history but gone from remote HEAD => remote deleted/purged it.
+			const deletedOnRemote = p.endsWith("/")
+				? Array.from(localEver).some((x) => x.startsWith(p) && !preserve.has(x))
+				: localEver.has(p) && !preserve.has(p);
+			if (deletedOnRemote) rmSync(join(home, p), { recursive: true, force: true });
+		}
+	}
+	runGit(home, ["add", "-A", "memories"]);
+	const st2 = runGit(home, ["status", "--porcelain", "--", ".gitignore", "memories"]);
+	const lines = st2.ok && st2.stdout ? st2.stdout.split("\n").filter(Boolean) : [];
+	if (lines.length === 0) return { ok: true, recomitted: 0 };
+	const host = (hostname() || "local").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 32) || "local";
+	const cm = runGit(home, ["commit", "-q", "-m", "mem-sync(" + host + "): reconcile after remote history rewrite (" + lines.length + " local file(s))"]);
+	return { ok: cm.ok, recomitted: cm.ok ? lines.length : 0 };
+}
+
 export function syncMemoryNow(home = memoryStoreHome()): MemorySyncResult {
 	if (!existsSync(home) || !existsSync(join(home, ".git"))) {
 		return { ok: false, home, committed: 0, pulled: false, pushed: false, remote: null, message: "memory git sync not initialized at " + home + " (run /memory init <git-remote-url>)" };
@@ -307,26 +345,39 @@ export function syncMemoryNow(home = memoryStoreHome()): MemorySyncResult {
 		}
 		let pulled = false;
 		if (remoteBranch) {
-			const behindRes = runGit(home, ["rev-list", "--count", "HEAD..origin/" + remoteBranch]);
-			const behindCount = Number.parseInt(behindRes.stdout, 10) || 0;
-			if (behindCount > 0) {
-				const rb = runGit(home, ["rebase", "-X", "ours", "origin/" + remoteBranch]);
-				if (!rb.ok) {
-					runGit(home, ["rebase", "--abort"]);
-					const mg = runGit(home, ["merge", "--no-edit", "--allow-unrelated-histories", "-X", "ours", "origin/" + remoteBranch]);
-					if (!mg.ok) {
-						runGit(home, ["merge", "--abort"]);
-						writeSyncStamp(home, { ok: false, mode: "manual", committed, error: mg.stderr });
-						return { ok: false, home, committed, pulled: false, pushed: false, remote, message: "sync merge aborted cleanly: " + mg.stderr.slice(0, 160) };
-					}
-					ensureMemoryGitIgnore(home);
-					const giDirty = runGit(home, ["status", "--porcelain", "--", ".gitignore"]);
-					if (giDirty.stdout) {
-						runGit(home, ["add", ".gitignore"]);
-						runGit(home, ["commit", "-q", "-m", "mem-sync: normalize .gitignore"]);
-					}
+			const mb = runGit(home, ["merge-base", "HEAD", "origin/" + remoteBranch]);
+			if (!mb.ok || !mb.stdout) {
+				// v6.4: remote history rewritten (no common ancestor) — adopt remote base,
+				// preserve local-only content, never resurrect remote-deleted paths.
+				const ad = adoptRewrittenRemote(home, remoteBranch, new Set(changedLines.map((l) => l.slice(3).replace(/^"|"$/g, ""))));
+				if (!ad.ok) {
+					writeSyncStamp(home, { ok: false, mode: "manual", committed, error: "rewrite reconciliation failed" });
+					return { ok: false, home, committed, pulled: false, pushed: false, remote, message: "remote history rewritten; reconciliation failed (local content preserved)" };
 				}
+				committed += ad.recomitted;
 				pulled = true;
+			} else {
+				const behindRes = runGit(home, ["rev-list", "--count", "HEAD..origin/" + remoteBranch]);
+				const behindCount = Number.parseInt(behindRes.stdout, 10) || 0;
+				if (behindCount > 0) {
+					const rb = runGit(home, ["rebase", "-X", "ours", "origin/" + remoteBranch]);
+					if (!rb.ok) {
+						runGit(home, ["rebase", "--abort"]);
+						const mg = runGit(home, ["merge", "--no-edit", "--allow-unrelated-histories", "-X", "ours", "origin/" + remoteBranch]);
+						if (!mg.ok) {
+							runGit(home, ["merge", "--abort"]);
+							writeSyncStamp(home, { ok: false, mode: "manual", committed, error: mg.stderr });
+							return { ok: false, home, committed, pulled: false, pushed: false, remote, message: "sync merge aborted cleanly: " + mg.stderr.slice(0, 160) };
+						}
+						ensureMemoryGitIgnore(home);
+						const giDirty = runGit(home, ["status", "--porcelain", "--", ".gitignore"]);
+						if (giDirty.stdout) {
+							runGit(home, ["add", ".gitignore"]);
+							runGit(home, ["commit", "-q", "-m", "mem-sync: normalize .gitignore"]);
+						}
+					}
+					pulled = true;
+				}
 			}
 		}
 		const targetRef = remoteBranch ?? branch;

@@ -51,6 +51,7 @@ import {
 	struggleRecall,
 	verifyMemory,
 } from "../extensions/memory-store.ts";
+import { syncMemoryNow } from "../extensions/memory-sync.ts";
 import { computeFileProvenance } from "../extensions/repo-identity.ts";
 import { sanitizeForIndex } from "../extensions/project-record.ts";
 
@@ -1320,6 +1321,53 @@ describe("v6.4 usage GC & struggle-cue precision gate", () => {
 			const notes = struggleRecall(mems, repo, ["queue.ts"], "mutex lock ordering deadlock", new Set(), 2, { home });
 			assert.ok(notes.some((n) => n.includes("DEAD_END")));
 			assert.ok(!notes.some((n) => n.includes("Reference:")));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v6.4 rewrite-safe multi-machine sync", () => {
+	it("adopts a rewritten remote base, preserves local-only files, never resurrects remote-deleted paths", () => {
+		const root = mkdtempSync(join(tmpdir(), "saw-rewrite-"));
+		try {
+			const origin = join(root, "origin.git");
+			const homeA = join(root, "a");
+			const homeB = join(root, "b");
+			const g = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+			mkdirSync(origin, { recursive: true });
+			g(origin, "init", "-q", "--bare", "-b", "main");
+			mkdirSync(join(homeA, "memories", "proj-1"), { recursive: true });
+			mkdirSync(join(homeA, "memories", "repo-junk"), { recursive: true });
+			g(homeA, "init", "-q", "-b", "main");
+			g(homeA, "config", "user.email", "t@t");
+			g(homeA, "config", "user.name", "t");
+			writeFileSync(join(homeA, "memories", "proj-1", "a.md"), "---\nid: a\n---\n# a\n");
+			writeFileSync(join(homeA, "memories", "repo-junk", "j.md"), "---\nid: j\n---\n# junk\n");
+			g(homeA, "add", "-A");
+			g(homeA, "commit", "-qm", "seed");
+			g(homeA, "remote", "add", "origin", origin);
+			g(homeA, "push", "-q", "-u", "origin", "main");
+			g(root, "clone", "-q", origin, homeB);
+			g(homeB, "config", "user.email", "t@t");
+			g(homeB, "config", "user.name", "t");
+			writeFileSync(join(homeB, "memories", "proj-1", "b.md"), "---\nid: b\n---\n# local-only\n");
+			// simulate a remote history rewrite: orphan clean history, force-push
+			g(homeA, "checkout", "-q", "--orphan", "clean");
+			g(homeA, "rm", "-rq", "--cached", ".");
+			g(homeA, "add", "memories/proj-1/a.md");
+			g(homeA, "commit", "-qm", "clean rewrite");
+			g(homeA, "push", "-qf", "origin", "clean:main");
+			assert.ok(existsSync(join(homeB, "memories", "repo-junk", "j.md")));
+			const res = syncMemoryNow(homeB);
+			assert.ok(res.ok, res.message);
+			assert.ok(res.pushed);
+			assert.ok(existsSync(join(homeB, "memories", "proj-1", "a.md")));
+			assert.ok(existsSync(join(homeB, "memories", "proj-1", "b.md")));
+			assert.ok(!existsSync(join(homeB, "memories", "repo-junk", "j.md")));
+			const originObjs = g(origin, "rev-list", "--objects", "--all");
+			assert.ok(!originObjs.includes("repo-junk"));
+			assert.ok(g(origin, "ls-tree", "-r", "--name-only", "main").includes("memories/proj-1/b.md"));
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
