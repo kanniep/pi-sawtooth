@@ -453,6 +453,39 @@ function extractProvAnchors(prov?: readonly string[]): string[] {
 		.sort();
 }
 
+const SLOT_STOPWORDS = new Set([
+	"decision", "must", "dead", "end", "use", "using", "keep", "always", "never",
+	"for", "the", "and", "with", "from", "into", "that", "this", "when", "only",
+	"via", "per", "not", "all", "are", "was", "has", "have", "instead",
+]);
+
+function significantTitleTokens(title: string): string[] {
+	return normTitle(title)
+		.split(" ")
+		.filter((w) => (w.length >= 2 || /[^\x00-\x7f]/.test(w)) && !SLOT_STOPWORDS.has(w));
+}
+
+function hasDecisionSubjectOverlap(aTitle: string, bTitle: string): boolean {
+	const aToks = significantTitleTokens(aTitle);
+	const bToks = significantTitleTokens(bTitle);
+	if (aToks.length === 0 || bToks.length === 0) return false;
+	const bSet = new Set(bToks);
+	let shared = 0;
+	for (const t of new Set(aToks)) {
+		if (bSet.has(t)) shared++;
+	}
+	if (shared >= 2) return true;
+	const union = new Set([...aToks, ...bToks]).size;
+	return union > 0 && shared / union >= 0.35;
+}
+
+function decisionSymbolAnchorKey(mem: MemoryEntry): string | null {
+	if (mem.type !== "fact" || !mem.title.startsWith("DECISION:")) return null;
+	const anchors = extractProvAnchors(mem.prov).filter((x) => x.includes("#"));
+	if (anchors.length === 0) return null;
+	return (mem.branch ?? "") + "|" + anchors.join("|");
+}
+
 export function sameSlot(a: MemoryEntry, b: MemoryEntry): boolean {
 	if (a.type !== b.type) return false;
 	const aHandoff = a.type === "session" && a.tags.includes("handoff");
@@ -463,31 +496,58 @@ export function sameSlot(a: MemoryEntry, b: MemoryEntry): boolean {
 	if (normTitle(a.title) === normTitle(b.title) && (a.branch ?? "") === (b.branch ?? "")) {
 		return true;
 	}
-	if (
-		a.type === "fact" &&
-		b.type === "fact" &&
-		a.title.startsWith("DECISION:") &&
-		b.title.startsWith("DECISION:") &&
-		(a.branch ?? "") === (b.branch ?? "")
-	) {
-		const aAnchors = extractProvAnchors(a.prov).filter((x) => x.includes("#"));
-		const bAnchors = extractProvAnchors(b.prov).filter((x) => x.includes("#"));
-		if (aAnchors.length > 0 && aAnchors.length === bAnchors.length && aAnchors.every((x, i) => x === bAnchors[i])) {
-			return true;
-		}
+	const aKey = decisionSymbolAnchorKey(a);
+	if (aKey !== null && aKey === decisionSymbolAnchorKey(b)) {
+		return hasDecisionSubjectOverlap(a.title, b.title);
 	}
 	return false;
 }
 
+/** O(N) slot collapse using hash buckets (handoff, title+branch, and symbol-anchored decision buckets). */
 export function collapseSuperseded(mems: MemoryEntry[]): MemoryEntry[] {
+	if (mems.length <= 1) return [...mems];
 	const sorted = [...mems].sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : -1));
 	const kept: MemoryEntry[] = [];
+	const seenHandoff = new Set<string>();
+	const seenTitle = new Set<string>();
+	const decisionBySym = new Map<string, MemoryEntry[]>();
+
 	for (const m of sorted) {
-		if (kept.some((k) => sameSlot(k, m))) continue;
+		const branch = m.branch ?? "";
+		if (m.type === "session" && m.tags.includes("handoff")) {
+			if (seenHandoff.has(branch)) continue;
+			seenHandoff.add(branch);
+			kept.push(m);
+			continue;
+		}
+		const titleKey = m.type + "|" + branch + "|" + normTitle(m.title);
+		if (seenTitle.has(titleKey)) continue;
+
+		const symKey = decisionSymbolAnchorKey(m);
+		if (symKey !== null) {
+			const bucket = decisionBySym.get(symKey);
+			if (bucket && bucket.some((k) => hasDecisionSubjectOverlap(k.title, m.title))) {
+				continue;
+			}
+			if (bucket) bucket.push(m);
+			else decisionBySym.set(symKey, [m]);
+		}
+
+		seenTitle.add(titleKey);
 		kept.push(m);
 	}
 	return kept;
 }
+
+// Per-file (mtimeNs, size) parse cache for O(delta) reloads on large stores (5,000+ memories).
+interface ParsedFileCacheEntry {
+	mtimeNs: bigint;
+	size: number;
+	mem: MemoryEntry | null;
+}
+
+const MAX_FILE_PARSE_CACHE = 50_000;
+const fileParseCache = new Map<string, ParsedFileCacheEntry>();
 
 function loadDirMemories(dir: string, slugDir: string, archived: boolean): MemoryEntry[] {
 	if (!existsSync(dir)) return [];
@@ -498,19 +558,28 @@ function loadDirMemories(dir: string, slugDir: string, archived: boolean): Memor
 	} catch {
 		return [];
 	}
+	if (fileParseCache.size > MAX_FILE_PARSE_CACHE) fileParseCache.clear();
 	for (const name of entries) {
 		if (!name.endsWith(".md")) continue;
 		const full = join(dir, name);
 		try {
-			const st = statSync(full);
-			if (!st.isFile() || st.size > 256_000) continue;
-			const parsed = parseMemory(readFileSync(full, "utf8"), st.mtimeMs);
-			if (parsed) {
-				parsed.path = full;
-				parsed.slugDir = slugDir;
-				parsed.archived = archived;
-				out.push(parsed);
+			const st = statSync(full, { bigint: true });
+			const size = Number(st.size);
+			if (!st.isFile() || size > 256_000) continue;
+			const cached = fileParseCache.get(full);
+			let parsed: MemoryEntry | null;
+			if (cached && cached.mtimeNs === st.mtimeNs && cached.size === size) {
+				parsed = cached.mem;
+			} else {
+				parsed = parseMemory(readFileSync(full, "utf8"), Number(st.mtimeMs));
+				if (parsed) {
+					parsed.path = full;
+					parsed.slugDir = slugDir;
+					parsed.archived = archived;
+				}
+				fileParseCache.set(full, { mtimeNs: st.mtimeNs, size, mem: parsed });
 			}
+			if (parsed) out.push(parsed);
 		} catch {
 			// skip unreadable file
 		}
@@ -555,10 +624,11 @@ export function loadProjectAndGlobalMemories(
 	home = memoryStoreHome(),
 	includeArchived = false,
 ): MemoryEntry[] {
+	const slugs = Array.from(new Set([...relatedSlugs(slug, home), "_global"]));
 	const all: MemoryEntry[] = [];
 	const seenIds = new Set<string>();
-	for (const s of [...relatedSlugs(slug, home), "_global"]) {
-		for (const mem of loadSlugMemories(s, home, includeArchived)) {
+	for (const s of slugs) {
+		for (const mem of loadSingleSlugDir(s, home, includeArchived)) {
 			const key = (mem.archived ? "A:" : "") + mem.id;
 			if (seenIds.has(key)) continue;
 			seenIds.add(key);
@@ -969,7 +1039,7 @@ export interface PruneCandidate {
 	id: string;
 	type: MemoryType;
 	title: string;
-	reason: "stale_provenance" | "superseded_duplicate" | "aging_session";
+	reason: "stale_provenance" | "superseded_duplicate" | "aging_session" | "stale_unverified";
 	path: string;
 	ageDays: number;
 }
@@ -981,6 +1051,7 @@ export interface PruneReport {
 	modifiedSymbolPresent: number;
 	unverified: number;
 	staleFacts: number;
+	staleUnverifiedFacts: number;
 	supersededDuplicates: number;
 	agingSessions: number;
 	candidates: PruneCandidate[];
@@ -991,14 +1062,18 @@ export interface PruneReport {
 export function auditAndPruneMemories(
 	slug: string,
 	cwd: string,
-	opts?: { apply?: boolean; staleSessionDays?: number; home?: string },
+	opts?: { apply?: boolean; staleSessionDays?: number; unverifiedDays?: number; home?: string },
 ): PruneReport {
 	const home = opts?.home ?? memoryStoreHome();
 	const staleSessionDays = Math.max(1, opts?.staleSessionDays ?? 30);
+	const unverifiedReportDays = Math.max(1, opts?.unverifiedDays ?? 90);
+	const pruneUnverified = typeof opts?.unverifiedDays === "number" && opts.unverifiedDays > 0;
 	const now = Date.now();
+	const usage = loadMemoryUsage(home);
+	const slugs = Array.from(new Set([...relatedSlugs(slug, home), "_global"]));
 	const rawAll: MemoryEntry[] = [];
-	for (const s of [...relatedSlugs(slug, home), "_global"]) {
-		rawAll.push(...loadSlugMemories(s, home, false));
+	for (const s of slugs) {
+		rawAll.push(...loadSingleSlugDir(s, home, false));
 	}
 	rawAll.sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : -1));
 
@@ -1006,29 +1081,64 @@ export function auditAndPruneMemories(
 	let modifiedSymbolPresent = 0;
 	let unverified = 0;
 	let staleFacts = 0;
+	let staleUnverifiedFacts = 0;
 	let supersededDuplicates = 0;
 	let agingSessions = 0;
 
-	const keptSlots: MemoryEntry[] = [];
+	const seenHandoff = new Set<string>();
+	const seenTitle = new Set<string>();
+	const decisionBySym = new Map<string, MemoryEntry[]>();
 	const candidates: PruneCandidate[] = [];
 
 	for (const mem of rawAll) {
 		const ageDays = Math.round(Math.max(0, (now - mem.created) / 86_400_000));
-		if (keptSlots.some((k) => sameSlot(k, mem))) {
+		const branch = mem.branch ?? "";
+		let isDup = false;
+		if (mem.type === "session" && mem.tags.includes("handoff")) {
+			if (seenHandoff.has(branch)) isDup = true;
+			else seenHandoff.add(branch);
+		} else {
+			const titleKey = mem.type + "|" + branch + "|" + normTitle(mem.title);
+			if (seenTitle.has(titleKey)) {
+				isDup = true;
+			} else {
+				const symKey = decisionSymbolAnchorKey(mem);
+				if (symKey !== null) {
+					const bucket = decisionBySym.get(symKey);
+					if (bucket && bucket.some((k) => hasDecisionSubjectOverlap(k.title, mem.title))) {
+						isDup = true;
+					} else if (bucket) {
+						bucket.push(mem);
+					} else {
+						decisionBySym.set(symKey, [mem]);
+					}
+				}
+				if (!isDup) seenTitle.add(titleKey);
+			}
+		}
+
+		if (isDup) {
 			supersededDuplicates++;
 			if (mem.path) {
 				candidates.push({ id: mem.id, type: mem.type, title: mem.title, reason: "superseded_duplicate", path: mem.path, ageDays });
 			}
 			continue;
 		}
-		keptSlots.push(mem);
 
 		if (mem.type === "fact") {
 			const st = verifyMemory(mem, cwd);
 			if (st === "VERIFIED-CURRENT") verifiedCurrent++;
 			else if (st === "MODIFIED-SYMBOL-PRESENT") modifiedSymbolPresent++;
-			else if (st === "UNVERIFIED") unverified++;
-			else if (st === "STALE") {
+			else if (st === "UNVERIFIED") {
+				unverified++;
+				const hits = usage[mem.id]?.hits ?? 0;
+				if (ageDays >= unverifiedReportDays && hits === 0) {
+					staleUnverifiedFacts++;
+					if (pruneUnverified && mem.path) {
+						candidates.push({ id: mem.id, type: mem.type, title: mem.title, reason: "stale_unverified", path: mem.path, ageDays });
+					}
+				}
+			} else if (st === "STALE") {
 				staleFacts++;
 				if (mem.path) {
 					candidates.push({ id: mem.id, type: mem.type, title: mem.title, reason: "stale_provenance", path: mem.path, ageDays });
@@ -1054,6 +1164,7 @@ export function auditAndPruneMemories(
 		modifiedSymbolPresent,
 		unverified,
 		staleFacts,
+		staleUnverifiedFacts,
 		supersededDuplicates,
 		agingSessions,
 		candidates,
@@ -1449,6 +1560,9 @@ export function ledgerEntryToFact(entry: LedgerEntry, meta: MemorySessionMeta): 
 		bodyLines.push("quote: " + (entry.quote ?? ""));
 	}
 	if (entry.files && entry.files.length > 0) bodyLines.push("files: " + entry.files.join(", "));
+	if (entry.details && entry.details.trim()) {
+		bodyLines.push("", "## Details", entry.details.trim());
+	}
 
 	let prov = entry.prov;
 	if (entry.prov && entry.files && entry.files.length > 0) {
@@ -1473,7 +1587,7 @@ export function ledgerEntryToFact(entry: LedgerEntry, meta: MemorySessionMeta): 
 		type: "fact",
 		title,
 		project: meta.project,
-		tags: ["sawtooth", entry.kind.toLowerCase()],
+		tags: Array.from(new Set(["sawtooth", entry.kind.toLowerCase(), ...(entry.tags ?? [])])),
 		created: now.getTime(),
 		createdRaw: now.toISOString(),
 		source: "pi-sawtooth",
@@ -1489,8 +1603,11 @@ export function factToLedgerEntry(mem: MemoryEntry): LedgerEntry | null {
 	if (mem.type !== "fact") return null;
 	const isSawtooth = mem.source === "pi-sawtooth" || mem.tags.includes("sawtooth");
 	if (!isSawtooth) return null;
+	const detailsMarker = mem.body.indexOf("\n## Details\n");
+	const headerPart = detailsMarker >= 0 ? mem.body.slice(0, detailsMarker) : mem.body;
+	const detailsPart = detailsMarker >= 0 ? mem.body.slice(detailsMarker + "\n## Details\n".length).trim() : undefined;
 	const fields = new Map<string, string>();
-	for (const line of mem.body.split("\n")) {
+	for (const line of headerPart.split("\n")) {
 		const idx = line.indexOf(":");
 		if (idx > 0) fields.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
 	}
@@ -1530,6 +1647,7 @@ export function factToLedgerEntry(mem: MemoryEntry): LedgerEntry | null {
 		tried: fields.get("tried"),
 		failedBecause: fields.get("failed_because"),
 		revisitOnlyIf: fields.get("revisit_only_if"),
+		details: detailsPart || undefined,
 	};
 }
 
@@ -1608,6 +1726,53 @@ function tokenizeSearchTerms(query: string): string[] {
 	return out;
 }
 
+interface CompiledSearchTerm {
+	term: string;
+	isAscii: boolean;
+	/** Word/identifier boundary matcher (splits camelCase/snake_case/paths, avoids "go" matching "algorithm"). */
+	wordRe: RegExp | null;
+}
+
+function splitCamelLower(text: string): string {
+	const low = text.toLowerCase();
+	if (!/[a-z0-9][A-Z]/.test(text)) return low;
+	return low + " " + text.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
+}
+
+function compileSearchTerms(terms: string[]): CompiledSearchTerm[] {
+	return terms.map((term) => {
+		const isAscii = !/[^\x00-\x7f]/.test(term);
+		const wordRe = isAscii ? new RegExp("(?<![a-z0-9])" + escapeRegex(term) + "(?![a-z0-9])", "g") : null;
+		return { term, isAscii, wordRe };
+	});
+}
+
+function termMatchesField(fieldSplitL: string, ct: CompiledSearchTerm): boolean {
+	if (!ct.wordRe) return fieldSplitL.includes(ct.term);
+	ct.wordRe.lastIndex = 0;
+	return ct.wordRe.test(fieldSplitL);
+}
+
+function countTermOccurrences(fieldSplitL: string, ct: CompiledSearchTerm): number {
+	if (!ct.wordRe) {
+		let tf = 0;
+		let pos = 0;
+		while ((pos = fieldSplitL.indexOf(ct.term, pos)) !== -1) {
+			tf++;
+			pos += ct.term.length;
+			if (tf >= 16) break;
+		}
+		return tf;
+	}
+	ct.wordRe.lastIndex = 0;
+	let tf = 0;
+	while (ct.wordRe.exec(fieldSplitL) !== null) {
+		tf++;
+		if (tf >= 16) break;
+	}
+	return tf;
+}
+
 export function searchMemories(
 	mems: readonly MemoryEntry[],
 	cwd: string,
@@ -1617,6 +1782,8 @@ export function searchMemories(
 ): MemorySearchHit[] {
 	const terms = tokenizeSearchTerms(query);
 	if (terms.length === 0) return [];
+	const compiled = compileSearchTerms(terms);
+	const phraseL = terms.length >= 2 ? query.toLowerCase().trim().replace(/\s+/g, " ") : "";
 	const nowMs = Date.now();
 	const usage = loadMemoryUsage(opts?.home);
 
@@ -1633,19 +1800,19 @@ export function searchMemories(
 	for (const mem of mems) {
 		const status = verifyMemory(mem, cwd);
 		if (status === "STALE") continue;
-		const titleL = mem.title.toLowerCase();
-		const tagsL = mem.tags.map((t) => t.toLowerCase());
-		const provL = (mem.prov ?? []).map((p) => p.toLowerCase());
-		const bodyL = mem.body.toLowerCase();
+		const titleL = splitCamelLower(mem.title);
+		const tagsL = mem.tags.map((t) => splitCamelLower(t));
+		const provL = (mem.prov ?? []).map((p) => splitCamelLower(p));
+		const bodyL = splitCamelLower(mem.body);
 		candidates.push({ mem, status, titleL, tagsL, provL, bodyL });
-		for (const term of terms) {
+		for (const ct of compiled) {
 			if (
-				titleL.includes(term) ||
-				bodyL.includes(term) ||
-				tagsL.some((t) => t.includes(term)) ||
-				provL.some((p) => p.includes(term))
+				termMatchesField(titleL, ct) ||
+				termMatchesField(bodyL, ct) ||
+				tagsL.some((t) => t === ct.term || termMatchesField(t, ct)) ||
+				provL.some((p) => termMatchesField(p, ct))
 			) {
-				df.set(term, (df.get(term) ?? 0) + 1);
+				df.set(ct.term, (df.get(ct.term) ?? 0) + 1);
 			}
 		}
 	}
@@ -1657,24 +1824,21 @@ export function searchMemories(
 	for (const c of candidates) {
 		let rawScore = 0;
 		const lenNorm = 0.5 + 0.5 * (Math.max(32, c.bodyL.length) / avgBodyLen);
-		for (const term of terms) {
-			const idf = Math.log(1 + (N - (df.get(term) ?? 0) + 0.5) / ((df.get(term) ?? 0) + 0.5));
+		for (const ct of compiled) {
+			const idf = Math.log(1 + (N - (df.get(ct.term) ?? 0) + 0.5) / ((df.get(ct.term) ?? 0) + 0.5));
 			const weight = Math.max(0.5, idf);
-			if (c.tagsL.some((t) => t === term || t.includes(term))) rawScore += 5.0 * weight;
-			if (c.provL.some((p) => p.includes(term))) rawScore += 4.0 * weight;
-			if (c.titleL.includes(term)) rawScore += 3.0 * weight;
-			let tf = 0;
-			let pos = 0;
-			while ((pos = c.bodyL.indexOf(term, pos)) !== -1) {
-				tf++;
-				pos += term.length;
-				if (tf >= 16) break;
-			}
+			if (c.tagsL.some((t) => t === ct.term || termMatchesField(t, ct))) rawScore += 5.0 * weight;
+			if (c.provL.some((p) => termMatchesField(p, ct))) rawScore += 4.0 * weight;
+			if (termMatchesField(c.titleL, ct)) rawScore += 3.0 * weight;
+			const tf = countTermOccurrences(c.bodyL, ct);
 			if (tf > 0) {
 				rawScore += ((tf * 2.5) / (tf + 1.5 * lenNorm)) * weight;
 			}
 		}
 		if (rawScore <= 0) continue;
+		if (phraseL && (c.titleL.includes(phraseL) || c.bodyL.includes(phraseL))) {
+			rawScore += 4.0;
+		}
 
 		const ageDays = Math.max(0, (nowMs - c.mem.created) / 86_400_000);
 		const recency = 1.0 / (1.0 + ageDays / 90.0);
@@ -1750,6 +1914,53 @@ function mentionsRepoPath(text: string, relPath: string): boolean {
 	return re.test(text);
 }
 
+function extractFaultInRationale(mem: MemoryEntry): { line: string; hasDeepDetails: boolean } {
+	const rawLines = mem.body.split("\n").map((l) => l.trim()).filter(Boolean);
+	const hasDeepDetails =
+		mem.body.includes("## Details") ||
+		rawLines.length > 4 ||
+		mem.body.trim().length > 260;
+
+	const findField = (prefix: string): string | undefined =>
+		rawLines.find((l) => l.toLowerCase().startsWith(prefix));
+
+	// Prefer high-signal rationale over duplicating the title ("choice:"/"tried:" often mirror title).
+	let chosen = "";
+	if (mem.title.startsWith("DECISION:")) {
+		chosen = findField("why:") ?? findField("choice:") ?? rawLines[0] ?? "";
+	} else if (mem.title.startsWith("DEAD_END:")) {
+		const fb = findField("failed_because:");
+		const rev = findField("revisit_only_if:");
+		chosen = fb && rev ? fb + " | " + rev : (fb ?? findField("tried:") ?? rawLines[0] ?? "");
+	} else if (mem.title.startsWith("MUST:")) {
+		chosen = findField("quote:") ?? rawLines[0] ?? "";
+	} else {
+		const normT = normTitle(mem.title);
+		chosen = rawLines.find((l) => normTitle(l) !== normT && !l.startsWith("## ")) ?? rawLines[0] ?? "";
+	}
+	return { line: sanitizeMemoryLine(chosen, 140), hasDeepDetails };
+}
+
+function faultInPriorityScore(
+	mem: MemoryEntry,
+	status: MemoryVerifyStatus,
+	hasSymbolAnchor: boolean,
+	usageHits: number,
+	nowMs: number,
+): number {
+	let score =
+		status === "VERIFIED-CURRENT" ? 30 : status === "MODIFIED-SYMBOL-PRESENT" ? 22 : 8;
+	if (mem.title.startsWith("MUST:")) score += 26;
+	else if (mem.title.startsWith("DEAD_END:")) score += 15;
+	else if (mem.title.startsWith("DECISION:")) score += 12;
+	else score += 10;
+	if (hasSymbolAnchor) score += 8;
+	score += 6.0 * Math.log1p(usageHits);
+	const ageDays = Math.max(0, (nowMs - mem.created) / 86_400_000);
+	score += 4.0 / (1.0 + ageDays / 90.0);
+	return score;
+}
+
 export function memoryFaultIn(
 	mems: readonly MemoryEntry[],
 	cwd: string,
@@ -1759,41 +1970,36 @@ export function memoryFaultIn(
 	opts?: { home?: string; trackUsage?: boolean },
 ): string[] {
 	const wanted = new Set(filePaths.map((f) => normalizeRepoRelPath(cwd, f)).filter(Boolean));
-	if (wanted.size === 0) return [];
-	const notes: string[] = [];
-	const surfacedIds: string[] = [];
-	const unverifiedCandidates: MemoryEntry[] = [];
+	if (wanted.size === 0 || maxNotes <= 0) return [];
+	const nowMs = Date.now();
+	const usage = loadMemoryUsage(opts?.home);
+
+	const ranked: Array<{ mem: MemoryEntry; status: MemoryVerifyStatus; score: number }> = [];
 
 	for (const mem of mems) {
-		if (notes.length >= maxNotes) break;
 		if (shownIds.has(mem.id)) continue;
 		if (mem.type === "session" && mem.tags.includes("handoff")) continue;
-		if (!mem.prov || mem.prov.length === 0) {
-			unverifiedCandidates.push(mem);
-			continue;
-		}
-		const touchesWanted = mem.prov.some((p) => {
-			const at = p.lastIndexOf("@");
-			const spec = at > 0 ? p.slice(0, at) : p;
-			const h = spec.indexOf("#");
-			const rel = normalizeRepoRelPath(cwd, h >= 0 ? spec.slice(0, h) : spec);
-			return wanted.has(rel);
-		});
-		if (!touchesWanted) continue;
 
-		const status = verifyMemory(mem, cwd);
-		if (status === "STALE") continue;
-		const tag = status === "MODIFIED-SYMBOL-PRESENT" ? "[mem ~sym]" : "[mem]";
-		const firstLine = sanitizeMemoryLine(mem.body.split("\n").find((l) => l.trim()) ?? "", 120);
-		notes.push(tag + " " + sanitizeMemoryLine(mem.title, 80) + (firstLine ? " — " + firstLine : "") + " (id " + mem.id + ")");
-		shownIds.add(mem.id);
-		surfacedIds.push(mem.id);
-	}
+		if (mem.prov && mem.prov.length > 0) {
+			let touchesWanted = false;
+			let hasSymbolAnchor = false;
+			for (const p of mem.prov) {
+				const at = p.lastIndexOf("@");
+				const spec = at > 0 ? p.slice(0, at) : p;
+				const h = spec.indexOf("#");
+				const rel = normalizeRepoRelPath(cwd, h >= 0 ? spec.slice(0, h) : spec);
+				if (wanted.has(rel)) {
+					touchesWanted = true;
+					if (h >= 0) hasSymbolAnchor = true;
+				}
+			}
+			if (!touchesWanted) continue;
 
-	if (notes.length < maxNotes && unverifiedCandidates.length > 0) {
-		for (const mem of unverifiedCandidates) {
-			if (notes.length >= maxNotes) break;
-			if (shownIds.has(mem.id)) continue;
+			const status = verifyMemory(mem, cwd);
+			if (status === "STALE") continue;
+			const score = faultInPriorityScore(mem, status, hasSymbolAnchor, usage[mem.id]?.hits ?? 0, nowMs);
+			ranked.push({ mem, status, score });
+		} else {
 			const haystack = mem.title + "\n" + mem.body;
 			let matched = false;
 			for (const rel of wanted) {
@@ -1803,11 +2009,29 @@ export function memoryFaultIn(
 				}
 			}
 			if (!matched) continue;
-			const firstLine = sanitizeMemoryLine(mem.body.split("\n").find((l) => l.trim()) ?? "", 120);
-			notes.push("[mem unverified] " + sanitizeMemoryLine(mem.title, 80) + (firstLine ? " — " + firstLine : "") + " (id " + mem.id + ")");
-			shownIds.add(mem.id);
-			surfacedIds.push(mem.id);
+			const score = faultInPriorityScore(mem, "UNVERIFIED", false, usage[mem.id]?.hits ?? 0, nowMs);
+			ranked.push({ mem, status: "UNVERIFIED", score });
 		}
+	}
+
+	if (ranked.length === 0) return [];
+	ranked.sort((a, b) => b.score - a.score || (a.mem.created < b.mem.created ? 1 : -1));
+
+	const notes: string[] = [];
+	const surfacedIds: string[] = [];
+	for (const cand of ranked.slice(0, maxNotes)) {
+		const { mem, status } = cand;
+		const tag =
+			status === "VERIFIED-CURRENT"
+				? "[mem]"
+				: status === "MODIFIED-SYMBOL-PRESENT"
+					? "[mem ~sym]"
+					: "[mem unverified]";
+		const { line, hasDeepDetails } = extractFaultInRationale(mem);
+		const deepHint = hasDeepDetails ? ` · read_ref("mem:${mem.id}")` : ` (id ${mem.id})`;
+		notes.push(tag + " " + sanitizeMemoryLine(mem.title, 80) + (line ? " — " + line : "") + deepHint);
+		shownIds.add(mem.id);
+		surfacedIds.push(mem.id);
 	}
 
 	if (opts?.trackUsage && surfacedIds.length > 0) {

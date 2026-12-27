@@ -68,6 +68,10 @@ export interface LedgerEntry {
 	tried?: string;
 	failedBecause?: string;
 	revisitOnlyIf?: string;
+	/** Optional richer L2 narrative/commands/gotchas (stored in memory body, <=1200 chars). */
+	details?: string;
+	/** Optional topical tags merged into memory frontmatter for IDF-BM25 retrieval. */
+	tags?: string[];
 }
 
 export interface LedgerEntryInput {
@@ -82,6 +86,8 @@ export interface LedgerEntryInput {
 	tried?: string;
 	failedBecause?: string;
 	revisitOnlyIf?: string;
+	details?: string;
+	tags?: string[];
 	sourceText?: string;
 	sourceId?: number;
 }
@@ -265,6 +271,10 @@ export function validateAndNormalizeLedgerEntries(cwd: string, inputs: LedgerEnt
 			tried: input.tried != null ? normWs(input.tried) : undefined,
 			failedBecause: input.failedBecause != null ? normWs(input.failedBecause) : undefined,
 			revisitOnlyIf: input.revisitOnlyIf != null ? normWs(input.revisitOnlyIf) : undefined,
+			details: input.details != null && input.details.trim() ? input.details.replace(/\r\n/g, "\n").trim().slice(0, 1200) : undefined,
+			tags: Array.isArray(input.tags)
+				? Array.from(new Set(input.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean))).slice(0, 8)
+				: undefined,
 		};
 		const id = input.id ?? genId(input.kind, dedupKey(provisional));
 		const src = input.src ?? (input.sourceId != null ? `#${input.sourceId}` : "manual");

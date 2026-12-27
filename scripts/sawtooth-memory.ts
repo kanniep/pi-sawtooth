@@ -311,14 +311,16 @@ function main(): void {
 	if (cmd === "prune") {
 		const apply = hasFlag(flags, "--apply");
 		const days = Number.parseInt(getFlag(flags, "--days") ?? "30", 10) || 30;
-		const rep = auditAndPruneMemories(slug.slug, cwd, { apply, staleSessionDays: days, home });
+		const unvFlag = getFlag(flags, "--unverified-days");
+		const unverifiedDays = unvFlag ? Number.parseInt(unvFlag, 10) || undefined : undefined;
+		const rep = auditAndPruneMemories(slug.slug, cwd, { apply, staleSessionDays: days, unverifiedDays, home });
 		if (asJson) {
 			console.log(JSON.stringify(rep, null, 2));
 		} else {
 			console.log(
 				"prune (" + (apply ? "APPLIED" : "dry-run") + ") | scanned=" + rep.scanned +
 				" | verified=" + rep.verifiedCurrent + " sym=" + rep.modifiedSymbolPresent + " unverified=" + rep.unverified +
-				" | candidates=" + rep.candidates.length + " (stale=" + rep.staleFacts + ", dup=" + rep.supersededDuplicates + ", aging=" + rep.agingSessions + ")" +
+				" | candidates=" + rep.candidates.length + " (stale=" + rep.staleFacts + ", dup=" + rep.supersededDuplicates + ", aging=" + rep.agingSessions + (rep.staleUnverifiedFacts > 0 ? ", unverified_aging=" + rep.staleUnverifiedFacts : "") + ")" +
 				(apply ? " | archived=" + rep.archivedIds.length : ""),
 			);
 			for (const c of rep.candidates) {

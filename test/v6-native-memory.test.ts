@@ -396,3 +396,198 @@ describe("v6.0 L2 read_ref(mem:<id>), /memory commands & standalone CLI", () => 
 		}
 	});
 });
+
+describe("v6.1 detail richness, anti-crowding fault-in, word-boundary BM25, orthogonal decisions & scale hygiene", () => {
+	it("preserves orthogonal decisions on same file#symbol while superseding true subject contradictions", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const p = computeFileProvenance(repo, "auth.ts#checkAuth");
+			const prov = `${p.path}#${p.symbol}@${p.sha256_12}:${p.size}`;
+
+			// Two orthogonal decisions on auth.ts#checkAuth -> BOTH must survive
+			const d1 = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: constant-time HMAC signature compare",
+					tags: ["sawtooth", "security"],
+					created: Date.now() - 3000,
+					createdRaw: new Date(Date.now() - 3000).toISOString(),
+					prov: [prov],
+					body: "choice: constant-time HMAC compare\nwhy: prevents timing oracle\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			const d2 = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: reject expired JWT with HTTP 401",
+					tags: ["sawtooth", "security"],
+					created: Date.now() - 2000,
+					createdRaw: new Date(Date.now() - 2000).toISOString(),
+					prov: [prov],
+					body: "choice: reject expired JWT with 401\nwhy: clients refresh on 401\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			assert.equal(d1.outcome, "saved");
+			assert.equal(d2.outcome, "saved");
+			assert.equal(d2.archived.length, 0, "orthogonal decisions on same symbol must NOT supersede each other");
+			assert.equal(loadProjectAndGlobalMemories(slug.slug, home, false).length, 2);
+
+			// Contradictory update on JWT expiry -> supersedes d2, keeps d1
+			const d3 = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: reject expired JWT with HTTP 403",
+					tags: ["sawtooth", "security"],
+					created: Date.now() - 1000,
+					createdRaw: new Date(Date.now() - 1000).toISOString(),
+					prov: [prov],
+					body: "choice: reject expired JWT with 403\nwhy: gateway policy\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			assert.ok(d3.archived.includes(d2.id), "contradictory update must supersede d2");
+			const active = loadProjectAndGlobalMemories(slug.slug, home, false);
+			assert.equal(active.length, 2);
+			assert.ok(active.some((m) => m.id === d1.id));
+			assert.ok(active.some((m) => m.id === d3.id && m.supersedes === d2.id));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("surfaces rationale + L2 read_ref hint on rich memories and ranks MUST/high-utility above trivial notes", async () => {
+		const { root, repo, home } = makeWorkspace();
+		const { memoryFaultIn, ledgerEntryToFact, factToLedgerEntry } = await import("../extensions/memory-store.ts");
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const p = computeFileProvenance(repo, "cache.ts#cacheKey");
+
+			const mustFact = ledgerEntryToFact(
+				{
+					kind: "MUST",
+					id: "m_111111",
+					src: "#1",
+					ts: "2026-12-20",
+					quote: "Never mutate keys after hashing",
+					files: ["cache.ts#cacheKey"],
+					prov: [p.prov],
+					details: "Run: npm test -- cache\nGotcha: lowercase happens before SHA-256.",
+					tags: ["hashing", "invariant"],
+				},
+				{ project: slug.name },
+			);
+			mustFact.created = Date.now() - 10_000;
+			mustFact.createdRaw = new Date(mustFact.created).toISOString();
+			const savedMust = saveMemory(mustFact, slug.slug, { home });
+			assert.equal(savedMust.outcome, "saved");
+
+			const decFact = ledgerEntryToFact(
+				{
+					kind: "DECISION",
+					id: "d_222222",
+					src: "#2",
+					ts: "2026-12-21",
+					choice: "Prefix keys with tenant id",
+					why: "Prevents cross-tenant cache collision under shared Redis",
+					files: ["cache.ts#cacheKey"],
+					prov: [p.prov],
+					details: "Format: tenant:<id>:v2:<key>\nVerify: redis-cli --scan --pattern 'tenant:*'",
+					tags: ["redis"],
+				},
+				{ project: slug.name },
+			);
+			decFact.created = Date.now() - 8_000;
+			decFact.createdRaw = new Date(decFact.created).toISOString();
+			const savedDec = saveMemory(decFact, slug.slug, { home });
+			for (let i = 0; i < 4; i++) recordMemoryUsage([savedDec.id], home);
+
+			saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "Minor style thought on cache.ts",
+					tags: ["sawtooth", "manual"],
+					created: Date.now() - 100,
+					createdRaw: new Date(Date.now() - 100).toISOString(),
+					body: "Maybe tweak comment wording in cache.ts someday.\n",
+				},
+				slug.slug,
+				{ home },
+			);
+
+			const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+			const roundTrip = factToLedgerEntry(mems.find((m) => m.id === savedDec.id)!);
+			assert.ok(roundTrip?.details?.includes("redis-cli"));
+
+			const notes = memoryFaultIn(mems, repo, ["cache.ts"], new Set(), 2, { home });
+			assert.equal(notes.length, 2);
+			assert.ok(notes[0]!.includes("MUST:"), notes[0]);
+			assert.ok(notes[1]!.includes("Prevents cross-tenant cache collision"), `expected why: in L1 fault-in, got: ${notes[1]}`);
+			assert.ok(notes[1]!.includes(`read_ref("mem:${savedDec.id}")`), `expected L2 hint in: ${notes[1]}`);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("avoids substring noise in BM25 ('go' != 'algorithm') while matching camelCase tokens & auditing old unverified notes", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "Catalog sorting algorithm",
+					tags: ["sawtooth"],
+					created: Date.now() - 1000,
+					createdRaw: new Date(Date.now() - 1000).toISOString(),
+					body: "Uses a fast catalog algorithm for verifyToken sorting.\n",
+				},
+				slug.slug,
+				{ home },
+			);
+			const oldUnverified = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "Ancient forgotten scratchpad note",
+					tags: ["sawtooth", "manual"],
+					created: Date.now() - 120 * 86_400_000,
+					createdRaw: new Date(Date.now() - 120 * 86_400_000).toISOString(),
+					body: "Old unanchored go runtime note.\n",
+				},
+				slug.slug,
+				{ home },
+			);
+
+			const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+			const goHits = searchMemories(mems, repo, "go", 5, { home });
+			assert.equal(goHits.length, 1);
+			assert.equal(goHits[0]!.mem.id, oldUnverified.id);
+
+			assert.equal(searchMemories(mems, repo, "log", 5, { home }).length, 0);
+
+			const camelHits = searchMemories(mems, repo, "verify", 5, { home });
+			assert.equal(camelHits.length, 1);
+			assert.ok(camelHits[0]!.mem.title.includes("Catalog"));
+
+			const dryDefault = auditAndPruneMemories(slug.slug, repo, { apply: true, home });
+			assert.equal(dryDefault.staleUnverifiedFacts, 1);
+			assert.equal(dryDefault.archivedIds.length, 0);
+
+			const optIn = auditAndPruneMemories(slug.slug, repo, { apply: true, unverifiedDays: 90, home });
+			assert.deepEqual(optIn.archivedIds, [oldUnverified.id]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});

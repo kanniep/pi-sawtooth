@@ -501,6 +501,8 @@ const LedgerWriteItemSchema = Type.Object({
 	tried: Type.Optional(Type.String({ description: "Rejected approach (DEAD_END)." })),
 	failedBecause: Type.Optional(Type.String({ description: "Root cause / failure metric (DEAD_END)." })),
 	revisitOnlyIf: Type.Optional(Type.String({ description: "Precondition to revisit (DEAD_END)." })),
+	details: Type.Optional(Type.String({ description: "Optional richer L2 context (commands, edge cases, root-cause narrative; <=1200 chars)." })),
+	tags: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: "Optional topical search tags." })),
 });
 
 const CompactContextParams = Type.Object({
@@ -1551,6 +1553,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						tried: item.tried,
 						failedBecause: item.failedBecause,
 						revisitOnlyIf: item.revisitOnlyIf,
+						details: item.details,
+						tags: item.tags,
 					};
 				});
 				const res = commitUnifiedLedgerEntries(ctx, projectDir, sessionId, prepared);
@@ -3217,7 +3221,9 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					return;
 				}
 				const apply = /--apply\b/i.test(trimmed);
-				const rep = auditAndPruneMemories(memStore.slug.slug, ctx.cwd, { apply });
+				const unvMatch = /--unverified-days\s+(\d+)/i.exec(trimmed);
+				const unverifiedDays = unvMatch ? Number.parseInt(unvMatch[1]!, 10) : undefined;
+				const rep = auditAndPruneMemories(memStore.slug.slug, ctx.cwd, { apply, unverifiedDays });
 				if (apply && rep.archivedIds.length > 0) {
 					refreshMemStoreIfChanged(true);
 					const { projectDir } = ensureRecordStore(ctx);
@@ -3225,7 +3231,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
 				}
-				const summary = `Prune (${apply ? "APPLIED" : "dry-run"}) | scanned=${rep.scanned} (verified=${rep.verifiedCurrent}, sym=${rep.modifiedSymbolPresent}, unverified=${rep.unverified}) | candidates=${rep.candidates.length} (stale=${rep.staleFacts}, dup=${rep.supersededDuplicates}, aging=${rep.agingSessions})${apply ? ` | archived=${rep.archivedIds.length}` : " — pass --apply to archive (reversible)"}`;
+				const unvNote = rep.staleUnverifiedFacts > 0 ? `, unverified_aging=${rep.staleUnverifiedFacts}` : "";
+				const summary = `Prune (${apply ? "APPLIED" : "dry-run"}) | scanned=${rep.scanned} (verified=${rep.verifiedCurrent}, sym=${rep.modifiedSymbolPresent}, unverified=${rep.unverified}) | candidates=${rep.candidates.length} (stale=${rep.staleFacts}, dup=${rep.supersededDuplicates}, aging=${rep.agingSessions}${unvNote})${apply ? ` | archived=${rep.archivedIds.length}` : " — pass --apply to archive (reversible)"}`;
 				const candLines = rep.candidates.slice(0, 8).map((c) => `  - [${c.reason}] ${c.id}: ${sanitizeMemoryLine(c.title, 72)}`);
 				notify([summary, ...candLines].join("\n"));
 				return;
