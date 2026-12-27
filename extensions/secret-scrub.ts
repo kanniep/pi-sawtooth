@@ -41,6 +41,7 @@ function isRecallArtifact(rel: string): boolean {
 	return (
 		/^projects\/[^/]+\/shards\/[^/]+\.json$/.test(rel) ||
 		/^sessions\/[^/]+\/(?:v4-paging\.json|transcript\.jsonl)$/.test(rel) ||
+		/^sessions\/[^/]+\/\.state\/[^/]+$/.test(rel) ||
 		/^sessions\/[^/]+\/refs\/[^/]+$/.test(rel) ||
 		/^sessions\/[^/]+\/epr\/[^/]+$/.test(rel)
 	);
