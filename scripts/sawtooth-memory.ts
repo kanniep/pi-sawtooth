@@ -53,7 +53,7 @@ import { getMemorySyncStatus, initMemoryGitSync, syncMemoryNow } from "../extens
 function parseFlags(argv: string[]): { flags: Map<string, string[]>; positionals: string[] } {
 	const flags = new Map<string, string[]>();
 	const positionals: string[] = [];
-	const valueFlags = new Set(["--title", "-T", "--file", "-f", "--tags", "-t", "--limit", "-l", "--days", "--budget", "--sessions", "--cwd", "--from", "--to"]);
+	const valueFlags = new Set(["--title", "-T", "--file", "-f", "--tags", "-t", "--slot", "--scope", "--category", "-c", "--unverified-days", "--limit", "-l", "--days", "--budget", "--sessions", "--cwd", "--from", "--to"]);
 	for (let i = 0; i < argv.length; i++) {
 		const tok = argv[i]!;
 		if (tok.startsWith("-")) {

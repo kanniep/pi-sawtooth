@@ -396,6 +396,24 @@ describe("v6.0 L2 read_ref(mem:<id>), /memory commands & standalone CLI", () => 
 			assert.equal(hookCli.status, 0, hookCli.stderr);
 			assert.ok(JSON.parse(hookCli.stdout).additionalContext.includes("Keep cache keys lowercase"));
 
+			const catCli = runCli([
+				"save",
+				"--category", "user",
+				"--slot", "eval-policy",
+				"--scope", "prod",
+				"--tags", "rules,cli",
+				"Keep live spend at zero",
+			]);
+			assert.equal(catCli.status, 0, catCli.stderr);
+			const listCli = runCli(["list", "--json"]);
+			assert.equal(listCli.status, 0, listCli.stderr);
+			const listed = JSON.parse(listCli.stdout);
+			const catMem = listed.find((m: any) => m.slot === "eval-policy");
+			assert.ok(catMem, "CLI --slot must be parsed as a value flag, not boolean true");
+			assert.equal(catMem.category, "user");
+			assert.equal(catMem.scope, "prod");
+			assert.equal(catMem.title.startsWith("user "), false);
+
 			const secretCli = runCli(["save", `aws=${fakeKey}`]);
 			assert.equal(secretCli.status, 1);
 			assert.match(secretCli.stderr, /secret scanner matched/i);
