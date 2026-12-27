@@ -1743,16 +1743,40 @@ export function factToLedgerEntry(mem: MemoryEntry): LedgerEntry | null {
 	const detailsMarker = mem.body.indexOf("\n## Details\n");
 	const headerPart = detailsMarker >= 0 ? mem.body.slice(0, detailsMarker) : mem.body;
 	const detailsPart = detailsMarker >= 0 ? mem.body.slice(detailsMarker + "\n## Details\n".length).trim() : undefined;
+	const KNOWN_KEYS = new Set(["choice", "why", "tried", "failed_because", "revisit_only_if", "quote", "files"]);
 	const fields = new Map<string, string>();
+	const proseLines: string[] = [];
 	for (const line of headerPart.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
 		const idx = line.indexOf(":");
-		if (idx > 0) fields.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
+		const maybeKey = idx > 0 ? line.slice(0, idx).trim() : "";
+		if (maybeKey && KNOWN_KEYS.has(maybeKey)) {
+			fields.set(maybeKey, line.slice(idx + 1).trim());
+		} else {
+			proseLines.push(trimmed);
+		}
 	}
+	const prose = proseLines.join(" ").trim();
 	let kind: LedgerKind | null = null;
-	if (fields.has("choice") || mem.title.startsWith("DECISION:")) kind = "DECISION";
-	else if (fields.has("tried") || mem.title.startsWith("DEAD_END:")) kind = "DEAD_END";
-	else if (fields.has("quote") || mem.title.startsWith("MUST:")) kind = "MUST";
+	if (fields.has("choice") || /^DECISION:/i.test(mem.title)) kind = "DECISION";
+	else if (fields.has("tried") || /^DEAD_END:/i.test(mem.title)) kind = "DEAD_END";
+	else if (fields.has("quote") || /^MUST:/i.test(mem.title)) kind = "MUST";
+	else if (mem.category === "user" || mem.category === "feedback") kind = "MUST";
 	if (!kind) return null;
+
+	const choice =
+		fields.get("choice") ??
+		(kind === "DECISION" ? mem.title.replace(/^DECISION:\s*/i, "").trim() || prose || undefined : undefined);
+	const why = fields.get("why") ?? (kind === "DECISION" && prose && prose !== choice ? prose : undefined);
+	const tried =
+		fields.get("tried") ??
+		(kind === "DEAD_END" ? mem.title.replace(/^DEAD_END:\s*/i, "").trim() || prose || undefined : undefined);
+	const failedBecause =
+		fields.get("failed_because") ?? (kind === "DEAD_END" && prose && prose !== tried ? prose : undefined);
+	const quote =
+		fields.get("quote") ??
+		(kind === "MUST" ? prose || mem.title.replace(/^MUST:\s*/i, "").trim() || undefined : undefined);
 
 	const files = (fields.get("files") ?? "").split(",").map((f) => f.trim()).filter(Boolean);
 	const prov = mem.prov?.map((p) => {
@@ -1765,10 +1789,10 @@ export function factToLedgerEntry(mem: MemoryEntry): LedgerEntry | null {
 	const ts = (mem.createdRaw || new Date(mem.created).toISOString()).slice(0, 10);
 	const keyText =
 		kind === "MUST"
-			? fields.get("quote") ?? ""
+			? quote ?? ""
 			: kind === "DECISION"
-				? files.join(",") + "|" + (fields.get("choice") ?? "")
-				: files.join(",") + "|" + (fields.get("tried") ?? "");
+				? files.join(",") + "|" + (choice ?? "")
+				: files.join(",") + "|" + (tried ?? "");
 	const prefix = kind === "MUST" ? "m" : kind === "DECISION" ? "d" : "x";
 	const sha6 = createHash("sha256").update(kind + "|" + keyText.toLowerCase()).digest("hex").slice(0, 6);
 	return {
@@ -1776,13 +1800,13 @@ export function factToLedgerEntry(mem: MemoryEntry): LedgerEntry | null {
 		id: prefix + "_" + sha6,
 		src: "mem:" + mem.id,
 		ts,
-		quote: fields.get("quote"),
+		quote,
 		files: files.length > 0 ? files : undefined,
 		prov,
-		choice: fields.get("choice"),
-		why: fields.get("why"),
-		tried: fields.get("tried"),
-		failedBecause: fields.get("failed_because"),
+		choice,
+		why,
+		tried,
+		failedBecause,
 		revisitOnlyIf: fields.get("revisit_only_if"),
 		details: detailsPart || undefined,
 		slot: mem.slot,

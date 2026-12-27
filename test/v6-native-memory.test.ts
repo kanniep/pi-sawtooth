@@ -1120,4 +1120,50 @@ describe("v6.2 memory lifecycle: 4 categories, MemHouse stale-on-touch/rename, G
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	it("preserves choice/why/tried/quote in factToLedgerEntry for manual DECISION/DEAD_END and user/feedback notes", async () => {
+		const { factToLedgerEntry } = await import("../extensions/memory-store.ts");
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			saveHumanMemory({
+				title: "DECISION: use WeakMap caches",
+				text: "Avoids per-query re-tokenization at 5k scale.",
+				files: ["cache.ts#cacheKey"],
+				category: "project",
+				slot: "s1",
+				cwd: repo,
+				home,
+			});
+			saveHumanMemory({
+				title: "DECISION: keep zero external binaries",
+				text: "Eliminates subprocess latency.",
+				files: ["auth.ts#checkAuth"],
+				category: "project",
+				slot: "s2",
+				cwd: repo,
+				home,
+			});
+			saveHumanMemory({
+				title: "Standing rule: $0 live API spend",
+				text: "Always benchmark offline first.",
+				category: "user",
+				slot: "s3",
+				cwd: repo,
+				home,
+			});
+			const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+			const entries = mems.map((m) => factToLedgerEntry(m)).filter(Boolean);
+			assert.equal(entries.length, 3);
+			const d1 = entries.find((e) => e!.choice?.includes("WeakMap"));
+			const d2 = entries.find((e) => e!.choice?.includes("zero external binaries"));
+			const m1 = entries.find((e) => e!.kind === "MUST");
+			assert.ok(d1?.why?.includes("re-tokenization"));
+			assert.ok(d2?.why?.includes("subprocess"));
+			assert.notEqual(d1!.id, d2!.id);
+			assert.ok(m1?.quote?.includes("benchmark offline first"));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 });
