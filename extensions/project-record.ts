@@ -9,7 +9,6 @@
  *  - Cross-session drill-down (readPriorSessionSpan) for #obs_NNN refs and raw JSONL spans.
  */
 
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	existsSync,
@@ -23,11 +22,9 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { resolveWorkspaceIdentity } from "./repo-identity.ts";
 
 // ---- 2.1 Worktree-Aware Project Key Resolution ---- //
-
-/** Cache of canonical repo identity per cwd (git --git-common-dir, realpath-normalized). */
-const repoIdentityCache = new Map<string, string>();
 
 function agentDir(): string {
 	// Read at call time (never cached at module load): --agent-dir sets PI_CODING_AGENT_DIR late.
@@ -44,27 +41,13 @@ function slugify(name: string): string {
 }
 
 function resolveRepoIdentity(cwd: string): string {
-	const cached = repoIdentityCache.get(cwd);
-	if (cached) return cached;
-	let identity: string;
+	const ws = resolveWorkspaceIdentity(cwd);
+	if (ws.isGit && ws.commonGitDir) return ws.commonGitDir;
 	try {
-		const out = execFileSync("git", ["-C", cwd, "rev-parse", "--git-common-dir"], {
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-			timeout: 5000,
-		}).trim();
-		// --git-common-dir is relative (".git") for a normal checkout, absolute for linked worktrees.
-		const abs = isAbsolute(out) ? out : join(cwd, out);
-		identity = realpathSync(abs);
+		return realpathSync(cwd);
 	} catch {
-		try {
-			identity = realpathSync(cwd);
-		} catch {
-			identity = cwd;
-		}
+		return cwd;
 	}
-	repoIdentityCache.set(cwd, identity);
-	return identity;
 }
 
 /**

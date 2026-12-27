@@ -60,6 +60,8 @@ export interface SawtoothFooterInput {
 	hardRatio: number;
 	foldCount: number;
 	pinCount: number;
+	memoryCount?: number;
+	memoryStaleCount?: number;
 	ledgerCount?: number;
 	ledgerStaleCount?: number;
 	handoffPending?: boolean;
@@ -150,27 +152,21 @@ export function renderSawtoothFooter(input: SawtoothFooterInput): string[] {
 		left1 += paint("dim", " (" + input.branch) + suffix + paint("dim", ")");
 	}
 	if (input.sessionName) left1 += paint("dim", " • " + input.sessionName);
-	const segs: string[] = [];
-	if (input.foldCount > 0) segs.push("⟲" + input.foldCount);
-	if (meta.transcriptEdits > 0) segs.push("✎" + meta.transcriptEdits);
-	if (input.pinCount > 0) segs.push("⚑" + input.pinCount);
-	const counters = segs.length > 0 ? "🪚 " + segs.join(" ") : "🪚";
+	const totalFolds = Math.max(input.foldCount, meta.transcriptEdits);
+	const counters = totalFolds > 0 ? "🪚 ⟲" + totalFolds : "🪚";
 	const right1Parts: string[] = [paint("dim", counters)];
-	const ledgerCount = input.ledgerCount ?? 0;
-	const ledgerStaleCount = input.ledgerStaleCount ?? 0;
-	if (ledgerCount > 0) {
+	const memCount = input.memoryCount ?? input.ledgerCount ?? 0;
+	const memStaleCount = input.memoryStaleCount ?? input.ledgerStaleCount ?? 0;
+	if (memCount > 0) {
 		right1Parts.push(
-			ledgerStaleCount > 0
-				? paint("dim", "L" + ledgerCount) + paint("warn", "!" + ledgerStaleCount)
-				: paint("dim", "L" + ledgerCount),
+			memStaleCount > 0
+				? paint("dim", "M" + memCount) + paint("warn", "!" + memStaleCount)
+				: paint("dim", "M" + memCount),
 		);
 	}
-	if (input.handoffPending) right1Parts.push(paint("warn", "HO"));
-	if (input.resetAdvised) right1Parts.push(paint("warn", "reset?"));
 	const emergencySweeps = input.emergencySweeps ?? 0;
 	if (emergencySweeps > 0) right1Parts.push(paint("bad", "EMG:" + emergencySweeps));
 	if (input.livelockActive) right1Parts.push(paint("bad", "LL!"));
-	if (meta.editedPending) right1Parts.push(paint("warn", "⚠pending"));
 	const right1 = right1Parts.join(" ");
 	const row1 = joinLeftRight(left1, right1, width, ellipsis, "right");
 

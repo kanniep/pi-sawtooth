@@ -1,15 +1,14 @@
 /**
- * pi-sawtooth Tier-2 Track B2 — Typed Repo-Verified Ledger & U-Curve /handoff (PLAN.md Phase 3).
+ * pi-sawtooth Continuity Types, Validation, /handoff Packet & U-Curve Reset Advisor (v5.5).
  *
- * Self-contained (node builtins only; zero external npm packages):
- *  - Human-editable Markdown ledger (MUST / DECISION / DEAD_END) with strict parse/serialize.
- *  - <=10-line / <=600-char firewall + verbatim MUST guard (arXiv:2608.24569v2).
- *  - Lock-retried atomic read-merge-dedupe-write; MUSTs kept, 50 recent DECISION/DEAD_END, archive eviction.
- *  - Deterministic MemTrace provenance (sha256_12 + byte size) & staleness verifier.
- *  - searchLedger, /handoff packet compile/write/read, and the 3 U-curve reset signals.
+ * Writable durable facts and handoffs live in `tinymemory` (`extensions/memory-bridge.ts`);
+ * this module provides:
+ *  - Typed LedgerEntry schema + Markdown parse/serialize (for team `.pi/sawtooth-ledger.md` & legacy migration)
+ *  - Verbatim MUST guard + <=10-line / <=600-char entry validation (`validateAndNormalizeLedgerEntries`)
+ *  - Delegates MemTrace provenance & verification to `extensions/repo-identity.ts` (0 duplicate hashing/git)
+ *  - Compact <=40-line `compileHandoffPacket` + 2-spawn `collectRepoSnapshot` + 3 U-curve reset signals
  */
 
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	existsSync,
@@ -20,16 +19,36 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { tokenizeCodeQuery } from "./project-record.ts";
+import {
+	computeFileProvenance,
+	lfNormalizeBuffer,
+	normalizeRepoRelPath,
+	readGitHeadFast,
+	runGitSync,
+	verifyProvenanceSpecs,
+	type FileProvenance,
+	type VerifyStatus as RepoVerifyStatus,
+} from "./repo-identity.ts";
+
+export { computeFileProvenance, lfNormalizeBuffer, normalizeRepoRelPath, type FileProvenance };
 
 // ---- 3.1 Ledger Location & Types ---- //
 
-/** Team mode (git-tracked) if it already exists, else user-local zero-repo-pollution mode. */
+/** Team mode (git-tracked) if it already exists, else legacy user-local path (for migration/fallback). */
 export function resolveLedgerPath(cwd: string, projectStorageDir: string): string {
 	const team = join(cwd, ".pi", "sawtooth-ledger.md");
 	if (existsSync(team)) return team;
 	return join(projectStorageDir, "LEDGER.md");
+}
+
+/** Returns checked-in team ledger path (`<cwd>/.pi/sawtooth-ledger.md` or `.pi/LEDGER.md`) if present. */
+export function resolveTeamLedgerPath(cwd: string): string | null {
+	const primary = join(cwd, ".pi", "sawtooth-ledger.md");
+	if (existsSync(primary)) return primary;
+	const alt = join(cwd, ".pi", "LEDGER.md");
+	return existsSync(alt) ? alt : null;
 }
 
 export type LedgerKind = "MUST" | "DECISION" | "DEAD_END";
@@ -51,7 +70,6 @@ export interface LedgerEntry {
 	revisitOnlyIf?: string;
 }
 
-/** Write-time input; id/src/ts/prov are auto-filled, sourceText drives the verbatim MUST guard. */
 export interface LedgerEntryInput {
 	kind: LedgerKind;
 	id?: string;
@@ -68,16 +86,7 @@ export interface LedgerEntryInput {
 	sourceId?: number;
 }
 
-export type VerifyStatus = "VERIFIED-CURRENT" | "MODIFIED-SYMBOL-PRESENT" | "STALE";
-
-export interface FileProvenance {
-	path: string;
-	symbol?: string;
-	sha256_12: string;
-	size: number;
-	exists: boolean;
-	prov: string;
-}
+export type VerifyStatus = Exclude<RepoVerifyStatus, "UNVERIFIED">;
 
 export interface LedgerSearchHit {
 	entry: LedgerEntry;
@@ -107,11 +116,8 @@ function parseQuoteValue(v: string): string {
 	return t;
 }
 
-function splitList(v: string, sep: string): string[] {
-	return v
-		.split(sep)
-		.map((s) => s.trim())
-		.filter((s) => s.length > 0);
+function splitList(v: string, delim: string): string[] {
+	return v.split(delim).map((s) => s.trim()).filter((s) => s.length > 0);
 }
 
 /** Parse structured ### [KIND] blocks; ignores prose / blank lines outside blocks. */
@@ -135,32 +141,15 @@ export function parseLedger(markdown: string): LedgerEntry[] {
 		const key = f[1]!;
 		const val = f[2] ?? "";
 		switch (key) {
-			case "quote":
-				cur.quote = parseQuoteValue(val);
-				break;
-			case "files":
-				cur.files = splitList(val, ",");
-				break;
-			case "prov":
-				cur.prov = splitList(val, ";");
-				break;
-			case "choice":
-				cur.choice = val.trim();
-				break;
-			case "why":
-				cur.why = val.trim();
-				break;
-			case "tried":
-				cur.tried = val.trim();
-				break;
-			case "failed_because":
-				cur.failedBecause = val.trim();
-				break;
-			case "revisit_only_if":
-				cur.revisitOnlyIf = val.trim();
-				break;
-			default:
-				break;
+			case "quote": cur.quote = parseQuoteValue(val); break;
+			case "files": cur.files = splitList(val, ","); break;
+			case "prov": cur.prov = splitList(val, ";"); break;
+			case "choice": cur.choice = val.trim(); break;
+			case "why": cur.why = val.trim(); break;
+			case "tried": cur.tried = val.trim(); break;
+			case "failed_because": cur.failedBecause = val.trim(); break;
+			case "revisit_only_if": cur.revisitOnlyIf = val.trim(); break;
+			default: break;
 		}
 	}
 	flush();
@@ -193,188 +182,20 @@ export function serializeLedger(entries: LedgerEntry[]): string {
 	return `# Sawtooth Ledger\n\n${entries.map(entryToBlock).join("\n\n")}\n`;
 }
 
-// ---- 3.3 Deterministic MemTrace Provenance ---- //
+// ---- 3.2 Stat-Cached Provenance Verification & Entry Validation ---- //
 
-function stripSymbol(spec: string): string {
-	const i = spec.indexOf("#");
-	return i >= 0 ? spec.slice(0, i) : spec;
-}
-
-/** Canonicalize a file path to a repo-relative POSIX path when inside cwd (portable across machines/OSes). */
-export function normalizeRepoRelPath(cwd: string, rawPath: string): string {
-	const trimmed = stripSymbol(rawPath).trim();
-	if (!trimmed) return "";
-	const posix = trimmed.replace(/\\/g, "/");
-	const abs = isAbsolute(trimmed) || /^[A-Za-z]:\//.test(posix) ? resolve(posix) : resolve(cwd, posix);
-	const rel = relative(resolve(cwd), abs).replace(/\\/g, "/");
-	if (rel && rel !== "." && !rel.startsWith("../") && rel !== ".." && !isAbsolute(rel)) {
-		return rel;
-	}
-	return posix.replace(/^(?:\.\/)+/, "");
-}
-
-/**
- * LF-normalize text buffers (\r\n -> \n) before hashing so prov anchors stay valid across
- * Linux/macOS (LF) and Windows (core.autocrlf CRLF) checkouts. Zero-copy no-op on LF/binary files.
- */
-export function lfNormalizeBuffer(buf: Buffer): Buffer {
-	if (!buf.includes(0x0d) || buf.includes(0x00)) return buf;
-	const bytes: number[] = [];
-	for (let i = 0; i < buf.length; i++) {
-		if (buf[i] === 0x0d && i + 1 < buf.length && buf[i + 1] === 0x0a) continue;
-		bytes.push(buf[i]!);
-	}
-	return Buffer.from(bytes);
-}
-
-/** Compute sha256_12 + LF-normalized byte size for 'path/file.ts' or 'path/file.ts#symbol'. */
-export function computeFileProvenance(cwd: string, fileSpec: string): FileProvenance {
-	const i = fileSpec.indexOf("#");
-	const rawPath = i >= 0 ? fileSpec.slice(0, i) : fileSpec;
-	const path = normalizeRepoRelPath(cwd, rawPath);
-	const symbol = i >= 0 ? fileSpec.slice(i + 1) : undefined;
-	const abs = isAbsolute(path) ? path : join(cwd, path);
-	try {
-		const buf = lfNormalizeBuffer(readFileSync(abs));
-		const sha = createHash("sha256").update(buf).digest("hex").slice(0, 12);
-		return { path, symbol, sha256_12: sha, size: buf.length, exists: true, prov: `${path}@${sha}:${buf.length}` };
-	} catch {
-		return { path, symbol, sha256_12: "", size: 0, exists: false, prov: `${path}@missing` };
-	}
-}
-
-function parseProv(s: string): { path: string; sha: string; size: number } {
-	const at = s.lastIndexOf("@");
-	if (at < 0) return { path: s, sha: "", size: 0 };
-	const path = s.slice(0, at);
-	const rest = s.slice(at + 1);
-	if (rest === "missing") return { path, sha: "", size: 0 };
-	const colon = rest.indexOf(":");
-	const sha = colon >= 0 ? rest.slice(0, colon) : rest;
-	const size = colon >= 0 ? Number.parseInt(rest.slice(colon + 1), 10) || 0 : 0;
-	return { path, sha, size };
-}
-
-function escapeRegex(s: string): string {
-	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function readFileSafe(abs: string): string | null {
-	try {
-		return readFileSync(abs, "utf8");
-	} catch {
-		return null;
-	}
-}
-
-const STATUS_RANK: Record<VerifyStatus, number> = {
-	"VERIFIED-CURRENT": 0,
-	"MODIFIED-SYMBOL-PRESENT": 1,
-	STALE: 2,
-};
-
-/** Repo-verify a ledger entry against current disk state (worst status across anchors wins). */
-export function verifyLedgerEntry(entry: LedgerEntry, cwd: string): { status: VerifyStatus; detail: string } {
-	const provs = entry.prov ?? [];
-	const files = entry.files ?? [];
-	if (provs.length === 0 && files.length === 0) {
-		return {
-			status: "VERIFIED-CURRENT",
-			detail: entry.kind === "MUST" ? "verbatim MUST rule (no repo anchor)" : "no repo anchor",
-		};
-	}
+export function verifyLedgerEntry(entry: LedgerEntry, cwd: string): { status: VerifyStatus; reason?: string } {
+	if (!entry.prov || entry.prov.length === 0) return { status: "VERIFIED-CURRENT" };
 	const symByPath = new Map<string, string>();
-	for (const f of files) {
-		const i = f.indexOf("#");
-		if (i >= 0) symByPath.set(normalizeRepoRelPath(cwd, f.slice(0, i)), f.slice(i + 1));
-	}
-	const specs =
-		provs.length > 0
-			? provs.map(parseProv)
-			: files.map((f) => ({ path: stripSymbol(f), sha: "", size: 0 }));
-	let worst: VerifyStatus = "VERIFIED-CURRENT";
-	const reasons: string[] = [];
-	const bump = (s: VerifyStatus): void => {
-		if (STATUS_RANK[s] > STATUS_RANK[worst]) worst = s;
-	};
-	for (const { path: rawSpecPath, sha } of specs.slice(0, 4)) {
-		const specSymIdx = rawSpecPath.indexOf("#");
-		const path = normalizeRepoRelPath(cwd, rawSpecPath);
-		const symbol = (specSymIdx >= 0 ? rawSpecPath.slice(specSymIdx + 1) : undefined) ?? symByPath.get(path);
-		const cur = computeFileProvenance(cwd, symbol ? `${path}#${symbol}` : path);
-		if (!cur.exists) {
-			bump("STALE");
-			reasons.push(`missing ${path}`);
-			continue;
-		}
-		if (sha && cur.sha256_12 === sha) {
-			reasons.push(`${path} verified`);
-			continue;
-		}
-		if (!sha) {
-			reasons.push(`${path} present (no provenance)`);
-			continue;
-		}
-		if (symbol) {
-			const content = readFileSafe(isAbsolute(path) ? path : join(cwd, path));
-			if (content && new RegExp(`\\b${escapeRegex(symbol)}\\b`).test(content)) {
-				bump("MODIFIED-SYMBOL-PRESENT");
-				reasons.push(`${path} modified, #${symbol} present`);
-				continue;
-			}
-		}
-		bump("STALE");
-		reasons.push(`${path} modified since note`);
-	}
-	return { status: worst, detail: reasons.join("; ") };
-}
-
-// ---- 3.2 Validation Guards + Lock-Retried Atomic Merge ---- //
-
-function sleepSync(ms: number): void {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function withLock<T>(lockPath: string, fn: () => T): T {
-	const maxAttempts = 100;
-	let acquired = false;
-	for (let i = 0; i < maxAttempts; i++) {
-		try {
-			mkdirSync(lockPath);
-			acquired = true;
-			break;
-		} catch {
-			try {
-				const st = statSync(lockPath);
-				if (Date.now() - st.mtimeMs > 10_000) {
-					rmdirSync(lockPath);
-					continue;
-				}
-			} catch {
-				// lock vanished; retry immediately
-				continue;
-			}
-			if (i === maxAttempts - 1) throw new Error(`Ledger lock busy after retries: ${lockPath}`);
-			sleepSync(20);
+	for (const f of entry.files ?? []) {
+		const idx = f.indexOf("#");
+		if (idx > 0 && idx < f.length - 1) {
+			const rel = normalizeRepoRelPath(cwd, f.slice(0, idx));
+			if (rel) symByPath.set(rel, f.slice(idx + 1).trim());
 		}
 	}
-	if (!acquired) throw new Error(`Ledger lock not acquired: ${lockPath}`);
-	try {
-		return fn();
-	} finally {
-		try {
-			rmdirSync(lockPath);
-		} catch {
-			// best-effort release
-		}
-	}
-}
-
-function atomicWriteText(filePath: string, content: string): void {
-	mkdirSync(dirname(filePath), { recursive: true });
-	const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-	writeFileSync(tmp, content, "utf8");
-	renameSync(tmp, filePath);
+	const res = verifyProvenanceSpecs(entry.prov, cwd, symByPath);
+	return { status: res.status === "UNVERIFIED" ? "VERIFIED-CURRENT" : res.status, reason: res.reason };
 }
 
 function dedupKey(e: LedgerEntry): string {
@@ -394,64 +215,11 @@ function genId(kind: LedgerKind, key: string): string {
 	return `${prefix}_${sha6}`;
 }
 
-function normalizeEntry(input: LedgerEntryInput, cwd: string): LedgerEntry {
-	const files = (input.files ?? []).slice(0, 4).map((f) => {
-		const i = f.indexOf("#");
-		const p = normalizeRepoRelPath(cwd, i >= 0 ? f.slice(0, i) : f);
-		return i >= 0 ? `${p}#${f.slice(i + 1)}` : p;
-	});
-	const prov = files.map((f) => computeFileProvenance(cwd, f).prov);
-	const provisional: LedgerEntry = {
-		kind: input.kind,
-		id: input.id ?? "",
-		src: input.src ?? "",
-		ts: input.ts ?? todayISO(),
-		quote: input.quote != null ? normWs(input.quote) : undefined,
-		files,
-		prov,
-		choice: input.choice != null ? normWs(input.choice) : undefined,
-		why: input.why != null ? normWs(input.why) : undefined,
-		tried: input.tried != null ? normWs(input.tried) : undefined,
-		failedBecause: input.failedBecause != null ? normWs(input.failedBecause) : undefined,
-		revisitOnlyIf: input.revisitOnlyIf != null ? normWs(input.revisitOnlyIf) : undefined,
-	};
-	const id = input.id ?? genId(input.kind, dedupKey(provisional));
-	const src = input.src ?? (input.sourceId != null ? `#${input.sourceId}` : "manual");
-	return { ...provisional, id, src };
-}
-
-function mergeEntries(existing: LedgerEntry[], incoming: LedgerEntry[]): LedgerEntry[] {
-	const out = [...existing];
-	for (const e of incoming) {
-		const key = dedupKey(e);
-		const idx = out.findIndex((x) => x.id === e.id || dedupKey(x) === key);
-		if (idx >= 0) out[idx] = e;
-		else out.push(e);
-	}
-	return out;
-}
-
-export interface AppendResult {
-	path: string;
-	written: number;
-	archived: number;
-	/** The normalized entries as written (v5.4: consumed by the tinymemory harvest). */
-	entries: LedgerEntry[];
-}
-
 /**
- * Lock-retried atomic read-merge-dedupe-write. Keeps all MUSTs + up to 50 recent
- * DECISION/DEAD_END entries, evicting older ones to LEDGER.archive.md.
- * Enforces <=10-line / <=600-char caps and the verbatim MUST guard on every write.
+ * Validate verbatim MUST guard + <=10-line / <=600-char firewall and compute
+ * portable repo-relative LF-normalized provenance without touching LEDGER.md.
  */
-export function appendLedgerEntries(
-	cwd: string,
-	projectStorageDir: string,
-	inputs: LedgerEntryInput[],
-): AppendResult {
-	const ledgerPath = resolveLedgerPath(cwd, projectStorageDir);
-	mkdirSync(dirname(ledgerPath), { recursive: true });
-
+export function validateAndNormalizeLedgerEntries(cwd: string, inputs: LedgerEntryInput[]): LedgerEntry[] {
 	const normalized: LedgerEntry[] = [];
 	for (const input of inputs) {
 		if (input.kind === "DECISION") {
@@ -478,7 +246,29 @@ export function appendLedgerEntries(
 				}
 			}
 		}
-		const entry = normalizeEntry(input, cwd);
+		const files = (input.files ?? []).slice(0, 4).map((f) => {
+			const i = f.indexOf("#");
+			const p = normalizeRepoRelPath(cwd, i >= 0 ? f.slice(0, i) : f);
+			return i >= 0 ? `${p}#${f.slice(i + 1)}` : p;
+		});
+		const prov = files.map((f) => computeFileProvenance(cwd, f).prov);
+		const provisional: LedgerEntry = {
+			kind: input.kind,
+			id: input.id ?? "",
+			src: input.src ?? "",
+			ts: input.ts ?? todayISO(),
+			quote: input.quote != null ? normWs(input.quote) : undefined,
+			files,
+			prov,
+			choice: input.choice != null ? normWs(input.choice) : undefined,
+			why: input.why != null ? normWs(input.why) : undefined,
+			tried: input.tried != null ? normWs(input.tried) : undefined,
+			failedBecause: input.failedBecause != null ? normWs(input.failedBecause) : undefined,
+			revisitOnlyIf: input.revisitOnlyIf != null ? normWs(input.revisitOnlyIf) : undefined,
+		};
+		const id = input.id ?? genId(input.kind, dedupKey(provisional));
+		const src = input.src ?? (input.sourceId != null ? `#${input.sourceId}` : "manual");
+		const entry: LedgerEntry = { ...provisional, id, src };
 		const block = entryToBlock(entry);
 		const lineCount = block.split("\n").length;
 		if (lineCount > 10) {
@@ -489,18 +279,80 @@ export function appendLedgerEntries(
 		}
 		normalized.push(entry);
 	}
+	return normalized;
+}
+
+// ---- Legacy / Fallback LEDGER.md atomic writer & search (kept for fallback & compat tests) ---- //
+
+function sleepSync(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function withLock<T>(lockPath: string, fn: () => T): T {
+	for (let i = 0; i < 100; i++) {
+		try {
+			mkdirSync(lockPath);
+			try {
+				return fn();
+			} finally {
+				try { rmdirSync(lockPath); } catch { /* ignore */ }
+			}
+		} catch {
+			try {
+				if (Date.now() - statSync(lockPath).mtimeMs > 10_000) {
+					rmdirSync(lockPath);
+					continue;
+				}
+			} catch {
+				continue;
+			}
+			if (i === 99) throw new Error(`Ledger lock busy after retries: ${lockPath}`);
+			sleepSync(20);
+		}
+	}
+	throw new Error(`Ledger lock not acquired: ${lockPath}`);
+}
+
+function atomicWriteText(filePath: string, content: string): void {
+	mkdirSync(dirname(filePath), { recursive: true });
+	const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+	writeFileSync(tmp, content, "utf8");
+	renameSync(tmp, filePath);
+}
+
+export interface AppendResult {
+	path: string;
+	written: number;
+	archived: number;
+	entries: LedgerEntry[];
+}
+
+export function appendLedgerEntries(
+	cwd: string,
+	projectStorageDir: string,
+	inputs: LedgerEntryInput[],
+): AppendResult {
+	const ledgerPath = resolveLedgerPath(cwd, projectStorageDir);
+	mkdirSync(dirname(ledgerPath), { recursive: true });
+	const normalized = validateAndNormalizeLedgerEntries(cwd, inputs);
 
 	return withLock(`${ledgerPath}.lock`, () => {
 		const existing = existsSync(ledgerPath) ? parseLedger(readFileSync(ledgerPath, "utf8")) : [];
-		const merged = mergeEntries(existing, normalized);
+		const merged = [...existing];
+		for (const e of normalized) {
+			const key = dedupKey(e);
+			const idx = merged.findIndex((x) => x.id === e.id || dedupKey(x) === key);
+			if (idx >= 0) merged[idx] = e;
+			else merged.push(e);
+		}
 		const musts = merged.filter((e) => e.kind === "MUST");
-		const others = merged.filter((e) => e.kind !== "MUST");
-		const indexed = others.map((e, i) => ({ e, i }));
-		indexed.sort((a, b) => (a.e.ts < b.e.ts ? 1 : a.e.ts > b.e.ts ? -1 : a.i - b.i));
-		const keep = indexed.slice(0, 50).map((x) => x.e);
-		const evict = indexed.slice(50).map((x) => x.e);
-		const active = [...musts, ...keep];
-		atomicWriteText(ledgerPath, serializeLedger(active));
+		const others = merged
+			.filter((e) => e.kind !== "MUST")
+			.map((e, i) => ({ e, i }))
+			.sort((a, b) => (a.e.ts < b.e.ts ? 1 : a.e.ts > b.e.ts ? -1 : a.i - b.i));
+		const keep = others.slice(0, 50).map((x) => x.e);
+		const evict = others.slice(50).map((x) => x.e);
+		atomicWriteText(ledgerPath, serializeLedger([...musts, ...keep]));
 		let archived = 0;
 		if (evict.length > 0) {
 			const archivePath = join(dirname(ledgerPath), "LEDGER.archive.md");
@@ -512,51 +364,19 @@ export function appendLedgerEntries(
 	});
 }
 
-// ---- 3.3 Ledger Search ---- //
-
-const LEDGER_STOP = new Set([
-	"the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "is", "are", "was",
-	"were", "be", "it", "this", "that", "as", "at", "by", "from", "if", "but", "when", "do",
-	"does", "did", "have", "has", "had", "will", "would", "can", "could", "should", "i", "you",
-	"we", "they", "my", "your", "our", "their", "what", "which", "how", "why", "where", "there",
-	"here", "all", "any", "some", "no", "only", "same", "too", "very", "just", "also", "about",
-]);
-const LEDGER_TECH = new Set(["must", "not", "never", "error", "fail", "stale", "opt", "dp", "lcp"]);
-
-function ledgerTokens(text: string): string[] {
-	return tokenizeCodeQuery(text);
-}
-
 function entryText(e: LedgerEntry): string {
 	return [
-		e.kind,
-		e.quote ?? "",
-		e.choice ?? "",
-		e.why ?? "",
-		e.tried ?? "",
-		e.failedBecause ?? "",
-		e.revisitOnlyIf ?? "",
-		(e.files ?? []).join(" "),
-	]
-		.join(" ")
-		.toLowerCase();
+		e.kind, e.quote ?? "", e.choice ?? "", e.why ?? "",
+		e.tried ?? "", e.failedBecause ?? "", e.revisitOnlyIf ?? "", (e.files ?? []).join(" "),
+	].join(" ").toLowerCase();
 }
 
-/** Search the ledger: 1.6x MUST, 1.4x VERIFIED-CURRENT, 0.7x STALE (multiplicative). */
-export function searchLedger(
-	cwd: string,
-	projectStorageDir: string,
-	query: string,
-	limit = 5,
-): LedgerSearchHit[] {
-	const ledgerPath = resolveLedgerPath(cwd, projectStorageDir);
-	if (!existsSync(ledgerPath)) return [];
-	const entries = parseLedger(readFileSync(ledgerPath, "utf8"));
-	const qTokens = ledgerTokens(query);
+export function searchLedgerEntries(entries: readonly LedgerEntry[], cwd: string, query: string, limit = 5): LedgerSearchHit[] {
+	const qTokens = tokenizeCodeQuery(query);
 	if (qTokens.length === 0) return [];
 	const hits: LedgerSearchHit[] = [];
 	for (const entry of entries) {
-		const eTokens = new Set(ledgerTokens(entryText(entry)));
+		const eTokens = new Set(tokenizeCodeQuery(entryText(entry)));
 		let matched = 0;
 		for (const q of qTokens) if (eTokens.has(q)) matched++;
 		if (matched === 0) continue;
@@ -571,7 +391,13 @@ export function searchLedger(
 	return hits.slice(0, Math.max(1, limit));
 }
 
-// ---- 3.4 /handoff Packet ---- //
+export function searchLedger(cwd: string, projectStorageDir: string, query: string, limit = 5): LedgerSearchHit[] {
+	const ledgerPath = resolveLedgerPath(cwd, projectStorageDir);
+	if (!existsSync(ledgerPath)) return [];
+	return searchLedgerEntries(parseLedger(readFileSync(ledgerPath, "utf8")), cwd, query, limit);
+}
+
+// ---- 3.3 /handoff Packet (2-spawn git snapshot + <=40-line baton) ---- //
 
 export interface HandoffRepoSnapshot {
 	cwd: string;
@@ -589,9 +415,7 @@ export interface HandoffInput {
 	createdAt?: string;
 	repo?: HandoffRepoSnapshot;
 	musts?: LedgerEntry[];
-	/** Latest fold/session 4-anchor state (VERIFIED files/tests vs OPEN items + next). */
 	state?: string;
-	/** Post-fold / recent turn highlights so /handoff never goes stale behind an old fold. */
 	recentActivity?: string[];
 	deadEnds?: LedgerEntry[];
 	nextStep?: string;
@@ -606,6 +430,8 @@ export interface HandoffReadResult {
 	gitBranch?: string;
 	repoFreshness?: "CURRENT" | "MOVED";
 	currentGitHead?: string;
+	source?: "tinymemory" | "file";
+	memoryId?: string;
 }
 
 const HANDOFF_MAX_LINES = 40;
@@ -613,49 +439,47 @@ const HANDOFF_ANSI_RE =
 	/\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
 const HANDOFF_BASE64_RE = /[A-Za-z0-9+/]{64,}={0,2}/g;
 
-function runGit(cwd: string, args: string[]): string | undefined {
-	try {
-		return execFileSync("git", ["-C", cwd, ...args], {
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-			timeout: 3000,
-		}).trim();
-	} catch {
-		return undefined;
-	}
-}
-
-/** Collect deterministic workspace/git provenance for HANDOFF.md (Session Master Kit / Who Said That?). */
+/** Collect workspace/git provenance in 2 git spawns (down from 5). */
 export function collectRepoSnapshot(cwd: string): HandoffRepoSnapshot {
 	const snap: HandoffRepoSnapshot = { cwd };
-	const head = runGit(cwd, ["rev-parse", "--short", "HEAD"]);
-	if (!head) return snap;
-	snap.head = head;
-	const branch = runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
-	if (branch) snap.branch = branch;
-	const subject = runGit(cwd, ["log", "-1", "--pretty=%s"]);
-	if (subject) snap.headSubject = subject;
-	const logRaw = runGit(cwd, ["log", "-n", "4", "--oneline"]);
-	if (logRaw) {
-		snap.recentCommits = logRaw
-			.split("\n")
-			.map((l) => l.trim())
-			.filter(Boolean)
-			.slice(0, 4);
+	const statusRaw = runGitSync(cwd, ["status", "--porcelain=v2", "--branch"]);
+	if (!statusRaw) return snap;
+	const dirty: string[] = [];
+	for (const line of statusRaw.split("\n")) {
+		if (line.startsWith("# branch.oid ")) {
+			const oid = line.slice("# branch.oid ".length).trim();
+			if (oid && oid !== "(initial)") snap.head = oid.slice(0, 7);
+		} else if (line.startsWith("# branch.head ")) {
+			const b = line.slice("# branch.head ".length).trim();
+			if (b && b !== "(detached)") snap.branch = b;
+			else if (b === "(detached)") snap.branch = "HEAD";
+		} else if (line.startsWith("1 ") || line.startsWith("2 ")) {
+			const parts = line.split(" ");
+			const xy = (parts[1] ?? "").replace(/\./g, " ").trim() || "M";
+			const pathPart = line.startsWith("2 ") ? parts.slice(9).join(" ").split("\t")[0]! : parts.slice(8).join(" ");
+			if (pathPart) dirty.push(`${xy} ${pathPart}`);
+		} else if (line.startsWith("u ")) {
+			const pathPart = line.split(" ").slice(10).join(" ");
+			if (pathPart) dirty.push(`UU ${pathPart}`);
+		} else if (line.startsWith("? ")) {
+			dirty.push(`?? ${line.slice(2)}`);
+		}
 	}
-	const statusRaw = runGit(cwd, ["status", "--porcelain"]);
-	if (statusRaw !== undefined) {
-		const dirty = statusRaw
-			.split("\n")
-			.map((l) => l.trim())
-			.filter(Boolean);
-		snap.dirtyCount = dirty.length;
-		snap.dirtyFiles = dirty.slice(0, 6);
+	if (!snap.head) return snap;
+	snap.dirtyCount = dirty.length;
+	snap.dirtyFiles = dirty.slice(0, 6);
+	const logRaw = runGitSync(cwd, ["log", "-n", "4", "--oneline"]);
+	if (logRaw) {
+		const commits = logRaw.split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 4);
+		snap.recentCommits = commits;
+		if (commits[0]) {
+			const sp = commits[0].indexOf(" ");
+			snap.headSubject = sp > 0 ? commits[0].slice(sp + 1).trim() : commits[0];
+		}
 	}
 	return snap;
 }
 
-/** Clean a single line and truncate at a word boundary (never mid-word). */
 export function truncateHandoffLine(line: string, maxChars: number): string {
 	const cleaned = line
 		.replace(HANDOFF_ANSI_RE, "")
@@ -670,7 +494,6 @@ export function truncateHandoffLine(line: string, maxChars: number): string {
 	return `${cut.replace(/[.,;:\-–—]+$/g, "").trimEnd()}…`;
 }
 
-/** Clean multi-line fold state for HANDOFF.md without mid-word 600-char clipping. */
 export function sanitizeHandoffState(text: string, maxLines = 12, maxLineChars = 160): string {
 	const cleanedLines = text
 		.replace(HANDOFF_ANSI_RE, "")
@@ -685,7 +508,6 @@ export function sanitizeHandoffState(text: string, maxLines = 12, maxLineChars =
 	].join("\n");
 }
 
-/** Compile a deterministic <=40-line HANDOFF.md baton with provenance & guaranteed MUST/Next slots. */
 export function compileHandoffPacket(input: HandoffInput): string {
 	const header: string[] = ["# HANDOFF"];
 	header.push(`previous_session: ${input.previousSessionId ?? input.sessionId}`);
@@ -708,7 +530,6 @@ export function compileHandoffPacket(input: HandoffInput): string {
 		}
 	}
 
-	// Priority-reserved blocks: MUST (verbatim) and Next are never silently truncated by state overflow.
 	const mustLines: string[] = [];
 	if (input.musts && input.musts.length > 0) {
 		mustLines.push("", "## MUST (verbatim)");
@@ -741,84 +562,73 @@ export function compileHandoffPacket(input: HandoffInput): string {
 		remaining -= 2 + allow;
 	};
 
-	if (input.repo?.recentCommits && input.repo.recentCommits.length > 0) {
-		pushSection(
-			"## Recent Commits",
-			input.repo.recentCommits.map((c) => `- ${truncateHandoffLine(c, 140)}`),
-			4,
-		);
+	if (input.repo?.recentCommits?.length) {
+		pushSection("## Recent Commits", input.repo.recentCommits.map((c) => `- ${truncateHandoffLine(c, 140)}`), 4);
 	}
-
-	if (input.recentActivity && input.recentActivity.length > 0) {
+	if (input.recentActivity?.length) {
 		pushSection(
 			"## Recent Activity (post-fold)",
-			input.recentActivity
-				.map((a) => truncateHandoffLine(a, 150))
-				.filter(Boolean)
-				.map((a) => (a.startsWith("- ") ? a : `- ${a}`)),
+			input.recentActivity.map((a) => truncateHandoffLine(a, 150)).filter(Boolean).map((a) => (a.startsWith("- ") ? a : `- ${a}`)),
+			6,
+		);
+	}
+	if (input.state) {
+		pushSection("## State (VERIFIED vs OPEN + next)", sanitizeHandoffState(input.state, 12, 160).split("\n").filter(Boolean), 12);
+	}
+	if (input.deadEnds?.length) {
+		pushSection(
+			"## VERIFIED-CURRENT DEAD_ENDs",
+			input.deadEnds.map((d) => {
+				const files = d.files?.length ? ` (${d.files.join(", ")})` : "";
+				return `- ${truncateHandoffLine(`${d.tried ?? ""}${files}`, 150)}`;
+			}),
 			6,
 		);
 	}
 
-	if (input.state) {
-		const stateLines = sanitizeHandoffState(input.state, 12, 160)
-			.split("\n")
-			.filter(Boolean);
-		pushSection("## State (VERIFIED vs OPEN + next)", stateLines, 12);
-	}
-
-	if (input.deadEnds && input.deadEnds.length > 0) {
-		const deadLines = input.deadEnds.map((d) => {
-			const files = d.files && d.files.length > 0 ? ` (${d.files.join(", ")})` : "";
-			return `- ${truncateHandoffLine(`${d.tried ?? ""}${files}`, 150)}`;
-		});
-		pushSection("## VERIFIED-CURRENT DEAD_ENDs", deadLines, 6);
-	}
-
-	const all = [...header, ...mustLines, ...middle, ...nextLines];
-	return `${all.slice(0, HANDOFF_MAX_LINES).join("\n")}\n`;
+	return `${[...header, ...mustLines, ...middle, ...nextLines].slice(0, HANDOFF_MAX_LINES).join("\n")}\n`;
 }
 
-/** Atomically write <projectStorageDir>/HANDOFF.md; returns the path. */
+/** Parse handoff body metadata and verify derivation currency against cwd HEAD (0 git spawns). */
+export function parseHandoffPacketText(text: string, ageMs?: number, cwd?: string): HandoffReadResult {
+	const m = /^previous_session:\s*(.+)$/m.exec(text);
+	const headMatch = /^git_head:\s*([0-9a-f]{4,40})\b/im.exec(text);
+	const branchMatch = /^git_branch:\s*(.+)$/m.exec(text);
+	const gitHead = headMatch ? headMatch[1]!.trim() : undefined;
+	const gitBranch = branchMatch ? branchMatch[1]!.trim() : undefined;
+	let repoFreshness: "CURRENT" | "MOVED" | undefined;
+	let currentGitHead: string | undefined;
+	if (cwd && gitHead) {
+		currentGitHead = readGitHeadFast(cwd).head;
+		if (currentGitHead) {
+			repoFreshness = currentGitHead.startsWith(gitHead) || gitHead.startsWith(currentGitHead) ? "CURRENT" : "MOVED";
+		}
+	}
+	return {
+		found: true,
+		text,
+		ageMs,
+		previousSessionId: m ? m[1]!.trim() : undefined,
+		gitHead,
+		gitBranch,
+		repoFreshness,
+		currentGitHead,
+	};
+}
+
 export function writeHandoffPacket(projectStorageDir: string, input: HandoffInput): string {
 	const path = join(projectStorageDir, "HANDOFF.md");
 	atomicWriteText(path, compileHandoffPacket(input));
 	return path;
 }
 
-/** Read HANDOFF.md; age comes from file mtime, and optional cwd checks git HEAD freshness. */
 export function readHandoffPacket(projectStorageDir: string, cwd?: string): HandoffReadResult {
 	const path = join(projectStorageDir, "HANDOFF.md");
 	if (!existsSync(path)) return { found: false, text: "" };
 	try {
 		const text = readFileSync(path, "utf8");
 		const ageMs = Date.now() - statSync(path).mtimeMs;
-		const m = /^previous_session:\s*(.+)$/m.exec(text);
-		const headMatch = /^git_head:\s*([0-9a-f]{4,40})\b/im.exec(text);
-		const branchMatch = /^git_branch:\s*(.+)$/m.exec(text);
-		const gitHead = headMatch ? headMatch[1]!.trim() : undefined;
-		const gitBranch = branchMatch ? branchMatch[1]!.trim() : undefined;
-		let repoFreshness: "CURRENT" | "MOVED" | undefined;
-		let currentGitHead: string | undefined;
-		if (cwd && gitHead) {
-			currentGitHead = runGit(cwd, ["rev-parse", "--short", "HEAD"]);
-			if (currentGitHead) {
-				repoFreshness =
-					currentGitHead.startsWith(gitHead) || gitHead.startsWith(currentGitHead)
-						? "CURRENT"
-						: "MOVED";
-			}
-		}
-		return {
-			found: true,
-			text,
-			ageMs,
-			previousSessionId: m ? m[1]!.trim() : undefined,
-			gitHead,
-			gitBranch,
-			repoFreshness,
-			currentGitHead,
-		};
+		return { ...parseHandoffPacketText(text, ageMs, cwd), source: "file" };
 	} catch {
 		return { found: false, text: "" };
 	}
@@ -834,16 +644,11 @@ export interface ResetCommand {
 
 export interface ResetSignalInput {
 	turn: number;
-	/** Number of transcript folds/edits so far. */
 	transcriptEdits: number;
-	/** Current context fill ratio (0..1). */
 	fillRatio: number;
 	recentCommands?: ResetCommand[];
-	/** Distinct repo files touched in the last 8 turns. */
 	recentFiles?: string[];
-	/** L2 folded-prefix files. */
 	foldedPrefixFiles?: string[];
-	/** Turn of the last emitted signal (15-turn cooldown). */
 	lastSignalTurn?: number;
 }
 
@@ -876,36 +681,19 @@ function ideaBasin(commands: ResetCommand[], turn: number): boolean {
 	let run = 0;
 	let lastPrefix = "";
 	for (const c of recent) {
-		if (!c.failed) {
-			run = 0;
-			lastPrefix = "";
-			continue;
-		}
+		if (!c.failed) { run = 0; lastPrefix = ""; continue; }
 		const p = normalizedPrefix(c.command);
-		if (p && p === lastPrefix) {
-			run++;
-		} else {
-			run = 1;
-			lastPrefix = p;
-		}
+		if (p && p === lastPrefix) run++;
+		else { run = 1; lastPrefix = p; }
 		if (run >= 3) return true;
 	}
 	return false;
 }
 
-/**
- * The 3 U-curve reset signals with a 15-turn cooldown:
- *  1. multi_fold_depth: >=3 folds at >=0.12 fill.
- *  2. idea_basin: >=3 consecutive failed commands sharing a normalized test/build prefix (last 6 turns).
- *  3. topic_shift: >=1 fold, >=35 turns, >=3 recent files, Jaccard <0.10 vs folded-prefix files.
- */
 export function evaluateSessionResetSignal(input: ResetSignalInput): ResetSignalResult {
-	if (input.lastSignalTurn != null && input.turn - input.lastSignalTurn < 15) {
-		return { signal: false };
-	}
+	if (input.lastSignalTurn != null && input.turn - input.lastSignalTurn < 15) return { signal: false };
 	const tip = (reason: string): string =>
 		`[m] boundary tip (${reason}): /handoff writes a verified baton for a fresh 0-carry session`;
-
 	if (input.transcriptEdits >= 3 && input.fillRatio >= 0.12) {
 		return { signal: true, reason: "multi_fold_depth", tip: tip("multi_fold_depth") };
 	}

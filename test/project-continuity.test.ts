@@ -19,6 +19,12 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import { SessionManager, type SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
+import {
+	factToLedgerEntry,
+	loadProjectAndGlobal,
+	readTinyHandoff,
+	resolveTinySlug,
+} from "../extensions/memory-bridge.ts";
 import sawtoothExtension, {
 	appendLedgerEntries,
 	buildTranscriptSection,
@@ -485,9 +491,10 @@ describe("Phase 2-4: Two-Tier Cross-Session Continuity, Provenance & Hygiene", (
 			);
 			assert.ok(!goodLedger.isError, goodLedger.content?.[0]?.text);
 
-			// Run /handoff in Session 1
+			// Run /handoff in Session 1 (v5.5 writes unified type: session handoff in tinymemory)
 			await s1.commands.get("handoff")!.handler("Audit src/gate.ts callers next", s1.ctx);
-			assert.equal(readHandoffPacket(projectDir).found, true);
+			const s1Slug = resolveTinySlug(repoDir)!;
+			assert.equal(readTinyHandoff(loadProjectAndGlobal(s1Slug.slug), repoDir).found, true);
 			await s1.emit("session_shutdown", { type: "session_shutdown" });
 
 			// ---- Session 2: verify 0 startup bloat + cross-session read_ref + staleness ---- //
@@ -567,8 +574,10 @@ describe("Phase 2-4: Two-Tier Cross-Session Continuity, Provenance & Hygiene", (
 			]);
 			const ranked = searchLedger(repoDir, projectDir, "threshold", 5);
 			assert.equal(ranked[0]?.status, "VERIFIED-CURRENT");
-			const parsed = parseLedger(readFileSync(join(projectDir, "LEDGER.md"), "utf8"));
-			assert.equal(verifyLedgerEntry(parsed.find((e) => e.choice?.includes("computeGateThreshold"))!, repoDir).status, "STALE");
+			const tinyEntries = loadProjectAndGlobal(s1Slug.slug)
+				.map((m) => factToLedgerEntry(m))
+				.filter((e): e is NonNullable<typeof e> => e !== null);
+			assert.equal(verifyLedgerEntry(tinyEntries.find((e) => e.choice?.includes("computeGateThreshold"))!, repoDir).status, "STALE");
 		} finally {
 			if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgent;
@@ -735,7 +744,8 @@ describe("Phase 2-4: Two-Tier Cross-Session Continuity, Provenance & Hygiene", (
 			});
 
 			await s1.commands.get("handoff")!.handler("Audit edge cases next", s1.ctx);
-			const readBefore = readHandoffPacket(projectDir, repoDir);
+			const repoSlug = resolveTinySlug(repoDir)!;
+			const readBefore = readTinyHandoff(loadProjectAndGlobal(repoSlug.slug), repoDir);
 			assert.equal(readBefore.found, true);
 			assert.equal(readBefore.gitHead, head1);
 			assert.equal(readBefore.repoFreshness, "CURRENT");
@@ -755,7 +765,7 @@ describe("Phase 2-4: Two-Tier Cross-Session Continuity, Provenance & Hygiene", (
 			git("add", "app.ts");
 			git("commit", "-m", "feat: post-handoff commit");
 			const head2 = git("rev-parse", "--short", "HEAD");
-			const readAfter = readHandoffPacket(projectDir, repoDir);
+			const readAfter = readTinyHandoff(loadProjectAndGlobal(repoSlug.slug), repoDir);
 			assert.equal(readAfter.repoFreshness, "MOVED");
 			assert.equal(readAfter.currentGitHead, head2);
 			const resMoved = await rr2.execute("tc_h2", { id: "handoff" }, undefined, undefined, s2.ctx);

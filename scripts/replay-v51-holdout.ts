@@ -6,7 +6,7 @@
  * regimes, split chronologically into Dev (oldest) and Sealed Holdout (newest N).
  *
  * Usage:
- *   node scripts/replay-v51-holdout.ts [--base c9990bf] [--sessions-dir ~/.pi/agent/sessions] [--holdout 100] [--max-turns 250] [--json]
+ *   node scripts/replay-v51-holdout.ts [--base c9990bf] [--sessions-dir ~/.pi/agent/sessions] [--max-sessions 60] [--holdout 30] [--max-turns 120] [--full] [--json]
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -36,10 +36,12 @@ function argVal(flag: string, fallback: string): string {
 	return i >= 0 && process.argv[i + 1] ? process.argv[i + 1]! : fallback;
 }
 
+const isFull = process.argv.includes("--full");
 const baseRef = argVal("--base", "c9990bf");
 const sessionsDir = resolve(argVal("--sessions-dir", join(homedir(), ".pi/agent/sessions")));
-const holdoutCount = Math.max(1, Number.parseInt(argVal("--holdout", "100"), 10) || 100);
-const maxTurns = Math.max(15, Number.parseInt(argVal("--max-turns", "250"), 10) || 250);
+const maxSessions = Math.max(0, Number.parseInt(argVal("--max-sessions", isFull ? "0" : "60"), 10) || 0);
+const holdoutCount = Math.max(1, Number.parseInt(argVal("--holdout", isFull ? "100" : "30"), 10) || (isFull ? 100 : 30));
+const maxTurns = Math.max(15, Number.parseInt(argVal("--max-turns", isFull ? "250" : "120"), 10) || (isFull ? 250 : 120));
 const minBytes = Math.max(0, Number.parseInt(argVal("--min-bytes", "40000"), 10) || 40_000);
 const asJson = process.argv.includes("--json");
 
@@ -154,20 +156,23 @@ function parseSession(filePath: string): ParsedSession | null {
 		} else if (m.role === "user") {
 			msgs.push(m);
 		}
+		if (turns.length >= maxTurns) break;
 	}
-	if (msgs.length > 0) turns.push({ messages: msgs.slice(), toolResults: pendingTRs });
+	if (turns.length < maxTurns && msgs.length > 0) turns.push({ messages: msgs.slice(), toolResults: pendingTRs });
 	if (turns.length < 15) return null;
 	return { path: filePath, turns: turns.slice(0, maxTurns), cwd };
 }
 
+const scanFiles = maxSessions > 0 ? files.slice(-(maxSessions * 2)) : files;
 const parsed: ParsedSession[] = [];
-for (const f of files) {
+for (const f of scanFiles) {
 	const p = parseSession(f.path);
 	if (p) parsed.push(p);
 }
+const selected = maxSessions > 0 && parsed.length > maxSessions ? parsed.slice(-maxSessions) : parsed;
 
-const holdout = parsed.slice(-holdoutCount);
-const dev = parsed.slice(0, Math.max(0, parsed.length - holdout.length));
+const holdout = selected.slice(-Math.min(holdoutCount, selected.length));
+const dev = selected.slice(0, Math.max(0, selected.length - holdout.length));
 
 const tokCache = new WeakMap<object, number>();
 const fpCache = new WeakMap<object, string>();
@@ -210,6 +215,7 @@ function replayOne(EngineCtor: typeof HeadEngine, sess: ParsedSession, regime: R
 							input: c.input,
 							content: [{ type: "text", text: "" }],
 							isError: c.isError,
+							...(isHead ? { deferCheckpoint: true } : {}),
 						});
 					}
 				}
@@ -219,6 +225,7 @@ function replayOne(EngineCtor: typeof HeadEngine, sess: ParsedSession, regime: R
 					input: tr.input,
 					content: tr.content,
 					isError: tr.isError,
+					...(isHead ? { deferCheckpoint: true } : {}),
 				});
 			}
 			const proj = engine.projectMessages(turn.messages, {
@@ -303,7 +310,7 @@ try {
 	const report = {
 		baseRef,
 		sessionsDir,
-		totalQualifying: parsed.length,
+		totalQualifying: selected.length,
 		maxTurns,
 		dev: dev.length > 0 ? evalSplit("Dev (oldest)", dev) : null,
 		holdout: evalSplit(`Sealed Holdout (newest ${holdout.length})`, holdout),
@@ -311,7 +318,7 @@ try {
 	if (asJson) {
 		console.log(JSON.stringify(report, null, 2));
 	} else {
-		console.log(`Shipped-code replay: HEAD vs ${baseRef} (${parsed.length} qualifying sessions, cap ${maxTurns}t, $0 API spend)`);
+		console.log(`Shipped-code replay: HEAD vs ${baseRef} (${selected.length} qualifying sessions, cap ${maxTurns}t, $0 API spend)`);
 		for (const split of [report.dev, report.holdout]) {
 			if (!split) continue;
 			console.log(`\n=== ${split.label} (n=${split.n}) ===`);

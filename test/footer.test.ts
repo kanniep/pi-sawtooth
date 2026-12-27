@@ -41,11 +41,11 @@ function baseInput(meta: SawtoothMeta, width = 120) {
 }
 
 describe("Sawtooth two-row footer", () => {
-	it("mirrors stock layout with budget-denominated context and counters", () => {
+	it("mirrors stock layout with budget-denominated context and slim v5.5 counters", () => {
 		const lines = renderSawtoothFooter(baseInput(baseMeta()));
 		assert.equal(lines.length, 2);
 		const left1 = "~/proj (main)";
-		const right1 = "🪚 ⟲1 ⚑2";
+		const right1 = "🪚 ⟲1";
 		assert.equal(lines[0], left1 + " ".repeat(120 - left1.length - right1.length) + right1);
 		const left2 = "↑320 ↓640 R14k W3.9k CH77.1% $0.030 12%/150k-bud";
 		const right2 = "test-model • high";
@@ -70,18 +70,20 @@ describe("Sawtooth two-row footer", () => {
 		assert.ok(kinds.includes("bad"));
 	});
 
-	it("flags pending edits on row 1 and shows provider only with multiple providers", () => {
+	it("unifies fold/edit counters and shows provider only with multiple providers", () => {
 		const meta = baseMeta();
+		meta.transcriptEdits = 3;
 		meta.editedPending = true;
 		const lines = renderSawtoothFooter({ ...baseInput(meta), providerCount: 2, modelProvider: "acme" });
-		assert.ok(lines[0]!.endsWith("🪚 ⟲1 ⚑2 ⚠pending"));
+		assert.ok(lines[0]!.endsWith("🪚 ⟲3"));
+		assert.ok(!lines[0]!.includes("⚠pending"), "noisy pending badge removed in v5.5");
 		assert.ok(lines[1]!.endsWith("(acme) test-model • high"));
 	});
 
 	it("truncates on narrow terminals keeping counters and dropping the right model side", () => {
 		const lines = renderSawtoothFooter(baseInput(baseMeta(), 30));
 		assert.ok(visibleWidth(lines[0]!) <= 30);
-		assert.ok(lines[0]!.includes("🪚 ⟲1 ⚑2"));
+		assert.ok(lines[0]!.includes("🪚 ⟲1"));
 		assert.ok(visibleWidth(lines[1]!) <= 30);
 		assert.ok(!lines[1]!.includes("test-model"));
 	});
@@ -95,7 +97,7 @@ describe("Sawtooth two-row footer", () => {
 		assert.equal(lines[2], "a1 b2 z1");
 	});
 
-	it("renders v5.0 continuity and emergency badges only when active with proper paint kinds", () => {
+	it("renders unified v5.5 memory counter and active emergency/livelock badges only", () => {
 		const painted: Array<{ kind: FooterPaintKind; text: string }> = [];
 		const paint = (kind: FooterPaintKind, text: string) => {
 			painted.push({ kind, text });
@@ -103,30 +105,31 @@ describe("Sawtooth two-row footer", () => {
 		};
 		const clean = renderSawtoothFooter({
 			...baseInput(baseMeta()),
-			ledgerCount: 4,
-			ledgerStaleCount: 0,
+			memoryCount: 4,
+			memoryStaleCount: 0,
 			handoffPending: true,
 			paint,
 		});
-		assert.ok(clean[0]!.endsWith("🪚 ⟲1 ⚑2 L4 HO"));
-		assert.ok(painted.some((p) => p.kind === "dim" && p.text === "L4"));
-		assert.ok(painted.some((p) => p.kind === "warn" && p.text === "HO"));
+		assert.ok(clean[0]!.endsWith("🪚 ⟲1 M4"));
+		assert.ok(painted.some((p) => p.kind === "dim" && p.text === "M4"));
+		assert.ok(!clean[0]!.includes("HO") && !clean[0]!.includes("⚑"));
 
 		painted.length = 0;
 		const meta = baseMeta();
 		meta.editedPending = true;
 		const alerted = renderSawtoothFooter({
 			...baseInput(meta),
-			ledgerCount: 6,
-			ledgerStaleCount: 1,
+			memoryCount: 6,
+			memoryStaleCount: 1,
 			resetAdvised: true,
 			emergencySweeps: 1,
+			livelockActive: true,
 			paint,
 		});
-		assert.ok(alerted[0]!.endsWith("🪚 ⟲1 ⚑2 L6!1 reset? EMG:1 ⚠pending"));
+		assert.ok(alerted[0]!.endsWith("🪚 ⟲1 M6!1 EMG:1 LL!"));
 		assert.ok(painted.some((p) => p.kind === "warn" && p.text === "!1"));
-		assert.ok(painted.some((p) => p.kind === "warn" && p.text === "reset?"));
 		assert.ok(painted.some((p) => p.kind === "bad" && p.text === "EMG:1"));
+		assert.ok(painted.some((p) => p.kind === "bad" && p.text === "LL!"));
 		assert.ok(visibleWidth(alerted[0]!) <= 120);
 	});
 

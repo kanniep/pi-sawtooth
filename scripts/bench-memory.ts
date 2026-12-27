@@ -21,7 +21,9 @@ import { buildTranscriptSection } from "../extensions/index.ts";
 import {
 	computeTinyStoreStamp,
 	loadProjectAndGlobal,
+	readTinyHandoff,
 	resolveTinySlug,
+	saveTinyHandoff,
 	saveTinyMemory,
 	searchTinyMemories,
 	tinyMemoryFaultIn,
@@ -120,6 +122,26 @@ try {
 	for (let i = 0; i < 100; i++) computeTinyStoreStamp(slug.slug);
 	const stampUs = ((Number(process.hrtime.bigint() - t0) / 1e3) / 100).toFixed(2);
 
+	// v5.5 checks: archive-on-supersede dream debt (20 handoff updates -> 1 active), CJK search, handoff freshness latency
+	for (let i = 0; i < 20; i++) {
+		saveTinyHandoff(slug.slug, slug.name, { sessionId: `s-${i}`, state: `Step ${i}`, nextStep: `Next ${i}` }, ws);
+	}
+	saveTinyMemory({
+		id: "",
+		type: "fact",
+		title: "缓存边界策略",
+		tags: ["sawtooth"],
+		created: Date.now(),
+		createdRaw: new Date().toISOString(),
+		body: "必须验证文件哈希防止陈旧记忆污染上下文。",
+	}, slug.slug);
+	const postMems = loadProjectAndGlobal(slug.slug);
+	const activeHandoffsAfter20 = postMems.filter((m) => m.type === "session" && m.tags.includes("handoff")).length;
+	const cjkHits = searchTinyMemories(postMems, ws, "缓存 陈旧记忆", 5).length;
+	t0 = process.hrtime.bigint();
+	for (let i = 0; i < 100; i++) readTinyHandoff(postMems, ws);
+	const handoffReadUs = Number(((Number(process.hrtime.bigint() - t0) / 1e3) / 100).toFixed(2));
+
 	const result = {
 		fixture: { memories: N_MEMS, staleAfterMutation: N_STALE, slug: slug.slug, verifiedCurrent: verified / 10 },
 		startupPromptDeltaVsV53: {
@@ -150,6 +172,12 @@ try {
 			bridgeSurfacedStale,
 			bridgeSuppressed: N_STALE - bridgeSurfacedStale,
 			bridgeRatePct: Number((((N_STALE - bridgeSurfacedStale) / N_STALE) * 100).toFixed(1)),
+		},
+		v55Quality: {
+			activeHandoffsAfter20Updates: activeHandoffsAfter20,
+			dreamDebtDuplicates: Math.max(0, activeHandoffsAfter20 - 1),
+			cjkSearchMatched: cjkHits > 0,
+			handoffReadFreshnessUsPerCall: handoffReadUs,
 		},
 		latency: {
 			binaryRecallMsPerCall: Number((Number(binaryMs) / 10).toFixed(2)),

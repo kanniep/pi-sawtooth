@@ -171,6 +171,8 @@ export interface RecordToolResultInput {
 	content: unknown;
 	isError?: boolean;
 	parentToolCallId?: string;
+	/** Defer v4-paging.json + foldable obs_NNN.txt disk writes until fold / flushCheckpointIfDirty() (v5.5). */
+	deferCheckpoint?: boolean;
 }
 
 export interface RecordToolResultOutput {
@@ -825,6 +827,11 @@ export class VirtualPagingEngine {
 	private pendingChildren = new Map<string, { reads: Set<string>; writes: Set<string>; hasOtherCalls: boolean }>();
 	private lastRentTurn: number | null = null;
 	private checkpointDirty = false;
+	private refsDirEnsured = false;
+	private refsByArtifact = new Map<string, Set<string>>();
+	private manifestIndexByRefId = new Map<string, number>();
+	private pendingRefWrites = new Map<string, { filePath: string; content: string }>();
+	private inMemoryRefText = new Map<string, string>();
 	private foldedProjectionCache = new WeakMap<
 		object,
 		{ role: string; toolCallId: string; contentRef: unknown; handle: string; projected: PagingMessageLike }
@@ -835,8 +842,47 @@ export class VirtualPagingEngine {
 		this.cwd = configInput.cwd;
 		this.refsDir = join(sessionDir, "refs");
 		this.checkpointPath = join(sessionDir, "v4-paging.json");
-		mkdirSync(this.refsDir, { recursive: true });
+		this.ensureRefsDir();
 		this.loadCheckpoint();
+	}
+
+	private ensureRefsDir(): void {
+		if (this.refsDirEnsured) return;
+		mkdirSync(this.refsDir, { recursive: true });
+		this.refsDirEnsured = true;
+	}
+
+	private indexRefArtifact(refId: string, artifactKey: string): void {
+		let bucket = this.refsByArtifact.get(artifactKey);
+		if (!bucket) {
+			bucket = new Set<string>();
+			this.refsByArtifact.set(artifactKey, bucket);
+		}
+		bucket.add(refId);
+	}
+
+	private rebuildLookupIndices(): void {
+		this.refsByArtifact.clear();
+		this.manifestIndexByRefId.clear();
+		for (const ref of Object.values(this.refs)) {
+			this.indexRefArtifact(ref.refId, ref.artifactKey);
+		}
+		for (let i = 0; i < this.manifest.length; i++) {
+			this.manifestIndexByRefId.set(this.manifest[i]!.refId, i);
+		}
+	}
+
+	private flushPendingRefWrites(): void {
+		if (this.pendingRefWrites.size === 0) return;
+		this.ensureRefsDir();
+		for (const [refId, item] of this.pendingRefWrites) {
+			try {
+				atomicWriteText(item.filePath, item.content);
+				this.pendingRefWrites.delete(refId);
+			} catch {
+				// keep buffered in memory if disk write fails
+			}
+		}
 	}
 
 	public setCwd(cwd?: string): void {
@@ -891,6 +937,7 @@ export class VirtualPagingEngine {
 			this.paidRent = raw.paidRent && typeof raw.paidRent === "object" ? { ...raw.paidRent } : {};
 			this.lastMutationSeq = raw.lastMutationSeq && typeof raw.lastMutationSeq === "object" ? { ...raw.lastMutationSeq } : {};
 			this.workspaceEpoch = typeof raw.workspaceEpoch === "number" ? raw.workspaceEpoch : 0;
+			this.rebuildLookupIndices();
 			this.checkpointDirty = false;
 			return true;
 		} catch {
@@ -900,6 +947,7 @@ export class VirtualPagingEngine {
 
 	public saveCheckpoint(): void {
 		this.checkpointDirty = false;
+		this.flushPendingRefWrites();
 		const cp: PagingCheckpoint = {
 			version: 1,
 			nextRefSeq: this.nextRefSeq,
@@ -916,7 +964,7 @@ export class VirtualPagingEngine {
 			workspaceEpoch: this.workspaceEpoch,
 		};
 		try {
-			mkdirSync(this.refsDir, { recursive: true });
+			this.ensureRefsDir();
 			atomicWriteText(this.checkpointPath, JSON.stringify(cp));
 		} catch {
 			// best-effort persistence
@@ -924,17 +972,19 @@ export class VirtualPagingEngine {
 	}
 
 	public flushCheckpointIfDirty(): boolean {
-		if (!this.checkpointDirty) return false;
+		if (!this.checkpointDirty && this.pendingRefWrites.size === 0) return false;
 		this.saveCheckpoint();
 		return true;
 	}
 
 	private hasFoldedArtifact(artifactKey: string): boolean {
+		const ids = this.refsByArtifact.get(artifactKey);
+		if (!ids || ids.size === 0) return false;
 		const isEpochScoped = artifactKey.startsWith("cmd:") || artifactKey.startsWith("search:");
-		for (const ref of Object.values(this.refs)) {
-			if (ref.artifactKey !== artifactKey) continue;
+		for (const refId of ids) {
+			const ref = this.refs[refId];
+			if (!ref || ref.superseded) continue;
 			if (!Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId)) continue;
-			if (ref.superseded) continue;
 			if (isEpochScoped && ref.epoch !== undefined && ref.epoch !== this.workspaceEpoch) continue;
 			return true;
 		}
@@ -942,8 +992,8 @@ export class VirtualPagingEngine {
 	}
 
 	private updateManifestStatus(refId: string, status: ManifestEntry["status"]): void {
-		const entry = this.manifest.find((m) => m.refId === refId);
-		if (entry) entry.status = status;
+		const idx = this.manifestIndexByRefId.get(refId);
+		if (idx !== undefined && this.manifest[idx]) this.manifest[idx]!.status = status;
 	}
 
 	private markRefSuperseded(ref: RefRecord, tag: string): void {
@@ -952,7 +1002,8 @@ export class VirtualPagingEngine {
 		// Prefix-cache monotonicity invariant: NEVER mutate an already-committed foldedMap handle.
 		if (!Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId)) {
 			ref.handle = formatPagedOutHandle(ref.refId, ref.toolName, ref.summaryTarget, ref.lines, ref.bytes, tag, ref.image?.count);
-			const entry = this.manifest.find((m) => m.refId === ref.refId);
+			const idx = this.manifestIndexByRefId.get(ref.refId);
+			const entry = idx !== undefined ? this.manifest[idx] : undefined;
 			if (entry && (entry.status === "resident" || entry.status === "pinned")) entry.status = "superseded";
 		}
 	}
@@ -1068,6 +1119,8 @@ export class VirtualPagingEngine {
 			seq: this.nextRefSeq,
 			epoch: this.workspaceEpoch,
 		};
+		this.indexRefArtifact(input.refId, `epr:${input.refId}`);
+		this.manifestIndexByRefId.set(input.refId, this.manifest.length);
 		this.manifest.push({
 			seq: this.nextRefSeq,
 			refId: input.refId,
@@ -1197,32 +1250,33 @@ export class VirtualPagingEngine {
 			this.pinnedArtifacts.add(artifactKey);
 		}
 
-		// Fresher non-error duplicate cmd:<fullHash> or full/identical-slice file read supersedes older unfolded copies.
-		if (
-			!isErrorPayload &&
-			(artifactKey.startsWith("cmd:") || (artifactKey.startsWith("file:") && info.isFullFileRead))
-		) {
-			for (const prev of Object.values(this.refs)) {
-				if (prev.artifactKey === artifactKey && prev.toolCallId !== input.toolCallId && !prev.superseded) {
-					this.markRefSuperseded(prev, "superseded");
+		// Fresher non-error duplicate cmd:<fullHash> or full/identical-slice file read supersedes older unfolded copies (O(1) artifact bucket).
+		const siblingIds = !isErrorPayload ? this.refsByArtifact.get(artifactKey) : undefined;
+		if (siblingIds && siblingIds.size > 0) {
+			const isBroad = artifactKey.startsWith("cmd:") || (artifactKey.startsWith("file:") && info.isFullFileRead);
+			if (isBroad) {
+				for (const id of siblingIds) {
+					const prev = this.refs[id];
+					if (prev && prev.toolCallId !== input.toolCallId && !prev.superseded) {
+						this.markRefSuperseded(prev, "superseded");
+					}
 				}
-			}
-		} else if (!isErrorPayload && artifactKey.startsWith("file:")) {
-			for (const prev of Object.values(this.refs)) {
-				if (
-					prev.artifactKey === artifactKey &&
-					prev.summaryTarget === summaryTarget &&
-					prev.toolCallId !== input.toolCallId &&
-					!prev.superseded
-				) {
-					this.markRefSuperseded(prev, "superseded");
+			} else if (artifactKey.startsWith("file:")) {
+				for (const id of siblingIds) {
+					const prev = this.refs[id];
+					if (prev && prev.summaryTarget === summaryTarget && prev.toolCallId !== input.toolCallId && !prev.superseded) {
+						this.markRefSuperseded(prev, "superseded");
+					}
 				}
 			}
 		}
 
 		const existingRefId = this.toolCallToRef[input.toolCallId];
 		if (existingRefId && this.refs[existingRefId]) {
-			if (detectedFault || this.checkpointDirty) this.saveCheckpoint();
+			if (detectedFault || this.checkpointDirty) {
+				if (input.deferCheckpoint) this.checkpointDirty = true;
+				else this.saveCheckpoint();
+			}
 			return {
 				refRecord: this.refs[existingRefId],
 				wrappedContent,
@@ -1237,12 +1291,6 @@ export class VirtualPagingEngine {
 		const filePath = join(this.refsDir, `${refId}.txt`);
 		const lines = rawText.length === 0 ? 0 : rawText.split("\n").length;
 		const bytes = Buffer.byteLength(rawText, "utf8");
-		try {
-			mkdirSync(this.refsDir, { recursive: true });
-			atomicWriteText(filePath, rawText);
-		} catch {
-			// continue in-memory if disk write fails
-		}
 
 		// Cold-image paging: archive the first image snapshot so the whole multimodal
 		// toolResult becomes foldable; read_ref pages the image back losslessly.
@@ -1250,7 +1298,7 @@ export class VirtualPagingEngine {
 		if (!isErrorPayload && imageInfo.count > 0 && imageInfo.first) {
 			const img = imageInfo.first;
 			try {
-				mkdirSync(this.refsDir, { recursive: true });
+				this.ensureRefsDir();
 				if (typeof img.data === "string" && img.data.length > 0) {
 					const ext = (img.mimeType ?? "image/png").split("/")[1]?.split("+")[0] ?? "png";
 					const imgPath = join(this.refsDir, `${refId}.img.${ext}`);
@@ -1273,6 +1321,26 @@ export class VirtualPagingEngine {
 			(!hasNonText || imageArchive != null) &&
 			estimatedTokens >= this.config.minFoldableTokens &&
 			estimatedTokens > handleTokens;
+
+		if (foldable) {
+			if (input.deferCheckpoint) {
+				this.pendingRefWrites.set(refId, { filePath, content: rawText });
+			} else {
+				try {
+					this.ensureRefsDir();
+					atomicWriteText(filePath, rawText);
+				} catch {
+					this.pendingRefWrites.set(refId, { filePath, content: rawText });
+				}
+			}
+		} else {
+			// Non-foldable outputs never page out; keep bounded in-memory copy for explicit read_ref without disk churn.
+			if (this.inMemoryRefText.size >= 256) {
+				const oldest = this.inMemoryRefText.keys().next().value;
+				if (oldest !== undefined) this.inMemoryRefText.delete(oldest);
+			}
+			this.inMemoryRefText.set(refId, rawText);
+		}
 
 		const timestamp = new Date().toISOString();
 		const record: RefRecord = {
@@ -1297,6 +1365,8 @@ export class VirtualPagingEngine {
 
 		this.refs[refId] = record;
 		this.toolCallToRef[input.toolCallId] = refId;
+		this.indexRefArtifact(refId, artifactKey);
+		this.manifestIndexByRefId.set(refId, this.manifest.length);
 		this.manifest.push({
 			seq,
 			refId,
@@ -1310,7 +1380,11 @@ export class VirtualPagingEngine {
 			status: isErrorPayload ? "error" : this.pinnedArtifacts.has(artifactKey) ? "pinned" : "resident",
 			timestamp,
 		});
-		this.saveCheckpoint();
+		if (input.deferCheckpoint) {
+			this.checkpointDirty = true;
+		} else {
+			this.saveCheckpoint();
+		}
 
 		return {
 			refRecord: record,
@@ -1660,7 +1734,8 @@ export class VirtualPagingEngine {
 		}
 
 		const ref = this.refs[trimmed];
-		if (!ref || !existsSync(ref.filePath)) {
+		const buffered = ref ? (this.pendingRefWrites.get(trimmed)?.content ?? this.inMemoryRefText.get(trimmed)) : undefined;
+		if (!ref || (buffered === undefined && !existsSync(ref.filePath))) {
 			return {
 				found: false,
 				isManifest: false,
@@ -1671,7 +1746,7 @@ export class VirtualPagingEngine {
 			};
 		}
 
-		const raw = readFileSync(ref.filePath, "utf8");
+		const raw = buffered !== undefined ? buffered : readFileSync(ref.filePath, "utf8");
 		const allLines = raw.split("\n");
 		const total = allLines.length;
 		const s = Math.max(1, Math.floor(startLine ?? 1));
