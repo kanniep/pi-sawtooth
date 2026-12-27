@@ -53,6 +53,15 @@ export function resolveTeamLedgerPath(cwd: string): string | null {
 
 export type LedgerKind = "MUST" | "DECISION" | "DEAD_END";
 
+/** Non-derivable durable memory categories (Claude Code / GovMem): user & feedback/reference never decay on code refactors. */
+export type LedgerCategory = "user" | "feedback" | "project" | "reference";
+
+export function normalizeLedgerCategory(raw?: string): LedgerCategory | undefined {
+	const v = raw?.trim().toLowerCase();
+	if (v === "user" || v === "feedback" || v === "project" || v === "reference") return v;
+	return undefined;
+}
+
 export interface LedgerEntry {
 	kind: LedgerKind;
 	id: string;
@@ -76,6 +85,8 @@ export interface LedgerEntry {
 	slot?: string;
 	/** Optional conditional scope (e.g. "prod", "test", "linux"); distinct scopes never supersede each other. */
 	scope?: string;
+	/** Optional durable category: user | feedback | project | reference. */
+	category?: LedgerCategory;
 }
 
 export interface LedgerEntryInput {
@@ -94,6 +105,7 @@ export interface LedgerEntryInput {
 	tags?: string[];
 	slot?: string;
 	scope?: string;
+	category?: LedgerCategory;
 	sourceText?: string;
 	sourceId?: number;
 }
@@ -163,6 +175,7 @@ export function parseLedger(markdown: string): LedgerEntry[] {
 			case "revisit_only_if": cur.revisitOnlyIf = val.trim(); break;
 			case "slot": cur.slot = val.trim() || undefined; break;
 			case "scope": cur.scope = val.trim() || undefined; break;
+			case "category": cur.category = normalizeLedgerCategory(val); break;
 			default: break;
 		}
 	}
@@ -190,6 +203,7 @@ export function entryToBlock(e: LedgerEntry): string {
 	}
 	if (e.slot) L.push(`slot: ${e.slot}`);
 	if (e.scope) L.push(`scope: ${e.scope}`);
+	if (e.category) L.push(`category: ${e.category}`);
 	return L.join("\n");
 }
 
@@ -287,6 +301,7 @@ export function validateAndNormalizeLedgerEntries(cwd: string, inputs: LedgerEnt
 				: undefined,
 			slot: input.slot != null && input.slot.trim() ? normWs(input.slot).toLowerCase().slice(0, 80) : undefined,
 			scope: input.scope != null && input.scope.trim() ? normWs(input.scope).toLowerCase().slice(0, 80) : undefined,
+			category: normalizeLedgerCategory(input.category),
 		};
 		const id = input.id ?? genId(input.kind, dedupKey(provisional));
 		const src = input.src ?? (input.sourceId != null ? `#${input.sourceId}` : "manual");

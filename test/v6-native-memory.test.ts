@@ -20,13 +20,19 @@ import {
 	auditAndPruneMemories,
 	buildRecallBlock,
 	computeUtilityFactor,
+	detectMovedAnchorPath,
 	detectSearchConflicts,
+	dismissMemoryCandidate,
+	extractFoldCandidates,
 	findMemoryById,
+	findStaleMemoriesForPaths,
 	formatMemoryDetail,
+	loadMemoryCandidates,
 	loadMemoryUsage,
 	loadProjectAndGlobalMemories,
 	memoryFaultIn,
 	migrateLegacyStoreDir,
+	promoteMemoryCandidate,
 	recordMemoryImpression,
 	recordMemoryUsage,
 	redactSecrets,
@@ -34,10 +40,13 @@ import {
 	restoreMemoryById,
 	saveHumanMemory,
 	saveMemory,
+	saveMilestoneMemory,
 	scanForSecrets,
 	searchMemories,
+	stageMemoryCandidates,
 	stemAscii,
 	stripPrivateTags,
+	struggleRecall,
 	verifyMemory,
 } from "../extensions/memory-store.ts";
 import { computeFileProvenance } from "../extensions/repo-identity.ts";
@@ -869,6 +878,226 @@ describe("v6.1 precision & anti-crowding (AMIE utility, MMR diversity, BM25F+ste
 			assert.equal(conflicts.length, 1);
 			assert.equal(conflicts[0]!.anchor, "cache.ts#cacheKey");
 			assert.equal(conflicts[0]!.ids.length, 2);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v6.2 memory lifecycle: 4 categories, MemHouse stale-on-touch/rename, GovMem staging, REM milestones & struggle recall", () => {
+	it("protects unanchored durable categories (user/feedback/reference) from unverified-days decay while still aging untagged notes", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const oldTs = Date.now() - 120 * 86_400_000;
+			const userRule = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "Standing rule: $0 live API spend",
+					category: "user",
+					tags: ["sawtooth"],
+					created: oldTs,
+					createdRaw: new Date(oldTs).toISOString(),
+					body: "quote: Never spend live API dollars on benchmarks\n",
+				},
+				slug.slug,
+				{ home },
+			);
+			const fbRule = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "Feedback: keep branding native to pi-sawtooth",
+					category: "feedback",
+					tags: ["sawtooth"],
+					created: oldTs - 100,
+					createdRaw: new Date(oldTs - 100).toISOString(),
+					body: "choice: Use native memory naming everywhere\nwhy: User requested zero external branding\n",
+				},
+				slug.slug,
+				{ home },
+			);
+			const refRule = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "Reference: private memory sync repo",
+					category: "reference",
+					tags: ["sawtooth"],
+					created: oldTs - 200,
+					createdRaw: new Date(oldTs - 200).toISOString(),
+					body: "kanniep/pi-memory-private stores synced memories.\n",
+				},
+				slug.slug,
+				{ home },
+			);
+			const plainScratch = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "Old uncategorized scratch note",
+					tags: ["sawtooth"],
+					created: oldTs - 300,
+					createdRaw: new Date(oldTs - 300).toISOString(),
+					body: "Temporary scratch observation.\n",
+				},
+				slug.slug,
+				{ home },
+			);
+
+			const rep = auditAndPruneMemories(slug.slug, repo, { apply: true, unverifiedDays: 90, home });
+			assert.deepEqual(rep.archivedIds, [plainScratch.id]);
+			const remaining = loadProjectAndGlobalMemories(slug.slug, home, false);
+			assert.equal(remaining.length, 3);
+			assert.ok(remaining.some((m) => m.id === userRule.id && m.category === "user"));
+			assert.ok(remaining.some((m) => m.id === fbRule.id && m.category === "feedback"));
+			assert.ok(remaining.some((m) => m.id === refRule.id && m.category === "reference"));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("surfaces MemHouse unchecked cues on stale file touch and tracks git renames (git mv)", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const pInfo = computeFileProvenance(repo, "cache.ts#cacheKey");
+			const prov = `${pInfo.path}#${pInfo.symbol}@${pInfo.sha256_12}:${pInfo.size}`;
+			const saved = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: keep cacheKey pure",
+					category: "project",
+					tags: ["sawtooth"],
+					prov: [prov],
+					created: Date.now() - 1000,
+					createdRaw: new Date(Date.now() - 1000).toISOString(),
+					body: "choice: cacheKey has zero side effects\nwhy: deterministic lookup\n",
+				},
+				slug.slug,
+				{ home },
+			);
+
+			// git mv cache.ts -> cache-v2.ts so the old path disappears -> STALE + git rename detected
+			git(repo, "mv", "cache.ts", "cache-v2.ts");
+			git(repo, "commit", "-qm", "rename cache.ts to cache-v2.ts");
+			assert.equal(detectMovedAnchorPath(repo, "cache.ts"), "cache-v2.ts");
+
+			const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+			assert.equal(verifyMemory(mems[0]!, repo), "STALE");
+
+			const nudged = new Set<string>();
+			const hits = findStaleMemoriesForPaths(mems, repo, ["cache.ts"], nudged, 2);
+			assert.equal(hits.length, 1);
+			assert.equal(hits[0]!.id, saved.id);
+			assert.equal(hits[0]!.movedTo, "cache-v2.ts");
+			assert.ok(hits[0]!.note.includes("moved -> cache-v2.ts"), hits[0]!.note);
+			// Second touch in same session is deduplicated
+			assert.equal(findStaleMemoriesForPaths(mems, repo, ["cache.ts"], nudged, 2).length, 0);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("stages GovMem fold candidates in state/candidates.json without polluting memories/ until explicitly promoted or dismissed", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const foldText = [
+				"1) FILES & SYMBOLS",
+				"- cache.ts",
+				"2) DECISIONS & WHY",
+				"- Use deterministic sha256 cache keys because MD5 collides across fixtures.",
+				"- Rejected global mutex lock because O_EXCL atomic rename avoids contention.",
+				"3) VERIFIED vs OPEN",
+				"- VERIFIED: tests pass",
+			].join("\n");
+			const extracted = extractFoldCandidates(foldText, ["cache.ts"], repo, []);
+			assert.ok(extracted.length >= 2, JSON.stringify(extracted));
+
+			const added = stageMemoryCandidates(slug.slug, extracted, home);
+			assert.equal(added.length, extracted.length);
+			// Active memories/ MUST remain untouched (zero blind auto-promotion)
+			assert.equal(loadProjectAndGlobalMemories(slug.slug, home, false).length, 0);
+			assert.equal(loadMemoryCandidates(slug.slug, home).length, added.length);
+
+			// Promote first candidate -> becomes durable memory & removed from candidates
+			const pr = promoteMemoryCandidate(slug.slug, added[0]!.id, repo, home);
+			assert.equal(pr.ok, true, pr.message);
+			assert.equal(loadProjectAndGlobalMemories(slug.slug, home, false).length, 1);
+			assert.equal(loadMemoryCandidates(slug.slug, home).length, added.length - 1);
+
+			// Dismiss second candidate
+			const dr = dismissMemoryCandidate(slug.slug, added[1]!.id, home);
+			assert.equal(dr.ok, true, dr.message);
+			assert.equal(loadMemoryCandidates(slug.slug, home).length, added.length - 2);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("persists REM milestone records separate from rolling handoffs and recalls DEAD_END hints on struggle", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const pInfo = computeFileProvenance(repo, "auth.ts#checkAuth");
+			const prov = `${pInfo.path}#${pInfo.symbol}@${pInfo.sha256_12}:${pInfo.size}`;
+			saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DEAD_END: synchronous bcrypt inside checkAuth",
+					category: "project",
+					tags: ["sawtooth"],
+					prov: [prov],
+					created: Date.now() - 1000,
+					createdRaw: new Date(Date.now() - 1000).toISOString(),
+					body: "tried: synchronous bcrypt in checkAuth\nfailed_because: ETIMEDOUT event loop stall under concurrent auth load\n",
+				},
+				slug.slug,
+				{ home },
+			);
+
+			const m1 = saveMilestoneMemory(
+				slug.slug,
+				slug.name,
+				{
+					sessionId: "sess-a",
+					title: "Shipped auth async hashing",
+					summary: "Migrated checkAuth to async scrypt; zero timeout regressions.",
+					files: ["auth.ts"],
+					branch: "main",
+				},
+				repo,
+				home,
+			);
+			const m2 = saveMilestoneMemory(
+				slug.slug,
+				slug.name,
+				{
+					sessionId: "sess-b",
+					title: "Shipped cache prefix normalization",
+					summary: "Normalized cacheKey prefixes cleanly.",
+					files: ["cache.ts"],
+					branch: "main",
+				},
+				repo,
+				home,
+			);
+			assert.equal(m1.outcome, "saved");
+			assert.equal(m2.outcome, "saved");
+			// Both distinct milestones coexist (unlike rolling handoff slot)
+			const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+			assert.equal(mems.filter((m) => m.tags.includes("milestone")).length, 2);
+
+			// Struggle gate surfaces matching DEAD_END for repeated ETIMEDOUT error on auth.ts
+			const shown = new Set<string>();
+			const hints = struggleRecall(mems, repo, ["auth.ts"], "Error: ETIMEDOUT inside checkAuth bcrypt loop", shown, 2, { home });
+			assert.ok(hints.length >= 1, JSON.stringify(hints));
+			assert.ok(hints[0]!.includes("[mem struggle]"), hints[0]);
+			assert.ok(hints[0]!.includes("DEAD_END"), hints[0]);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

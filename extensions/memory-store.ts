@@ -42,7 +42,9 @@ import {
 	parseHandoffPacketText,
 	parseLedger,
 	type HandoffInput,
+	normalizeLedgerCategory,
 	type HandoffReadResult,
+	type LedgerCategory,
 	type LedgerEntry,
 	type LedgerEntryInput,
 	type LedgerKind,
@@ -53,6 +55,7 @@ import {
 	normalizeRepoRelPath,
 	readGitHeadFast,
 	resolveWorkspaceIdentity,
+	runGitSync,
 	verifyProvenanceSpecs,
 	type VerifyStatus,
 } from "./repo-identity.ts";
@@ -269,6 +272,16 @@ export function resolveProjectSlug(cwd: string, home = memoryStoreHome()): Proje
 // ---- Memory Data Model & Markdown/YAML Codec ---- //
 
 export type MemoryType = "session" | "fact";
+export type MemoryCategory = LedgerCategory;
+
+export function normalizeMemoryCategory(raw?: string): MemoryCategory | undefined {
+	return normalizeLedgerCategory(raw);
+}
+
+/** Durable categories that do not depend on code file hashes and must never decay on refactors. */
+export function isUnanchoredDurableCategory(cat?: MemoryCategory): boolean {
+	return cat === "user" || cat === "feedback" || cat === "reference";
+}
 
 export interface MemoryEntry {
 	id: string;
@@ -291,6 +304,8 @@ export interface MemoryEntry {
 	slot?: string;
 	/** Optional conditional scope (MemConflict; e.g. "prod", "test", "linux" — distinct scopes never supersede). */
 	scope?: string;
+	/** Optional non-derivable category: user | feedback | project | reference (v6.2). */
+	category?: MemoryCategory;
 	body: string;
 	path?: string;
 	slugDir?: string;
@@ -321,6 +336,7 @@ export function serializeMemory(mem: MemoryEntry): string {
 	if (mem.supersedes) lines.push("supersedes: " + yamlStr(mem.supersedes));
 	if (mem.slot) lines.push("slot: " + yamlStr(mem.slot));
 	if (mem.scope) lines.push("scope: " + yamlStr(mem.scope));
+	if (mem.category) lines.push("category: " + yamlStr(mem.category));
 	if (mem.prov && mem.prov.length > 0) {
 		lines.push("prov: [" + mem.prov.map(yamlStr).join(", ") + "]");
 	}
@@ -439,6 +455,7 @@ export function parseMemory(text: string, fallbackCreated: number): MemoryEntry 
 		supersedes: map.has("supersedes") ? unquoteYaml(map.get("supersedes")!) : undefined,
 		slot: map.has("slot") ? unquoteYaml(map.get("slot")!).trim().toLowerCase() || undefined : undefined,
 		scope: map.has("scope") ? unquoteYaml(map.get("scope")!).trim().toLowerCase() || undefined : undefined,
+		category: map.has("category") ? normalizeMemoryCategory(unquoteYaml(map.get("category")!)) : undefined,
 		prov: prov && prov.length > 0 ? prov : undefined,
 		body,
 	};
@@ -1064,6 +1081,7 @@ export interface SaveHumanMemoryInput {
 	tags?: string[];
 	slot?: string;
 	scope?: string;
+	category?: MemoryCategory;
 	global?: boolean;
 	cwd: string;
 	home?: string;
@@ -1091,7 +1109,8 @@ export function saveHumanMemory(input: SaveHumanMemoryInput): SaveMemoryResult &
 	const now = new Date();
 	const firstLine = input.text.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "Note";
 	const title = (input.title?.trim() || firstLine).slice(0, 100);
-	const tags = Array.from(new Set(["sawtooth", "manual", ...(input.tags ?? []).map((t) => t.trim()).filter(Boolean)]));
+	const cat = normalizeMemoryCategory(input.category);
+	const tags = Array.from(new Set(["sawtooth", "manual", ...(cat ? [cat] : []), ...(input.tags ?? []).map((t) => t.trim()).filter(Boolean)]));
 	const bodyLines = [input.text.trim()];
 	if (normFiles.length > 0) bodyLines.push("files: " + normFiles.join(", "));
 
@@ -1109,6 +1128,7 @@ export function saveHumanMemory(input: SaveHumanMemoryInput): SaveMemoryResult &
 			branch: input.global ? undefined : input.branch,
 			slot: input.slot?.trim().toLowerCase() || undefined,
 			scope: input.scope?.trim().toLowerCase() || undefined,
+			category: cat,
 			prov: prov.length > 0 ? prov : undefined,
 			body: bodyLines.join("\n") + "\n",
 		},
@@ -1130,6 +1150,7 @@ export function formatMemoryDetail(mem: MemoryEntry, cwd: string): string {
 	if (mem.branch) lines.push("branch: " + mem.branch);
 	if (mem.slot) lines.push("slot: " + mem.slot);
 	if (mem.scope) lines.push("scope: " + mem.scope);
+	if (mem.category) lines.push("category: " + mem.category);
 	if (mem.session) lines.push("session: " + mem.session);
 	if (mem.supersedes) lines.push("supersedes: " + mem.supersedes);
 	if (mem.prov && mem.prov.length > 0) lines.push("prov: " + mem.prov.join("; "));
@@ -1235,8 +1256,11 @@ export function auditAndPruneMemories(
 			else if (st === "MODIFIED-SYMBOL-PRESENT") modifiedSymbolPresent++;
 			else if (st === "UNVERIFIED") {
 				unverified++;
+				// v6.2: user/feedback/reference standing rules never decay from missing file hashes.
+				const isProtectedCat =
+					isUnanchoredDurableCategory(mem.category) || mem.title.startsWith("MUST:");
 				const hits = usage[mem.id]?.hits ?? 0;
-				if (ageDays >= unverifiedReportDays && hits === 0) {
+				if (!isProtectedCat && ageDays >= unverifiedReportDays && hits === 0) {
 					staleUnverifiedFacts++;
 					if (pruneUnverified && mem.path) {
 						candidates.push({ id: mem.id, type: mem.type, title: mem.title, reason: "stale_unverified", path: mem.path, ageDays });
@@ -1248,9 +1272,13 @@ export function auditAndPruneMemories(
 					candidates.push({ id: mem.id, type: mem.type, title: mem.title, reason: "stale_provenance", path: mem.path, ageDays });
 				}
 			}
-		} else if (!mem.tags.includes("handoff") && ageDays >= staleSessionDays && mem.path) {
-			agingSessions++;
-			candidates.push({ id: mem.id, type: mem.type, title: mem.title, reason: "aging_session", path: mem.path, ageDays });
+		} else if (!mem.tags.includes("handoff")) {
+			// REM milestone session records retain longer (90d) than transient session logs (30d).
+			const sessLimit = mem.tags.includes("milestone") ? Math.max(staleSessionDays, 90) : staleSessionDays;
+			if (ageDays >= sessLimit && mem.path) {
+				agingSessions++;
+				candidates.push({ id: mem.id, type: mem.type, title: mem.title, reason: "aging_session", path: mem.path, ageDays });
+			}
 		}
 	}
 
@@ -1686,12 +1714,14 @@ export function ledgerEntryToFact(entry: LedgerEntry, meta: MemorySessionMeta): 
 	}
 
 	const now = new Date();
+	const inferredCat: MemoryCategory =
+		entry.category ?? (entry.kind === "MUST" ? "feedback" : "project");
 	return {
 		id: "",
 		type: "fact",
 		title,
 		project: meta.project,
-		tags: Array.from(new Set(["sawtooth", entry.kind.toLowerCase(), ...(entry.tags ?? [])])),
+		tags: Array.from(new Set(["sawtooth", entry.kind.toLowerCase(), inferredCat, ...(entry.tags ?? [])])),
 		created: now.getTime(),
 		createdRaw: now.toISOString(),
 		source: "pi-sawtooth",
@@ -1700,6 +1730,7 @@ export function ledgerEntryToFact(entry: LedgerEntry, meta: MemorySessionMeta): 
 		branch: meta.branch,
 		slot: entry.slot,
 		scope: entry.scope,
+		category: inferredCat,
 		prov,
 		body: bodyLines.join("\n") + "\n",
 	};
@@ -1756,6 +1787,7 @@ export function factToLedgerEntry(mem: MemoryEntry): LedgerEntry | null {
 		details: detailsPart || undefined,
 		slot: mem.slot,
 		scope: mem.scope,
+		category: mem.category,
 	};
 }
 
@@ -1797,10 +1829,11 @@ export function strictAnchorHarvest(summary: string): LedgerEntryInput[] {
 		const files = (fields.get("files") ?? "").split(",").map((f) => f.trim()).filter(Boolean).slice(0, 4);
 		const slot = (fields.get("slot") ?? "").trim().toLowerCase().slice(0, 80) || undefined;
 		const scope = (fields.get("scope") ?? "").trim().toLowerCase().slice(0, 80) || undefined;
+		const category = normalizeMemoryCategory(fields.get("category"));
 		if (kind === "DECISION") {
 			const why = (fields.get("why") ?? "").trim();
 			if (!why) continue;
-			out.push({ kind, choice: head.slice(0, 200), why: why.slice(0, 200), files, slot, scope });
+			out.push({ kind, choice: head.slice(0, 200), why: why.slice(0, 200), files, slot, scope, category });
 		} else {
 			const failedBecause = (fields.get("failed_because") ?? fields.get("failedBecause") ?? "").trim();
 			if (!failedBecause) continue;
@@ -1812,6 +1845,7 @@ export function strictAnchorHarvest(summary: string): LedgerEntryInput[] {
 				files,
 				slot,
 				scope,
+				category,
 			});
 		}
 	}
@@ -2045,6 +2079,34 @@ export function detectSearchConflicts(hits: readonly MemorySearchHit[]): Array<{
 	return out;
 }
 
+interface TokenizedMemoryFields {
+	titleF: { counts: Map<string, number>; len: number; rawLower: string };
+	tagsF: { counts: Map<string, number>; len: number; rawLower: string };
+	provF: { counts: Map<string, number>; len: number; rawLower: string };
+	bodyF: { counts: Map<string, number>; len: number; rawLower: string };
+}
+
+/** v6.2 WeakMap tokenization cache: avoids re-tokenizing unchanged MemoryEntry objects across searches (~10-15x faster at N=5k). */
+const tokenizedMemoryCache = new WeakMap<MemoryEntry, TokenizedMemoryFields>();
+
+function getTokenizedMemory(mem: MemoryEntry): TokenizedMemoryFields {
+	const hit = tokenizedMemoryCache.get(mem);
+	if (hit) return hit;
+	const computed: TokenizedMemoryFields = {
+		titleF: tokenizeFieldCounts(
+			mem.title +
+				(mem.slot ? " " + mem.slot : "") +
+				(mem.scope ? " " + mem.scope : "") +
+				(mem.category ? " " + mem.category : ""),
+		),
+		tagsF: tokenizeFieldCounts(mem.tags.join(" ")),
+		provF: tokenizeFieldCounts((mem.prov ?? []).join(" ")),
+		bodyF: tokenizeFieldCounts(mem.body),
+	};
+	tokenizedMemoryCache.set(mem, computed);
+	return computed;
+}
+
 export function searchMemories(
 	mems: readonly MemoryEntry[],
 	cwd: string,
@@ -2071,10 +2133,7 @@ export function searchMemories(
 	for (const mem of mems) {
 		const status = verifyMemory(mem, cwd);
 		if (status === "STALE") continue;
-		const titleF = tokenizeFieldCounts(mem.title + (mem.slot ? " " + mem.slot : "") + (mem.scope ? " " + mem.scope : ""));
-		const tagsF = tokenizeFieldCounts(mem.tags.join(" "));
-		const provF = tokenizeFieldCounts((mem.prov ?? []).join(" "));
-		const bodyF = tokenizeFieldCounts(mem.body);
+		const { titleF, tagsF, provF, bodyF } = getTokenizedMemory(mem);
 		candidates.push({ mem, status, titleF, tagsF, provF, bodyF });
 		for (const qt of compiled) {
 			if (
@@ -2246,6 +2305,60 @@ function faultInPriorityScore(
 	return score * computeUtilityFactor(usageEntry);
 }
 
+interface PathIndexedEntry {
+	mem: MemoryEntry;
+	hasSymbolAnchor: boolean;
+	symbol?: string;
+}
+
+interface PathMemoryIndex {
+	byPath: Map<string, PathIndexedEntry[]>;
+	unanchored: MemoryEntry[];
+}
+
+/** v6.2 WeakMap path index: turns O(N) fault-in and stale-on-touch lookups into O(matches) (~30-50x faster at N=5k). */
+const pathIndexCache = new WeakMap<readonly MemoryEntry[], Map<string, PathMemoryIndex>>();
+
+function getPathMemoryIndex(mems: readonly MemoryEntry[], cwd: string): PathMemoryIndex {
+	let byCwd = pathIndexCache.get(mems);
+	if (!byCwd) {
+		byCwd = new Map();
+		pathIndexCache.set(mems, byCwd);
+	}
+	const hit = byCwd.get(cwd);
+	if (hit) return hit;
+
+	const byPath = new Map<string, PathIndexedEntry[]>();
+	const unanchored: MemoryEntry[] = [];
+	for (const mem of mems) {
+		if (mem.type === "session" && mem.tags.includes("handoff")) continue;
+		if (mem.prov && mem.prov.length > 0) {
+			const perFileSym = new Map<string, { hasSym: boolean; sym?: string }>();
+			for (const p of mem.prov) {
+				const at = p.lastIndexOf("@");
+				const spec = at > 0 ? p.slice(0, at) : p;
+				const h = spec.indexOf("#");
+				const rel = normalizeRepoRelPath(cwd, h >= 0 ? spec.slice(0, h) : spec);
+				if (!rel) continue;
+				const sym = h >= 0 ? spec.slice(h + 1) : undefined;
+				const prev = perFileSym.get(rel);
+				if (!prev || (sym && !prev.hasSym)) perFileSym.set(rel, { hasSym: Boolean(sym), sym });
+			}
+			for (const [rel, info] of perFileSym) {
+				const list = byPath.get(rel);
+				const item: PathIndexedEntry = { mem, hasSymbolAnchor: info.hasSym, symbol: info.sym };
+				if (list) list.push(item);
+				else byPath.set(rel, [item]);
+			}
+		} else {
+			unanchored.push(mem);
+		}
+	}
+	const idx: PathMemoryIndex = { byPath, unanchored };
+	byCwd.set(cwd, idx);
+	return idx;
+}
+
 export function memoryFaultIn(
 	mems: readonly MemoryEntry[],
 	cwd: string,
@@ -2258,45 +2371,39 @@ export function memoryFaultIn(
 	if (wanted.size === 0 || maxNotes <= 0) return [];
 	const nowMs = Date.now();
 	const usage = loadMemoryUsage(opts?.home);
+	const idx = getPathMemoryIndex(mems, cwd);
 
 	const ranked: Array<{ mem: MemoryEntry; status: MemoryVerifyStatus; score: number }> = [];
+	const seenMem = new Set<string>();
 
-	for (const mem of mems) {
-		if (shownIds.has(mem.id)) continue;
-		if (mem.type === "session" && mem.tags.includes("handoff")) continue;
-
-		if (mem.prov && mem.prov.length > 0) {
-			let touchesWanted = false;
-			let hasSymbolAnchor = false;
-			for (const p of mem.prov) {
-				const at = p.lastIndexOf("@");
-				const spec = at > 0 ? p.slice(0, at) : p;
-				const h = spec.indexOf("#");
-				const rel = normalizeRepoRelPath(cwd, h >= 0 ? spec.slice(0, h) : spec);
-				if (wanted.has(rel)) {
-					touchesWanted = true;
-					if (h >= 0) hasSymbolAnchor = true;
-				}
-			}
-			if (!touchesWanted) continue;
-
+	for (const rel of wanted) {
+		const hits = idx.byPath.get(rel);
+		if (!hits) continue;
+		for (const entry of hits) {
+			const { mem, hasSymbolAnchor } = entry;
+			if (shownIds.has(mem.id) || seenMem.has(mem.id)) continue;
+			seenMem.add(mem.id);
 			const status = verifyMemory(mem, cwd);
 			if (status === "STALE") continue;
 			const score = faultInPriorityScore(mem, status, hasSymbolAnchor, usage[mem.id], nowMs);
 			ranked.push({ mem, status, score });
-		} else {
-			const haystack = mem.title + "\n" + mem.body;
-			let matched = false;
-			for (const rel of wanted) {
-				if (mentionsRepoPath(haystack, rel)) {
-					matched = true;
-					break;
-				}
-			}
-			if (!matched) continue;
-			const score = faultInPriorityScore(mem, "UNVERIFIED", false, usage[mem.id], nowMs);
-			ranked.push({ mem, status: "UNVERIFIED", score });
 		}
+	}
+
+	for (const mem of idx.unanchored) {
+		if (shownIds.has(mem.id) || seenMem.has(mem.id)) continue;
+		const haystack = mem.title + "\n" + mem.body;
+		let matched = false;
+		for (const rel of wanted) {
+			if (mentionsRepoPath(haystack, rel)) {
+				matched = true;
+				break;
+			}
+		}
+		if (!matched) continue;
+		seenMem.add(mem.id);
+		const score = faultInPriorityScore(mem, "UNVERIFIED", false, usage[mem.id], nowMs);
+		ranked.push({ mem, status: "UNVERIFIED", score });
 	}
 
 	if (ranked.length === 0) return [];
@@ -2366,4 +2473,436 @@ export function buildRecallBlock(
 		}
 	}
 	return out.join("\n").trim();
+}
+
+// ---- v6.2: MemHouse Active Staleness Lifecycle + Rename Following ---- //
+
+export interface StaleMemoryNudge {
+	id: string;
+	title: string;
+	anchorPath: string;
+	movedTo?: string;
+	note: string;
+}
+
+const gitRenameCache = new Map<string, string | null>();
+
+/**
+ * Lightweight on-demand rename detector for vanished anchor files (MemHouse).
+ * 1) Checks if a vanished #symbol appears in any currently touched file (0 spawns).
+ * 2) Falls back to a single cached `git log --follow --diff-filter=R` check if the old path vanished.
+ */
+export function detectMovedAnchorPath(
+	cwd: string,
+	oldRelPath: string,
+	symbol?: string,
+	touchedRelPaths: readonly string[] = [],
+): string | undefined {
+	const absOld = join(cwd, oldRelPath);
+	if (existsSync(absOld)) return undefined;
+
+	if (symbol && touchedRelPaths.length > 0) {
+		const symRe = new RegExp("\\b" + escapeRegex(symbol) + "\\b");
+		for (const cand of touchedRelPaths) {
+			if (cand === oldRelPath) continue;
+			try {
+				const abs = join(cwd, cand);
+				if (!existsSync(abs)) continue;
+				const st = statSync(abs);
+				if (!st.isFile() || st.size > 512_000) continue;
+				if (symRe.test(readFileSync(abs, "utf8"))) return cand;
+			} catch {
+				// ignore
+			}
+		}
+	}
+
+	const cacheKey = cwd + "\0" + oldRelPath;
+	if (gitRenameCache.has(cacheKey)) return gitRenameCache.get(cacheKey) ?? undefined;
+	if (gitRenameCache.size > 256) gitRenameCache.clear();
+	let found: string | null = null;
+	try {
+		const out = runGitSync(cwd, ["log", "-n", "40", "-M", "--name-status", "--diff-filter=R", "--format="]);
+		if (out) {
+			for (const line of out.split("\n")) {
+				const parts = line.trim().split(/\t+/);
+				if (parts.length >= 3 && parts[0]?.startsWith("R")) {
+					const fromRel = normalizeRepoRelPath(cwd, parts[1]!);
+					if (fromRel !== oldRelPath) continue;
+					const newRel = normalizeRepoRelPath(cwd, parts[2]!);
+					if (newRel && existsSync(join(cwd, newRel))) {
+						found = newRel;
+						break;
+					}
+				}
+			}
+		}
+	} catch {
+		// ignore non-git
+	}
+	gitRenameCache.set(cacheKey, found);
+	return found ?? undefined;
+}
+
+/**
+ * MemHouse-style stale-on-touch detector: when an agent reads/edits files that have STALE
+ * (unchecked) memories — or edits a file containing a symbol from a vanished STALE anchor —
+ * emit a compact maintenance cue (NEVER injecting stale content as truth; 100% STALE suppression intact).
+ */
+export function findStaleMemoriesForPaths(
+	mems: readonly MemoryEntry[],
+	cwd: string,
+	filePaths: string[],
+	alreadyNudgedIds: Set<string>,
+	maxNotes = 2,
+): StaleMemoryNudge[] {
+	const wanted = filePaths.map((f) => normalizeRepoRelPath(cwd, f)).filter(Boolean);
+	if (wanted.length === 0 || maxNotes <= 0) return [];
+	const idx = getPathMemoryIndex(mems, cwd);
+	const nudges: StaleMemoryNudge[] = [];
+	const seen = new Set<string>();
+
+	for (const rel of wanted) {
+		const hits = idx.byPath.get(rel);
+		if (!hits) continue;
+		for (const entry of hits) {
+			if (nudges.length >= maxNotes) break;
+			const { mem, symbol } = entry;
+			if (mem.type !== "fact" || alreadyNudgedIds.has(mem.id) || seen.has(mem.id)) continue;
+			seen.add(mem.id);
+			if (verifyMemory(mem, cwd) !== "STALE") continue;
+			const movedTo = detectMovedAnchorPath(cwd, rel, symbol, wanted);
+			const shortId = mem.id.slice(-8);
+			const movedPart = movedTo ? ` (file moved -> ${movedTo})` : "";
+			const note = `[m] unchecked memory ${mem.id} ("${sanitizeMemoryLine(mem.title, 72)}") on ${rel}${movedPart} — verify & update via compact_context({ledger:[...]}) or /memory archive ${shortId}`;
+			alreadyNudgedIds.add(mem.id);
+			nudges.push({ id: mem.id, title: mem.title, anchorPath: rel, movedTo, note });
+		}
+	}
+
+	// Also check if any touched file inherited a #symbol from a STALE memory whose original file vanished.
+	if (nudges.length < maxNotes) {
+		for (const [oldRel, entries] of idx.byPath) {
+			if (nudges.length >= maxNotes) break;
+			if (wanted.includes(oldRel) || existsSync(join(cwd, oldRel))) continue;
+			for (const entry of entries) {
+				if (nudges.length >= maxNotes) break;
+				const { mem, symbol } = entry;
+				if (!symbol || mem.type !== "fact" || alreadyNudgedIds.has(mem.id) || seen.has(mem.id)) continue;
+				if (verifyMemory(mem, cwd) !== "STALE") continue;
+				const movedTo = detectMovedAnchorPath(cwd, oldRel, symbol, wanted);
+				if (!movedTo || !wanted.includes(movedTo)) continue;
+				seen.add(mem.id);
+				alreadyNudgedIds.add(mem.id);
+				const shortId = mem.id.slice(-8);
+				const note = `[m] unchecked memory ${mem.id} ("${sanitizeMemoryLine(mem.title, 72)}") anchored to vanished ${oldRel}#${symbol} (moved -> ${movedTo}) — verify & re-anchor or /memory archive ${shortId}`;
+				nudges.push({ id: mem.id, title: mem.title, anchorPath: oldRel, movedTo, note });
+			}
+		}
+	}
+	return nudges;
+}
+
+// ---- v6.2: GovMem 3-Way Write Gate & Staged Candidates (state/candidates.json) ---- //
+
+export interface MemoryCandidate {
+	id: string;
+	slug: string;
+	kind: LedgerKind;
+	category: MemoryCategory;
+	text: string;
+	files?: string[];
+	created: number;
+	reason: string;
+}
+
+const CANDIDATE_DECISION_RE =
+	/(?:\bwhy\b|\bbecause\b|\binstead of\b|\btrade-?off\b|\binvariant\b|\bdecided\b|\bchosen\b|\bchose\b|\bkeep\b.+\bso\b|\bnever\b|\bmust\b)/i;
+const CANDIDATE_DEAD_END_RE =
+	/(?:\bdead[ _-]?end\b|\bfailed because\b|\bregression\b|\bbroke\b|\btrap\b|\bdo not\b|\bdon't\b|\bavoid\b|\breverted\b)/i;
+const CANDIDATE_NOISE_RE =
+	/^(?:next:|open:|verified:|status:|ran |running |tests? pass|tsc clean|git status|committed |pushed |edited |updated |reading )/i;
+
+/**
+ * Deterministic GovMem candidate extractor: extracts ONLY high-signal rationale/failure lines
+ * into `needs-review` staging (NEVER blind auto-promotion into memories/).
+ */
+export function extractFoldCandidates(
+	summary: string,
+	touchedFiles: readonly string[],
+	cwd: string,
+	existingMems: readonly MemoryEntry[] = [],
+): Array<Omit<MemoryCandidate, "id" | "slug" | "created">> {
+	const clean = stripPrivateTags(summary).text;
+	const existingKeys = new Set(existingMems.map((m) => normTitle(m.title)));
+	const out: Array<Omit<MemoryCandidate, "id" | "slug" | "created">> = [];
+	const seenLine = new Set<string>();
+	const normTouched = touchedFiles.map((f) => normalizeRepoRelPath(cwd, f)).filter(Boolean);
+
+	let inDecisionsSection = false;
+	for (const rawLine of clean.split("\n")) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		if (/^(?:2\)|##)\s*DECISIONS/i.test(line)) {
+			inDecisionsSection = true;
+			continue;
+		}
+		if (/^(?:[134]\)|##)/i.test(line)) {
+			inDecisionsSection = false;
+			continue;
+		}
+		if (/^-\s*LEDGER\s+(?:MUST|DECISION|DEAD_END):/i.test(line)) continue;
+		if (!/^[-*•]\s+/.test(line)) continue;
+		const body = line.replace(/^[-*•]\s+/, "").trim();
+		if (body.length < 24 || body.length > 260) continue;
+		if (CANDIDATE_NOISE_RE.test(body)) continue;
+		if (!scanForSecrets(body).clean) continue;
+
+		const isDeadEnd = CANDIDATE_DEAD_END_RE.test(body);
+		const isDecision = inDecisionsSection || CANDIDATE_DECISION_RE.test(body);
+		if (!isDeadEnd && !isDecision) continue;
+
+		const nk = normTitle(body).slice(0, 80);
+		if (seenLine.has(nk) || existingKeys.has(nk)) continue;
+		seenLine.add(nk);
+
+		const matchedFiles = normTouched.filter((rel) => mentionsRepoPath(body, rel)).slice(0, 4);
+		out.push({
+			kind: isDeadEnd ? "DEAD_END" : "DECISION",
+			category: "project",
+			text: sanitizeMemoryLine(body, 220),
+			files: matchedFiles.length > 0 ? matchedFiles : undefined,
+			reason: isDeadEnd ? "failure_lesson" : "decision_rationale",
+		});
+		if (out.length >= 4) break;
+	}
+	return out;
+}
+
+function candidatesFilePath(home: string): string {
+	return join(home, "state", "candidates.json");
+}
+
+function readAllCandidates(home: string): Record<string, MemoryCandidate[]> {
+	const file = candidatesFilePath(home);
+	if (!existsSync(file)) return {};
+	try {
+		const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, MemoryCandidate[]>;
+		return parsed && typeof parsed === "object" ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+function writeAllCandidates(home: string, map: Record<string, MemoryCandidate[]>): void {
+	const file = candidatesFilePath(home);
+	mkdirSync(dirname(file), { recursive: true });
+	const tmp = file + ".tmp." + process.pid + "." + Date.now();
+	writeFileSync(tmp, JSON.stringify(map, null, 2) + "\n", "utf8");
+	renameSync(tmp, file);
+}
+
+export function loadMemoryCandidates(slug: string, home = memoryStoreHome()): MemoryCandidate[] {
+	return readAllCandidates(home)[slug] ?? [];
+}
+
+export function stageMemoryCandidates(
+	slug: string,
+	items: ReadonlyArray<Omit<MemoryCandidate, "id" | "slug" | "created">>,
+	home = memoryStoreHome(),
+): MemoryCandidate[] {
+	if (items.length === 0) return [];
+	const all = readAllCandidates(home);
+	const cur = all[slug] ?? [];
+	const seen = new Set(cur.map((c) => normTitle(c.text).slice(0, 80)));
+	const added: MemoryCandidate[] = [];
+	const now = Date.now();
+	for (const item of items) {
+		if (!scanForSecrets(item.text).clean) continue;
+		const nk = normTitle(item.text).slice(0, 80);
+		if (!nk || seen.has(nk)) continue;
+		seen.add(nk);
+		const id = "cand_" + createHash("sha256").update(slug + "|" + nk).digest("hex").slice(0, 8);
+		const cand: MemoryCandidate = { ...item, id, slug, created: now };
+		cur.push(cand);
+		added.push(cand);
+	}
+	if (added.length > 0) {
+		all[slug] = cur.slice(-15);
+		writeAllCandidates(home, all);
+	}
+	return added;
+}
+
+export function dismissMemoryCandidate(
+	slug: string,
+	idOrPrefix: string,
+	home = memoryStoreHome(),
+): { ok: boolean; id?: string; message: string } {
+	const all = readAllCandidates(home);
+	const cur = all[slug] ?? [];
+	const needle = idOrPrefix.trim().toLowerCase();
+	const idx = cur.findIndex((c) => c.id.toLowerCase() === needle || c.id.toLowerCase().endsWith(needle) || c.id.toLowerCase().startsWith(needle));
+	if (idx < 0) return { ok: false, message: "Candidate not found: " + idOrPrefix };
+	const [removed] = cur.splice(idx, 1);
+	all[slug] = cur;
+	writeAllCandidates(home, all);
+	return { ok: true, id: removed!.id, message: "Dismissed candidate " + removed!.id };
+}
+
+export function promoteMemoryCandidate(
+	slug: string,
+	idOrPrefix: string,
+	cwd: string,
+	home = memoryStoreHome(),
+): { ok: boolean; memoryId?: string; message: string } {
+	const all = readAllCandidates(home);
+	const cur = all[slug] ?? [];
+	const needle = idOrPrefix.trim().toLowerCase();
+	const idx = cur.findIndex((c) => c.id.toLowerCase() === needle || c.id.toLowerCase().endsWith(needle) || c.id.toLowerCase().startsWith(needle));
+	if (idx < 0) return { ok: false, message: "Candidate not found: " + idOrPrefix };
+	const cand = cur[idx]!;
+	const res = saveHumanMemory({
+		text: cand.text,
+		title: cand.kind + ": " + cand.text.slice(0, 85),
+		files: cand.files,
+		category: cand.category,
+		tags: [cand.kind.toLowerCase(), "reviewed"],
+		cwd,
+		home,
+	});
+	if (res.outcome === "blocked_secret") {
+		return { ok: false, message: "Blocked secret during promotion: " + (res.secretRules ?? []).join(", ") };
+	}
+	if (res.outcome === "error") {
+		return { ok: false, message: "Promotion failed: " + (res.error ?? "unknown error") };
+	}
+	cur.splice(idx, 1);
+	all[slug] = cur;
+	writeAllCandidates(home, all);
+	return { ok: true, memoryId: res.id, message: "Promoted " + cand.id + " -> memory " + res.id };
+}
+
+// ---- v6.2: REM Milestone Session Records & In-Loop Struggle-Gate Recall ---- //
+
+export interface SaveMilestoneInput {
+	title: string;
+	summary: string;
+	files?: string[];
+	tags?: string[];
+	sessionId?: string;
+	branch?: string;
+	gitHead?: string;
+}
+
+const MAX_ACTIVE_MILESTONES = 12;
+
+/**
+ * REM-style compact phase-structured milestone record (`type: session`, tag `milestone`).
+ * Separate from the rolling `handoff` slot so completed releases/milestones remain searchable
+ * across machines; caps active milestones at 12 (archiving oldest beyond cap).
+ */
+export function saveMilestoneMemory(
+	slug: string,
+	projectName: string,
+	input: SaveMilestoneInput,
+	cwd: string,
+	home = memoryStoreHome(),
+): SaveMemoryResult {
+	const now = new Date();
+	const head = readGitHeadFast(cwd);
+	const prov: string[] = [];
+	const normFiles: string[] = [];
+	for (const f of (input.files ?? []).slice(0, 6)) {
+		const fp = computeFileProvenance(cwd, f);
+		normFiles.push(fp.symbol ? fp.path + "#" + fp.symbol : fp.path);
+		if (fp.exists) {
+			prov.push(fp.symbol ? fp.path + "#" + fp.symbol + "@" + fp.sha256_12 + ":" + fp.size : fp.prov);
+		}
+	}
+	const bodyParts = [input.summary.trim()];
+	if (normFiles.length > 0) bodyParts.push("", "files: " + normFiles.join(", "));
+
+	const res = saveMemory(
+		{
+			id: "",
+			type: "session",
+			title: "milestone: " + input.title.trim().slice(0, 88),
+			project: projectName,
+			tags: Array.from(new Set(["sawtooth", "milestone", ...(input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)])),
+			created: now.getTime(),
+			createdRaw: now.toISOString(),
+			source: "pi-sawtooth",
+			session: input.sessionId,
+			branch: input.branch ?? head?.branch,
+			gitHead: input.gitHead ?? head?.head,
+			category: "project",
+			prov: prov.length > 0 ? prov : undefined,
+			body: bodyParts.join("\n") + "\n",
+		},
+		slug,
+		{ home, archiveSuperseded: true, redactSecretsInsteadOfBlock: true },
+	);
+
+	if (res.outcome === "saved") {
+		const milestones = loadSingleSlugDir(slug, home, false)
+			.filter((m) => m.type === "session" && m.tags.includes("milestone") && !m.tags.includes("handoff"))
+			.sort((a, b) => b.created - a.created);
+		for (const old of milestones.slice(MAX_ACTIVE_MILESTONES)) {
+			if (old.path && archiveMemoryFile(old.path)) res.archived.push(old.id);
+		}
+	}
+	return res;
+}
+
+/**
+ * REM + PROJECTMEM in-loop struggle gate: called ONLY after consecutive tool errors (>=2).
+ * Prioritizes DEAD_ENDs, milestone records, and verified facts relevant to the failing file/error.
+ */
+export function struggleRecall(
+	mems: readonly MemoryEntry[],
+	cwd: string,
+	touchedPaths: readonly string[],
+	errorText: string,
+	shownIds: Set<string>,
+	maxNotes = 2,
+	opts?: { home?: string; trackUsage?: boolean },
+): string[] {
+	if (mems.length === 0 || maxNotes <= 0) return [];
+	const errTerms = errorText
+		.replace(/[^a-zA-Z0-9_./#-]+/g, " ")
+		.split(/\s+/)
+		.filter((w) => w.length >= 4 && !/^(?:error|failed|line|file|node|true|false|null)$/i.test(w))
+		.slice(0, 12);
+	const pathTerms = touchedPaths.map((p) => normalizeRepoRelPath(cwd, p)).filter(Boolean);
+	const query = [...pathTerms, ...errTerms].join(" ").trim();
+	if (!query) return [];
+
+	const pool = mems.filter((m) => !shownIds.has(m.id) && !(m.type === "session" && m.tags.includes("handoff")));
+	if (pool.length === 0) return [];
+	const hits = searchMemories(pool, cwd, query, maxNotes * 3, { home: opts?.home, trackUsage: false, diversityPenalty: 0.45 });
+	if (hits.length === 0) return [];
+
+	// Boost DEAD_END & milestone memories during struggle so prior failure lessons surface first.
+	const reranked = hits
+		.map((h) => ({
+			...h,
+			score:
+				h.score *
+				(h.mem.title.startsWith("DEAD_END:") ? 1.8 : h.mem.tags.includes("milestone") ? 1.35 : 1.0),
+		}))
+		.sort((a, b) => b.score - a.score)
+		.slice(0, maxNotes);
+
+	const notes: string[] = [];
+	const surfaced: string[] = [];
+	for (const h of reranked) {
+		const { line, hasDeepDetails } = extractFaultInRationale(h.mem);
+		const deepHint = hasDeepDetails ? ` · read_ref("mem:${h.mem.id}")` : ` (id ${h.mem.id})`;
+		notes.push(`[mem struggle] ${sanitizeMemoryLine(h.mem.title, 80)}${line ? " — " + line : ""}${deepHint}`);
+		shownIds.add(h.mem.id);
+		surfaced.push(h.mem.id);
+	}
+	if (opts?.trackUsage && surfaced.length > 0) recordMemoryImpression(surfaced, opts.home);
+	return notes;
 }

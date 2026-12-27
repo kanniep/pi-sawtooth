@@ -21,6 +21,8 @@ import {
 	buildRecallBlock,
 	computeMemoryStoreStamp,
 	detectSearchConflicts,
+	extractFoldCandidates,
+	findStaleMemoriesForPaths,
 	loadProjectAndGlobalMemories,
 	memoryFaultIn,
 	readHandoffMemory,
@@ -28,8 +30,11 @@ import {
 	resolveProjectSlug,
 	saveHandoffMemory,
 	saveMemory,
+	saveMilestoneMemory,
 	scanForSecrets,
 	searchMemories,
+	stageMemoryCandidates,
+	struggleRecall,
 	verifyMemory,
 } from "../extensions/memory-store.ts";
 
@@ -302,6 +307,33 @@ try {
 	const conflictHits = searchMemories(precMemsWithConflict, ws, "F5 concurrency", 5, { home: precHome, diversityPenalty: 0 });
 	const conflictsDetected = detectSearchConflicts(conflictHits).length > 0;
 
+	// v6.2 lifecycle checks (MemHouse stale-on-touch, GovMem staging without blind promotion, REM milestone + struggle recall)
+	const v62StaleHits = findStaleMemoriesForPaths(mems, ws, ["f0.ts"], new Set(), 2);
+	const v62Cands = extractFoldCandidates(
+		"2) DECISIONS & WHY\n- Keep deterministic cache keys because collisions break replay.\n",
+		["f5.ts"],
+		ws,
+		precMemsWithConflict,
+	);
+	const v62Staged = stageMemoryCandidates(precSlug.slug, v62Cands, precHome);
+	const v62NoBlindPromote = loadProjectAndGlobalMemories(precSlug.slug, precHome, false).length === precMemsWithConflict.length;
+	const v62Ms = saveMilestoneMemory(
+		precSlug.slug,
+		precSlug.name,
+		{ sessionId: "bench-s1", title: "Bench milestone", summary: "Verified v6.2 recall.", files: ["f5.ts"] },
+		ws,
+		precHome,
+	);
+	const v62Struggle = struggleRecall(
+		loadProjectAndGlobalMemories(precSlug.slug, precHome, false),
+		ws,
+		["f5.ts"],
+		"F5 concurrency rate limit timeout",
+		new Set(),
+		2,
+		{ home: precHome },
+	);
+
 	const result = {
 		fixture: { memories: N_MEMS, staleAfterMutation: N_STALE, slug: slug.slug, verifiedCurrent: verified / 10 },
 		startupPromptDeltaVsV53: {
@@ -348,6 +380,12 @@ try {
 			slotSupersessionDeterministic: mSlotNew.archived.includes(mSlotOld.id),
 			scopeIsolationPreserved: precMems.some((m) => m.id === mSlotNew.id) && precMems.some((m) => m.id === mScopeTest.id),
 			conflictCueDetected: conflictsDetected,
+		},
+		v62Lifecycle: {
+			memHouseStaleOnTouchNudge: v62StaleHits.length > 0,
+			govMemStagedWithoutBlindPromote: v62Staged.length > 0 && v62NoBlindPromote,
+			remMilestoneSaved: v62Ms.outcome === "saved",
+			remStruggleRecallHit: v62Struggle.length > 0,
 		},
 		latency: {
 			inProcessLoadAndVerify10CallsMs: Number(inProcess10CallsMs),

@@ -32,17 +32,21 @@ import {
 	auditAndPruneMemories,
 	buildRecallBlock,
 	detectSearchConflicts,
+	dismissMemoryCandidate,
 	findMemoryById,
 	formatMemoryDetail,
+	loadMemoryCandidates,
 	loadProjectAndGlobalMemories,
 	memoryStoreHome,
 	migrateLegacyStoreDir,
+	promoteMemoryCandidate,
 	resolveProjectSlug,
 	restoreMemoryById,
 	sanitizeMemoryLine,
 	saveHumanMemory,
 	searchMemories,
 	verifyMemory,
+	type MemoryCategory,
 } from "../extensions/memory-store.ts";
 import { getMemorySyncStatus, initMemoryGitSync, syncMemoryNow } from "../extensions/memory-sync.ts";
 
@@ -106,10 +110,11 @@ function main(): void {
 				"  list [--global] [--stale] [--archive] [--json]    List memories for current repo",
 				"  search <query> [--limit N] [--json]               IDF-BM25 + provenance-verified search",
 				"  show <id-or-prefix>                               Show full L2 memory details",
-				"  save [--global] [--title T] [--file p#sym] [--tags a,b] <text>",
+				"  save [--global] [--category user|feedback|project|reference] [--title T] [--file p#sym] [--tags a,b] [--slot k] [--scope s] <text>",
+				"  candidates [promote <id> | dismiss <id>] [--json] Review GovMem needs-review candidates",
 				"  archive <id-or-prefix>                            Move memory to reversible archive/",
 				"  restore <id-or-prefix>                            Restore memory from archive/",
-				"  prune [--apply] [--days 30] [--json]              Audit & archive stale/duplicate/aging entries",
+				"  prune [--apply] [--days 30] [--unverified-days N] [--json] Audit & archive stale/duplicate/aging entries",
 				"  recall [--budget 4000] [--sessions 2]             Compile compact verified recall block",
 				"  init [remote-url]                                 Initialize git sync for memory store",
 				"  sync                                              Commit, rebase/merge, and push memory store",
@@ -265,6 +270,9 @@ function main(): void {
 		}
 		const files = [...(flags.get("--file") ?? []), ...(flags.get("-f") ?? [])];
 		const tags = [...(flags.get("--tags") ?? []), ...(flags.get("-t") ?? [])].flatMap((s) => s.split(","));
+		const rawCat = getFlag(flags, "--category", "-c")?.toLowerCase();
+		const category: MemoryCategory | undefined =
+			rawCat === "user" || rawCat === "feedback" || rawCat === "project" || rawCat === "reference" ? rawCat : undefined;
 		const res = saveHumanMemory({
 			text,
 			title: getFlag(flags, "--title", "-T"),
@@ -272,6 +280,7 @@ function main(): void {
 			tags,
 			slot: getFlag(flags, "--slot"),
 			scope: getFlag(flags, "--scope"),
+			category,
 			global: hasFlag(flags, "--global", "-g"),
 			cwd,
 			home,
@@ -286,6 +295,35 @@ function main(): void {
 			console.log(res.outcome + ": " + res.id + " (" + res.slug + ")");
 		}
 		if (res.outcome === "blocked_secret" || res.outcome === "error") process.exitCode = 1;
+		return;
+	}
+
+	if (cmd === "candidates") {
+		const sub = (positionals[0] ?? "list").toLowerCase();
+		if (sub === "promote" && positionals[1]) {
+			const pr = promoteMemoryCandidate(slug.slug, positionals[1], cwd, home);
+			if (asJson) console.log(JSON.stringify(pr, null, 2));
+			else console.log(pr.message);
+			if (!pr.ok) process.exitCode = 1;
+			return;
+		}
+		if (sub === "dismiss" && positionals[1]) {
+			const dr = dismissMemoryCandidate(slug.slug, positionals[1], home);
+			if (asJson) console.log(JSON.stringify(dr, null, 2));
+			else console.log(dr.message);
+			if (!dr.ok) process.exitCode = 1;
+			return;
+		}
+		const cands = loadMemoryCandidates(slug.slug, home);
+		if (asJson) {
+			console.log(JSON.stringify(cands, null, 2));
+		} else if (cands.length === 0) {
+			console.log("(no staged memory candidates)");
+		} else {
+			for (const c of cands) {
+				console.log("[" + c.id + "] [" + c.category + "/" + c.kind + "] " + sanitizeMemoryLine(c.text, 90));
+			}
+		}
 		return;
 	}
 

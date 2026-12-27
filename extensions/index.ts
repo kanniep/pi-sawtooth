@@ -123,17 +123,22 @@ import {
 	canonicalMemoryKey,
 	computeMemoryStoreStamp,
 	detectSearchConflicts,
+	dismissMemoryCandidate,
+	extractFoldCandidates,
 	extractTouchedPathsFromToolCall,
 	factToLedgerEntry,
 	findMemoryById,
+	findStaleMemoriesForPaths,
 	formatMemoryDetail,
 	isMemoryStoreEnabled,
 	ledgerEntryToFact,
+	loadMemoryCandidates,
 	loadProjectAndGlobalMemories,
 	memoryFaultIn,
 	memoryStoreHome,
 	migrateLegacyProjectContinuity,
 	migrateSessionToMemory,
+	promoteMemoryCandidate,
 	readHandoffMemory,
 	recordMemoryUsage,
 	resolveProjectSlug,
@@ -143,9 +148,13 @@ import {
 	saveHandoffMemory,
 	saveHumanMemory,
 	saveMemory,
+	saveMilestoneMemory,
 	searchMemories,
+	stageMemoryCandidates,
 	strictAnchorHarvest,
+	struggleRecall,
 	verifyMemory,
+	type MemoryCategory,
 	type MemoryEntry,
 	type ProjectSlug,
 } from "./memory-store.ts";
@@ -506,6 +515,12 @@ const LedgerWriteItemSchema = Type.Object({
 	tags: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: "Optional topical search tags." })),
 	slot: Type.Optional(Type.String({ description: "Optional deterministic replacement slot key (e.g. 'cache-backend')." })),
 	scope: Type.Optional(Type.String({ description: "Optional conditional scope (e.g. 'prod', 'test'); distinct scopes never supersede." })),
+	category: Type.Optional(
+		Type.Union(
+			[Type.Literal("user"), Type.Literal("feedback"), Type.Literal("project"), Type.Literal("reference")],
+			{ description: "Durable memory category: user/feedback (standing rules, unanchored), project (code-anchored), reference (external pointers)." },
+		),
+	),
 });
 
 const CompactContextParams = Type.Object({
@@ -731,7 +746,12 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		mems: MemoryEntry[];
 		stamp: string;
 		shownIds: Set<string>;
+		staleNotedIds: Set<string>;
 		notesSent: number;
+		consecutiveToolErrors: number;
+		struggleNotesSent: number;
+		durableWritesThisSession: number;
+		repoEditsThisSession: number;
 	} | null = null;
 
 	/** Sub-10us mtime-gated live reload so mid-session writes & synced remote updates appear immediately. */
@@ -826,6 +846,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			if (keptEntries.length === 0 && blockedRules.length > 0) {
 				throw new Error(`SECRET_DETECTED: refused to persist secret material (${Array.from(new Set(blockedRules)).join(", ")})`);
 			}
+			memStore.durableWritesThisSession += savedCount;
 			refreshMemStoreIfChanged(true);
 			refreshLedgerFooterCache(ctx.cwd, projectDir);
 			if (savedCount > 0 || archived > 0) memorySyncStateCache = "dirty";
@@ -1747,6 +1768,19 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				}
 				if (ledgerAck) {
 					responseText += `\n${ledgerAck}`;
+				} else if (memStore && memStore.repoEditsThisSession > 0) {
+					const foldSummaries = enrichedInputs
+						.map((inp) => inp.summary ?? "")
+						.filter(Boolean)
+						.join("\n");
+					const touchedFiles = Array.from(foldedPrefixFiles).slice(0, 8);
+					const cands = extractFoldCandidates(foldSummaries, touchedFiles, ctx.cwd, memStore.mems);
+					if (cands.length > 0) {
+						const added = stageMemoryCandidates(memStore.slug.slug, cands);
+						if (added.length > 0) {
+							responseText += `\n[m] staged ${added.length} memory candidate(s) (0 durable facts saved in fold) — persist key rules/decisions via compact_context({ledger:[...]}) or /memory candidates`;
+						}
+					}
 				}
 				if (Array.isArray(params.recall) && params.recall.length === 2) {
 					const recalled = m.recallEntries(params.recall[0]!, params.recall[1]!, {
@@ -2209,6 +2243,30 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		livelockMonitor.recordWriteLikeAction(event.toolName, evAny.input, isFailedAction);
 		if (!evAny.parentToolCallId && event.toolName !== "compact_context") {
 			livelockMonitor.recordReadLikeOutput(event.toolName, resultRawText);
+			if (memStore) {
+				if (!isFailedAction && (event.toolName === "edit" || event.toolName === "write")) {
+					memStore.repoEditsThisSession++;
+				}
+				if (isFailedAction) {
+					memStore.consecutiveToolErrors++;
+					if (memStore.consecutiveToolErrors >= 2 && memStore.struggleNotesSent < 2) {
+						refreshMemStoreIfChanged();
+						const touched = extractTouchedPathsFromToolCall(event.toolName, evAny.input);
+						const sNotes = struggleRecall(memStore.mems, ctx.cwd, touched, resultRawText, memStore.shownIds, 2, { trackUsage: true });
+						if (sNotes.length > 0) {
+							memStore.struggleNotesSent += sNotes.length;
+							m.queueNote(sNotes.join("\n"));
+							emitMemoryUi(ctx, {
+								kind: "fault_in",
+								label: "⚡ struggle",
+								summary: `${sNotes.length} hint(s) after ${memStore.consecutiveToolErrors} errors`,
+							});
+						}
+					}
+				} else {
+					memStore.consecutiveToolErrors = 0;
+				}
+			}
 		}
 
 		// 2. HSA empty-result envelope + L3 lazy archive + L2 manifest + deferred checkpoint (flushed at agent_end/shutdown)
@@ -2280,6 +2338,13 @@ let lastAutoFrameTurn: number | undefined = undefined;
 							summary: `${paths.slice(0, 2).join(", ")} (0 hits)`,
 							verboseOnly: true,
 						});
+					}
+					// v6.2 MemHouse: surface a compact unchecked/re-verify cue when touching a file with a STALE memory (max 2/session)
+					if (memStore.staleNotedIds.size < 2) {
+						const staleHits = findStaleMemoriesForPaths(memStore.mems, ctx.cwd, paths, memStore.staleNotedIds, 1);
+						if (staleHits.length > 0) {
+							m.queueNote(staleHits[0]!.note);
+						}
 					}
 				}
 			}
@@ -2473,7 +2538,12 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					mems: loadProjectAndGlobalMemories(slug.slug, memHome),
 					stamp: computeMemoryStoreStamp(slug.slug, memHome),
 					shownIds: new Set(),
+					staleNotedIds: new Set(),
 					notesSent: 0,
+					consecutiveToolErrors: 0,
+					struggleNotesSent: 0,
+					durableWritesThisSession: 0,
+					repoEditsThisSession: 0,
 				};
 				const stamp = readMemorySyncStamp(memHome);
 				memorySyncStateCache = stamp ? (stamp.ok ? "ok" : "error") : undefined;
@@ -2552,6 +2622,35 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		if (recordStore) recordStore.flushIfDirty();
 		if (manager && manager.meta.turn >= 2) {
 			try { compileHandoffBaton(ctx, manager); } catch { /* shutdown must never throw */ }
+			if (memStore && memStore.repoEditsThisSession >= 2 && manager.meta.turn >= 4) {
+				try {
+					const active = manager.getActiveEntries(ctx.model);
+					let latestFold = "";
+					for (let i = active.length - 1; i >= 0; i--) {
+						if (isCondensedSummaryEntry(active[i]!)) {
+							latestFold = sanitizeHandoffState(entryTextPreview(active[i]!).text, 8, 160);
+							break;
+						}
+					}
+					const repo = collectRepoSnapshot(ctx.cwd);
+					const touchedFiles = Array.from(
+						new Set([...recentFilesWindow.flatMap((w) => w.files), ...foldedPrefixFiles]),
+					).slice(0, 6);
+					saveMilestoneMemory(
+						memStore.slug.slug,
+						memStore.slug.name,
+						{
+							sessionId: ctx.sessionManager.getSessionId() || "session",
+							title: `Milestone (${repo.branch ?? "session"}, ${manager.meta.turn}t, ${memStore.repoEditsThisSession} edits)`,
+							summary: latestFold || `Completed ${manager.meta.turn} turns with ${memStore.repoEditsThisSession} file edit(s).`,
+							files: touchedFiles,
+							branch: repo.branch ?? undefined,
+							gitHead: repo.head ?? undefined,
+						},
+						ctx.cwd,
+					);
+				} catch { /* shutdown must never throw */ }
+			}
 		}
 		if (memStore) {
 			try { triggerBackgroundMemorySync("push"); } catch { /* shutdown must never throw */ }
@@ -3130,6 +3229,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const tags: string[] = [];
 				let slot: string | undefined;
 				let memScope: string | undefined;
+				let category: MemoryCategory | undefined;
 				const textParts: string[] = [];
 				for (let i = 0; i < tokens.length; i++) {
 					const tok = tokens[i]!;
@@ -3138,11 +3238,15 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					else if ((tok === "--tags" || tok === "-t") && i + 1 < tokens.length) tags.push(...tokens[++i]!.split(","));
 					else if (tok === "--slot" && i + 1 < tokens.length) slot = tokens[++i]!;
 					else if (tok === "--scope" && i + 1 < tokens.length) memScope = tokens[++i]!;
+					else if ((tok === "--category" || tok === "-c") && i + 1 < tokens.length) {
+						const rawCat = tokens[++i]!.toLowerCase();
+						if (rawCat === "user" || rawCat === "feedback" || rawCat === "project" || rawCat === "reference") category = rawCat;
+					}
 					else textParts.push(tok);
 				}
 				const text = textParts.join(" ").trim();
 				if (!text) {
-					notify("Usage: /memory save [--global] [--file path#sym] [--tags a,b] [--slot k] [--scope s] <text>", "warning");
+					notify("Usage: /memory save [--global] [--category user|feedback|project|reference] [--file path#sym] [--tags a,b] [--slot k] [--scope s] <text>", "warning");
 					return;
 				}
 				const res = saveHumanMemory({
@@ -3151,6 +3255,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					tags,
 					slot,
 					scope: memScope,
+					category,
 					global: isGlobal,
 					cwd: ctx.cwd,
 					session: ctx.sessionManager.getSessionId() || undefined,
@@ -3230,6 +3335,43 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					triggerBackgroundMemorySync("push");
 				}
 				notify(res.message, res.ok ? "info" : "warning");
+				return;
+			}
+			if (/^candidates(?:\s|$)/i.test(trimmed)) {
+				if (!memStore) {
+					notify("Memory store is disabled.", "warning");
+					return;
+				}
+				const sub = trimmed.slice(10).trim();
+				if (/^promote\s+/i.test(sub)) {
+					const cid = sub.slice(7).trim();
+					const pr = promoteMemoryCandidate(memStore.slug.slug, cid, ctx.cwd);
+					if (pr.ok) {
+						refreshMemStoreIfChanged(true);
+						const { projectDir } = ensureRecordStore(ctx);
+						refreshLedgerFooterCache(ctx.cwd, projectDir);
+						memorySyncStateCache = "dirty";
+						triggerBackgroundMemorySync("push");
+					}
+					notify(pr.message, pr.ok ? "info" : "warning");
+					return;
+				}
+				if (/^dismiss\s+/i.test(sub)) {
+					const cid = sub.slice(7).trim();
+					const dr = dismissMemoryCandidate(memStore.slug.slug, cid);
+					notify(dr.message, dr.ok ? "info" : "warning");
+					return;
+				}
+				const cands = loadMemoryCandidates(memStore.slug.slug);
+				if (cands.length === 0) {
+					notify("No staged memory candidates (state/candidates.json is empty).");
+					return;
+				}
+				const lines = [
+					`Staged memory candidates (${cands.length}) — /memory candidates promote <id> | dismiss <id>:`,
+					...cands.slice(0, 12).map((c) => `  - [${c.id}] [${c.category}/${c.kind}] ${sanitizeMemoryLine(c.text, 84)}`),
+				];
+				notify(lines.join("\n"));
 				return;
 			}
 			if (/^prune(?:\s|$)/i.test(trimmed)) {
