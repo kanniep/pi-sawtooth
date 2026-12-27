@@ -19,11 +19,15 @@ import {
 	archiveMemoryById,
 	auditAndPruneMemories,
 	buildRecallBlock,
+	computeUtilityFactor,
+	detectSearchConflicts,
 	findMemoryById,
 	formatMemoryDetail,
 	loadMemoryUsage,
 	loadProjectAndGlobalMemories,
+	memoryFaultIn,
 	migrateLegacyStoreDir,
+	recordMemoryImpression,
 	recordMemoryUsage,
 	redactSecrets,
 	resolveProjectSlug,
@@ -32,6 +36,7 @@ import {
 	saveMemory,
 	scanForSecrets,
 	searchMemories,
+	stemAscii,
 	stripPrivateTags,
 	verifyMemory,
 } from "../extensions/memory-store.ts";
@@ -586,6 +591,284 @@ describe("v6.1 detail richness, anti-crowding fault-in, word-boundary BM25, orth
 
 			const optIn = auditAndPruneMemories(slug.slug, repo, { apply: true, unverifiedDays: 90, home });
 			assert.deepEqual(optIn.archivedIds, [oldUnverified.id]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v6.1 precision & anti-crowding (AMIE utility, MMR diversity, BM25F+stemming, slot/scope & conflict cue)", () => {
+	it("separates passive L1 impressions from explicit opens (AMIE) and suppresses crowded unopened notes with a 0.55x floor", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const pInfo = computeFileProvenance(repo, "cache.ts#cacheKey");
+			const prov = `${pInfo.path}#${pInfo.symbol}@${pInfo.sha256_12}:${pInfo.size}`;
+			const now = Date.now();
+
+			const crowded = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: keep cache keys normalized",
+					tags: ["sawtooth"],
+					created: now,
+					createdRaw: new Date(now).toISOString(),
+					prov: [prov],
+					body: "choice: normalize cache keys\nwhy: consistent lookups\n",
+				},
+				slug.slug,
+				{ home },
+			);
+			const novel = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: bound TTL jitter on hot shards",
+					tags: ["sawtooth"],
+					created: now - 1000,
+					createdRaw: new Date(now - 1000).toISOString(),
+					prov: [prov],
+					body: "choice: add 10% jitter\nwhy: prevents thundering herd expiry\n",
+				},
+				slug.slug,
+				{ home },
+			);
+
+			// Passive fault-in increments shown, NEVER opened/hits
+			const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+			const first = memoryFaultIn(mems, repo, ["cache.ts"], new Set(), 1, { home, trackUsage: true });
+			assert.equal(first.length, 1);
+			assert.ok(first[0]!.includes(crowded.id), first[0]);
+			const u1 = loadMemoryUsage(home)[crowded.id]!;
+			assert.equal(u1.shown, 1);
+			assert.equal(u1.hits, 0);
+
+			// Simulate 5 more ignored impressions -> AMIE utility drops below 1.0 (floored >= 0.55), novel wins!
+			for (let i = 0; i < 5; i++) recordMemoryImpression([crowded.id], home);
+			const factorSuppressed = computeUtilityFactor(loadMemoryUsage(home)[crowded.id]);
+			assert.ok(factorSuppressed < 0.85 && factorSuppressed >= 0.55, `got ${factorSuppressed}`);
+
+			const second = memoryFaultIn(mems, repo, ["cache.ts"], new Set(), 1, { home, trackUsage: false });
+			assert.equal(second.length, 1);
+			assert.ok(second[0]!.includes(novel.id), `expected novel fact to beat crowded unopened fact, got: ${second[0]}`);
+
+			// Opening the fact once restores + boosts utility immediately
+			recordMemoryUsage([crowded.id], home);
+			const factorOpened = computeUtilityFactor(loadMemoryUsage(home)[crowded.id]);
+			assert.ok(factorOpened > 1.2, `expected opened boost > 1.2, got ${factorOpened}`);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("applies Token-Jaccard MMR diversity in memoryFaultIn and searchMemories to avoid near-duplicate crowding", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const pInfo = computeFileProvenance(repo, "cache.ts");
+			const now = Date.now();
+
+			const dup1 = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: serialize cache prefix keys lowercase",
+					tags: ["sawtooth"],
+					created: now,
+					createdRaw: new Date(now).toISOString(),
+					prov: [pInfo.prov],
+					body: "choice: serialize cache prefix keys lowercase\nwhy: avoid duplicate key casing misses\n",
+				},
+				slug.slug,
+				{ home },
+			);
+			const dup2 = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: keep cache prefix keys strictly lowercase",
+					tags: ["sawtooth"],
+					created: now - 100,
+					createdRaw: new Date(now - 100).toISOString(),
+					prov: [pInfo.prov],
+					body: "choice: keep cache prefix keys strictly lowercase\nwhy: avoid duplicate key casing misses\n",
+				},
+				slug.slug,
+				{ home },
+			);
+			const distinct = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: enforce memory ceiling eviction watermark",
+					tags: ["sawtooth"],
+					created: now - 5000,
+					createdRaw: new Date(now - 5000).toISOString(),
+					prov: [pInfo.prov],
+					body: "choice: evict at 80% heap watermark\nwhy: prevents OOM kills under burst traffic\n",
+				},
+				slug.slug,
+				{ home },
+			);
+
+			const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+			const notes = memoryFaultIn(mems, repo, ["cache.ts"], new Set(), 2, { home });
+			assert.equal(notes.length, 2);
+			assert.ok(notes[0]!.includes(dup1.id), notes[0]);
+			assert.ok(notes[1]!.includes(distinct.id), `expected MMR to select distinct fact instead of near-duplicate ${dup2.id}, got: ${notes[1]}`);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("supports BM25F field saturation, ASCII suffix stemming, and snake_case + camelCase identifier splitting", () => {
+		assert.equal(stemAscii("retries"), stemAscii("retry"));
+		assert.equal(stemAscii("caching"), stemAscii("cache"));
+		assert.equal(stemAscii("cached"), stemAscii("cache"));
+		assert.equal(stemAscii("tokens"), stemAscii("token"));
+		assert.equal(stemAscii("go"), "go");
+		assert.equal(stemAscii("redis"), "redis");
+
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const target = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "Retry backoff and rateLimit policy",
+					tags: ["sawtooth", "caching", "retry"],
+					created: Date.now(),
+					createdRaw: new Date().toISOString(),
+					body: "Configure rate_limit_budget with exponential retry backoff for cache misses.\n",
+				},
+				slug.slug,
+				{ home },
+			);
+			const stuffed = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "Unrelated verbose dump",
+					tags: ["sawtooth"],
+					created: Date.now() - 100,
+					createdRaw: new Date(Date.now() - 100).toISOString(),
+					body: Array(25).fill("cache").join(" ") + " algorithm catalog noise.\n",
+				},
+				slug.slug,
+				{ home },
+			);
+
+			const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+			// Morphological inflection ("retries" -> "retry") + snake_case ("rate_limit" -> "rateLimit")
+			const h1 = searchMemories(mems, repo, "retries rate_limit", 5, { home });
+			assert.equal(h1.length, 1);
+			assert.equal(h1[0]!.mem.id, target.id);
+
+			// BM25F saturation: crisp tagged+titled doc beats body-stuffed doc on "cached"
+			const h2 = searchMemories(mems, repo, "cached", 5, { home });
+			assert.equal(h2.length, 2);
+			assert.equal(h2[0]!.mem.id, target.id, `expected BM25F tagged+titled match to beat body-stuffed ${stuffed.id}`);
+
+			// Zero false substring matches
+			assert.equal(searchMemories(mems, repo, "go", 5, { home }).length, 0);
+			assert.equal(searchMemories(mems, repo, "log", 5, { home }).length, 0);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("enforces deterministic slot supersession, conditional scope isolation, and multi-fact conflict-check cues", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const pInfo = computeFileProvenance(repo, "cache.ts#cacheKey");
+			const prov = `${pInfo.path}#${pInfo.symbol}@${pInfo.sha256_12}:${pInfo.size}`;
+
+			// 1) Completely rephrased titles sharing slot="cache-backend" -> deterministic supersession
+			const v1 = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: adopt Redis cluster",
+					tags: ["sawtooth"],
+					slot: "cache-backend",
+					created: Date.now() - 2000,
+					createdRaw: new Date(Date.now() - 2000).toISOString(),
+					body: "choice: Redis cluster\nwhy: legacy default\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			const v2 = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: migrate storage to Valkey",
+					tags: ["sawtooth"],
+					slot: "cache-backend",
+					created: Date.now() - 1000,
+					createdRaw: new Date(Date.now() - 1000).toISOString(),
+					body: "choice: Valkey\nwhy: Apache-2.0 license\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			assert.ok(v2.archived.includes(v1.id), `expected slot supersession of ${v1.id}`);
+
+			// 2) Same slot + DIFFERENT scopes ("prod" vs "test") -> both survive + scope badge shown at L1
+			const prodTimeout = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: cache timeout 30s",
+					tags: ["sawtooth"],
+					slot: "cache-timeout",
+					scope: "prod",
+					prov: [prov],
+					created: Date.now() - 500,
+					createdRaw: new Date(Date.now() - 500).toISOString(),
+					body: "choice: 30s timeout\nwhy: hide brief network blips\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			const testTimeout = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: cache timeout 200ms",
+					tags: ["sawtooth"],
+					slot: "cache-timeout",
+					scope: "test",
+					prov: [prov],
+					created: Date.now() - 400,
+					createdRaw: new Date(Date.now() - 400).toISOString(),
+					body: "choice: 200ms timeout\nwhy: fast CI feedback\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			assert.equal(testTimeout.archived.length, 0, "distinct scopes must never supersede each other");
+
+			const active = loadProjectAndGlobalMemories(slug.slug, home, false);
+			assert.equal(active.length, 3);
+			assert.ok(active.some((m) => m.id === v2.id && m.supersedes === v1.id));
+			assert.ok(active.some((m) => m.id === prodTimeout.id && m.scope === "prod"));
+			assert.ok(active.some((m) => m.id === testTimeout.id && m.scope === "test"));
+
+			// L1 fault-in surfaces scope badges
+			const l1 = memoryFaultIn(active, repo, ["cache.ts"], new Set(), 2, { home, diversityPenalty: 0 });
+			assert.ok(l1.some((n) => n.includes("[mem scope:prod]")), l1.join("\n"));
+			assert.ok(l1.some((n) => n.includes("[mem scope:test]")), l1.join("\n"));
+
+			// Multi-fact conflict cue on searchMemories sharing cache.ts#cacheKey
+			const hits = searchMemories(active, repo, "cache timeout", 5, { home, diversityPenalty: 0 });
+			const conflicts = detectSearchConflicts(hits);
+			assert.equal(conflicts.length, 1);
+			assert.equal(conflicts[0]!.anchor, "cache.ts#cacheKey");
+			assert.equal(conflicts[0]!.ids.length, 2);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

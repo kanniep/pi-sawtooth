@@ -31,6 +31,7 @@ import {
 	archiveMemoryById,
 	auditAndPruneMemories,
 	buildRecallBlock,
+	detectSearchConflicts,
 	findMemoryById,
 	formatMemoryDetail,
 	loadProjectAndGlobalMemories,
@@ -221,6 +222,10 @@ function main(): void {
 		} else if (hits.length === 0) {
 			console.log("(no matches)");
 		} else {
+			const conflicts = detectSearchConflicts(hits);
+			if (conflicts.length > 0) {
+				console.log("[conflict-check: " + conflicts.map((c) => c.anchor + " (" + c.ids.join(", ") + ")").join("; ") + "]");
+			}
 			for (const h of hits) {
 				console.log("[" + h.mem.id + " | " + h.mem.type + " | " + h.status + " | score=" + h.score.toFixed(2) + "] " + h.mem.title);
 			}
@@ -265,6 +270,8 @@ function main(): void {
 			title: getFlag(flags, "--title", "-T"),
 			files,
 			tags,
+			slot: getFlag(flags, "--slot"),
+			scope: getFlag(flags, "--scope"),
 			global: hasFlag(flags, "--global", "-g"),
 			cwd,
 			home,

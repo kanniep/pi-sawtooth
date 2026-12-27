@@ -20,9 +20,11 @@ import {
 	auditAndPruneMemories,
 	buildRecallBlock,
 	computeMemoryStoreStamp,
+	detectSearchConflicts,
 	loadProjectAndGlobalMemories,
 	memoryFaultIn,
 	readHandoffMemory,
+	recordMemoryImpression,
 	resolveProjectSlug,
 	saveHandoffMemory,
 	saveMemory,
@@ -149,6 +151,157 @@ try {
 
 	const pruneReport = auditAndPruneMemories(slug.slug, ws, { apply: false, home: memHome });
 
+	// v6.1 deterministic retrieval precision & anti-crowding probe ($0 API spend)
+	const precHome = join(root, "prec-memory");
+	const precSlug = resolveProjectSlug(ws, precHome)!;
+	const f5Buf = readFileSync(join(ws, "f5.ts"));
+	const f5Hash = createHash("sha256").update(f5Buf).digest("hex").slice(0, 12);
+	const pProv = `f5.ts@${f5Hash}:${f5Buf.length}`;
+	const pSymProv = `f5.ts#F5@${f5Hash}:${f5Buf.length}`;
+	const nowPrec = Date.now();
+	const mMorph = saveMemory(
+		{
+			id: "",
+			type: "fact",
+			title: "Retry backoff and rateLimit caching policy",
+			tags: ["sawtooth", "retry", "cache"],
+			created: nowPrec,
+			createdRaw: new Date(nowPrec).toISOString(),
+			body: "Tune rate_limit_budget for retry backoff; ignore catalog algorithm noise.\n",
+		},
+		precSlug.slug,
+		{ home: precHome },
+	);
+	const mCrowded = saveMemory(
+		{
+			id: "",
+			type: "fact",
+			title: "DECISION: keep shard prefix normalized lowercase",
+			tags: ["sawtooth"],
+			prov: [pProv],
+			created: nowPrec,
+			createdRaw: new Date(nowPrec).toISOString(),
+			body: "choice: normalize shard prefix lowercase\nwhy: consistent keys\n",
+		},
+		precSlug.slug,
+		{ home: precHome },
+	);
+	const mNearDup = saveMemory(
+		{
+			id: "",
+			type: "fact",
+			title: "DECISION: keep shard prefix strictly lowercase",
+			tags: ["sawtooth"],
+			prov: [pProv],
+			created: nowPrec - 50,
+			createdRaw: new Date(nowPrec - 50).toISOString(),
+			body: "choice: keep shard prefix strictly lowercase\nwhy: consistent keys\n",
+		},
+		precSlug.slug,
+		{ home: precHome },
+	);
+	const mDistinct = saveMemory(
+		{
+			id: "",
+			type: "fact",
+			title: "DECISION: cap eviction watermark at 80%",
+			tags: ["sawtooth"],
+			prov: [pProv],
+			created: nowPrec - 5000,
+			createdRaw: new Date(nowPrec - 5000).toISOString(),
+			body: "choice: 80% eviction watermark\nwhy: avoid OOM under burst load\n",
+		},
+		precSlug.slug,
+		{ home: precHome },
+	);
+	const mSlotOld = saveMemory(
+		{
+			id: "",
+			type: "fact",
+			title: "DECISION: use Redis for sessions",
+			tags: ["sawtooth"],
+			slot: "session-store",
+			scope: "prod",
+			created: nowPrec - 200,
+			createdRaw: new Date(nowPrec - 200).toISOString(),
+			body: "choice: Redis\nwhy: initial\n",
+		},
+		precSlug.slug,
+		{ home: precHome, archiveSuperseded: true },
+	);
+	const mSlotNew = saveMemory(
+		{
+			id: "",
+			type: "fact",
+			title: "DECISION: migrate sessions to Valkey",
+			tags: ["sawtooth"],
+			slot: "session-store",
+			scope: "prod",
+			created: nowPrec - 100,
+			createdRaw: new Date(nowPrec - 100).toISOString(),
+			body: "choice: Valkey\nwhy: open license\n",
+		},
+		precSlug.slug,
+		{ home: precHome, archiveSuperseded: true },
+	);
+	const mScopeTest = saveMemory(
+		{
+			id: "",
+			type: "fact",
+			title: "DECISION: use memory map for test sessions",
+			tags: ["sawtooth"],
+			slot: "session-store",
+			scope: "test",
+			created: nowPrec - 90,
+			createdRaw: new Date(nowPrec - 90).toISOString(),
+			body: "choice: in-memory map\nwhy: fast tests\n",
+		},
+		precSlug.slug,
+		{ home: precHome, archiveSuperseded: true },
+	);
+	const precMems = loadProjectAndGlobalMemories(precSlug.slug, precHome, false);
+	const morphQueries = ["retries", "cached", "rate_limit", "rateLimit"];
+	const morphHits = morphQueries.filter((q) => searchMemories(precMems, ws, q, 3, { home: precHome })[0]?.mem.id === mMorph.id).length;
+	const falseSubstringHits =
+		searchMemories(precMems, ws, "go", 5, { home: precHome }).length +
+		searchMemories(precMems, ws, "log", 5, { home: precHome }).length;
+	const mmrNotes = memoryFaultIn(precMems, ws, ["f5.ts"], new Set(), 2, { home: precHome });
+	const mmrPickedDistinct = mmrNotes.some((n) => n.includes(mDistinct.id)) && !mmrNotes.some((n) => n.includes(mNearDup.id));
+	for (let i = 0; i < 6; i++) recordMemoryImpression([mCrowded.id, mNearDup.id], precHome);
+	const afterCrowd = memoryFaultIn(precMems, ws, ["f5.ts"], new Set(), 1, { home: precHome });
+	const amieSuppressed = afterCrowd[0]?.includes(mDistinct.id) ?? false;
+	saveMemory(
+		{
+			id: "",
+			type: "fact",
+			title: "Note A on F5 symbol",
+			tags: ["sawtooth"],
+			prov: [pSymProv],
+			created: nowPrec - 30,
+			createdRaw: new Date(nowPrec - 30).toISOString(),
+			body: "F5 concurrency rule alpha.\n",
+		},
+		precSlug.slug,
+		{ home: precHome },
+	);
+	saveMemory(
+		{
+			id: "",
+			type: "fact",
+			title: "Note B on F5 symbol",
+			tags: ["sawtooth"],
+			prov: [pSymProv],
+			created: nowPrec - 20,
+			createdRaw: new Date(nowPrec - 20).toISOString(),
+			body: "F5 concurrency rule beta.\n",
+		},
+		precSlug.slug,
+		{ home: precHome },
+	);
+	const precMemsWithConflict = loadProjectAndGlobalMemories(precSlug.slug, precHome, false);
+	const conflictHits = searchMemories(precMemsWithConflict, ws, "F5 concurrency", 5, { home: precHome, diversityPenalty: 0 });
+	const conflictsDetected = detectSearchConflicts(conflictHits).length > 0;
+
 	const result = {
 		fixture: { memories: N_MEMS, staleAfterMutation: N_STALE, slug: slug.slug, verifiedCurrent: verified / 10 },
 		startupPromptDeltaVsV53: {
@@ -186,6 +339,15 @@ try {
 			handoffReadFreshnessUsPerCall: handoffReadUs,
 			pruneDetectedStaleFacts: pruneReport.staleFacts,
 			secretScanUsPerCall: secretScanUs,
+		},
+		v61Precision: {
+			morphologicalAndIdentifierRecallPct: Number(((morphHits / morphQueries.length) * 100).toFixed(1)),
+			falseSubstringNoiseHits: falseSubstringHits,
+			amieCrowdingSuppressed: amieSuppressed,
+			mmrDiversityPickedComplementary: mmrPickedDistinct,
+			slotSupersessionDeterministic: mSlotNew.archived.includes(mSlotOld.id),
+			scopeIsolationPreserved: precMems.some((m) => m.id === mSlotNew.id) && precMems.some((m) => m.id === mScopeTest.id),
+			conflictCueDetected: conflictsDetected,
 		},
 		latency: {
 			inProcessLoadAndVerify10CallsMs: Number(inProcess10CallsMs),

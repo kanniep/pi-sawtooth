@@ -70,8 +70,12 @@ export interface LedgerEntry {
 	revisitOnlyIf?: string;
 	/** Optional richer L2 narrative/commands/gotchas (stored in memory body, <=1200 chars). */
 	details?: string;
-	/** Optional topical tags merged into memory frontmatter for IDF-BM25 retrieval. */
+	/** Optional topical tags merged into memory frontmatter for BM25F retrieval. */
 	tags?: string[];
+	/** Optional deterministic replacement slot key (e.g. "cache-backend"); same slot+scope supersedes cleanly. */
+	slot?: string;
+	/** Optional conditional scope (e.g. "prod", "test", "linux"); distinct scopes never supersede each other. */
+	scope?: string;
 }
 
 export interface LedgerEntryInput {
@@ -88,6 +92,8 @@ export interface LedgerEntryInput {
 	revisitOnlyIf?: string;
 	details?: string;
 	tags?: string[];
+	slot?: string;
+	scope?: string;
 	sourceText?: string;
 	sourceId?: number;
 }
@@ -155,6 +161,8 @@ export function parseLedger(markdown: string): LedgerEntry[] {
 			case "tried": cur.tried = val.trim(); break;
 			case "failed_because": cur.failedBecause = val.trim(); break;
 			case "revisit_only_if": cur.revisitOnlyIf = val.trim(); break;
+			case "slot": cur.slot = val.trim() || undefined; break;
+			case "scope": cur.scope = val.trim() || undefined; break;
 			default: break;
 		}
 	}
@@ -180,6 +188,8 @@ export function entryToBlock(e: LedgerEntry): string {
 			if (e.revisitOnlyIf) L.push(`revisit_only_if: ${e.revisitOnlyIf}`);
 		}
 	}
+	if (e.slot) L.push(`slot: ${e.slot}`);
+	if (e.scope) L.push(`scope: ${e.scope}`);
 	return L.join("\n");
 }
 
@@ -275,6 +285,8 @@ export function validateAndNormalizeLedgerEntries(cwd: string, inputs: LedgerEnt
 			tags: Array.isArray(input.tags)
 				? Array.from(new Set(input.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean))).slice(0, 8)
 				: undefined,
+			slot: input.slot != null && input.slot.trim() ? normWs(input.slot).toLowerCase().slice(0, 80) : undefined,
+			scope: input.scope != null && input.scope.trim() ? normWs(input.scope).toLowerCase().slice(0, 80) : undefined,
 		};
 		const id = input.id ?? genId(input.kind, dedupKey(provisional));
 		const src = input.src ?? (input.sourceId != null ? `#${input.sourceId}` : "manual");

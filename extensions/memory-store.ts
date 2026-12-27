@@ -287,6 +287,10 @@ export interface MemoryEntry {
 	prov?: string[];
 	/** Archived predecessor memory ID when this entry superseded an older one. */
 	supersedes?: string;
+	/** Optional deterministic replacement slot key (MemStrata; same slot+scope supersedes cleanly). */
+	slot?: string;
+	/** Optional conditional scope (MemConflict; e.g. "prod", "test", "linux" — distinct scopes never supersede). */
+	scope?: string;
 	body: string;
 	path?: string;
 	slugDir?: string;
@@ -315,6 +319,8 @@ export function serializeMemory(mem: MemoryEntry): string {
 	if (mem.branch) lines.push("branch: " + yamlStr(mem.branch));
 	if (mem.gitHead) lines.push("git_head: " + yamlStr(mem.gitHead));
 	if (mem.supersedes) lines.push("supersedes: " + yamlStr(mem.supersedes));
+	if (mem.slot) lines.push("slot: " + yamlStr(mem.slot));
+	if (mem.scope) lines.push("scope: " + yamlStr(mem.scope));
 	if (mem.prov && mem.prov.length > 0) {
 		lines.push("prov: [" + mem.prov.map(yamlStr).join(", ") + "]");
 	}
@@ -431,6 +437,8 @@ export function parseMemory(text: string, fallbackCreated: number): MemoryEntry 
 		branch: map.has("branch") ? unquoteYaml(map.get("branch")!) : undefined,
 		gitHead: map.has("git_head") ? unquoteYaml(map.get("git_head")!) : undefined,
 		supersedes: map.has("supersedes") ? unquoteYaml(map.get("supersedes")!) : undefined,
+		slot: map.has("slot") ? unquoteYaml(map.get("slot")!).trim().toLowerCase() || undefined : undefined,
+		scope: map.has("scope") ? unquoteYaml(map.get("scope")!).trim().toLowerCase() || undefined : undefined,
 		prov: prov && prov.length > 0 ? prov : undefined,
 		body,
 	};
@@ -486,6 +494,10 @@ function decisionSymbolAnchorKey(mem: MemoryEntry): string | null {
 	return (mem.branch ?? "") + "|" + anchors.join("|");
 }
 
+function normSlotVal(s?: string): string {
+	return (s ?? "").trim().toLowerCase();
+}
+
 export function sameSlot(a: MemoryEntry, b: MemoryEntry): boolean {
 	if (a.type !== b.type) return false;
 	const aHandoff = a.type === "session" && a.tags.includes("handoff");
@@ -493,7 +505,18 @@ export function sameSlot(a: MemoryEntry, b: MemoryEntry): boolean {
 	if (aHandoff && bHandoff) {
 		return (a.branch ?? "") === (b.branch ?? "");
 	}
-	if (normTitle(a.title) === normTitle(b.title) && (a.branch ?? "") === (b.branch ?? "")) {
+	// Conditional scope isolation (MemConflict): distinct explicit scopes never supersede each other.
+	const aScope = normSlotVal(a.scope);
+	const bScope = normSlotVal(b.scope);
+	if (aScope !== bScope) return false;
+	if ((a.branch ?? "") !== (b.branch ?? "")) return false;
+
+	// Deterministic explicit slot supersession (MemStrata): exact slot+scope+branch match always supersedes.
+	const aSlot = normSlotVal(a.slot);
+	const bSlot = normSlotVal(b.slot);
+	if (aSlot && bSlot && aSlot === bSlot) return true;
+
+	if (normTitle(a.title) === normTitle(b.title)) {
 		return true;
 	}
 	const aKey = decisionSymbolAnchorKey(a);
@@ -503,12 +526,13 @@ export function sameSlot(a: MemoryEntry, b: MemoryEntry): boolean {
 	return false;
 }
 
-/** O(N) slot collapse using hash buckets (handoff, title+branch, and symbol-anchored decision buckets). */
+/** O(N) slot collapse using hash buckets (handoff, explicit slot+scope, title+branch+scope, and symbol-anchored decision buckets). */
 export function collapseSuperseded(mems: MemoryEntry[]): MemoryEntry[] {
 	if (mems.length <= 1) return [...mems];
 	const sorted = [...mems].sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : -1));
 	const kept: MemoryEntry[] = [];
 	const seenHandoff = new Set<string>();
+	const seenExplicitSlot = new Set<string>();
 	const seenTitle = new Set<string>();
 	const decisionBySym = new Map<string, MemoryEntry[]>();
 
@@ -520,17 +544,25 @@ export function collapseSuperseded(mems: MemoryEntry[]): MemoryEntry[] {
 			kept.push(m);
 			continue;
 		}
-		const titleKey = m.type + "|" + branch + "|" + normTitle(m.title);
+		const scope = normSlotVal(m.scope);
+		const slot = normSlotVal(m.slot);
+		if (slot) {
+			const slotKey = m.type + "|" + branch + "|" + scope + "|" + slot;
+			if (seenExplicitSlot.has(slotKey)) continue;
+			seenExplicitSlot.add(slotKey);
+		}
+		const titleKey = m.type + "|" + branch + "|" + scope + "|" + normTitle(m.title);
 		if (seenTitle.has(titleKey)) continue;
 
 		const symKey = decisionSymbolAnchorKey(m);
 		if (symKey !== null) {
-			const bucket = decisionBySym.get(symKey);
+			const scopedSymKey = scope + "|" + symKey;
+			const bucket = decisionBySym.get(scopedSymKey);
 			if (bucket && bucket.some((k) => hasDecisionSubjectOverlap(k.title, m.title))) {
 				continue;
 			}
 			if (bucket) bucket.push(m);
-			else decisionBySym.set(symKey, [m]);
+			else decisionBySym.set(scopedSymKey, [m]);
 		}
 
 		seenTitle.add(titleKey);
@@ -678,9 +710,21 @@ export function computeMemoryStoreStamp(slug: string, home = memoryStoreHome()):
 	return stamp;
 }
 
-// ---- Local Usage / Utility Tracking (gitignored state/usage.json) ---- //
+// ---- Local Usage / Utility Tracking (AMIE shown-vs-opened + bounded crowding suppression) ---- //
 
-type UsageMap = Record<string, { hits: number; lastUsed: number }>;
+export interface MemoryUsageEntry {
+	/** Explicit recall/open count (backward-compatible primary utility counter). */
+	hits: number;
+	lastUsed: number;
+	/** L1 impression count (fault-in surfaced without necessarily being opened). */
+	shown?: number;
+	/** Explicit open/search count (read_ref("mem:<id>") or searchMemories hit). */
+	opened?: number;
+	lastShown?: number;
+	lastOpened?: number;
+}
+
+type UsageMap = Record<string, MemoryUsageEntry>;
 const usageCache = new Map<string, { mtimeMs: number; map: UsageMap }>();
 
 export function loadMemoryUsage(home = memoryStoreHome()): UsageMap {
@@ -700,20 +744,16 @@ export function loadMemoryUsage(home = memoryStoreHome()): UsageMap {
 	return {};
 }
 
-export function recordMemoryUsage(ids: readonly string[], home = memoryStoreHome()): void {
-	if (ids.length === 0) return;
+function persistUsageMap(home: string, map: UsageMap): void {
 	const stateDir = join(home, "state");
 	const p = join(stateDir, "usage.json");
-	const map = { ...loadMemoryUsage(home) };
-	const now = Date.now();
-	for (const id of ids) {
-		if (!id) continue;
-		const cur = map[id] ?? { hits: 0, lastUsed: 0 };
-		map[id] = { hits: cur.hits + 1, lastUsed: now };
-	}
 	const keys = Object.keys(map);
 	if (keys.length > 500) {
-		keys.sort((a, b) => (map[b]?.lastUsed ?? 0) - (map[a]?.lastUsed ?? 0));
+		keys.sort(
+			(a, b) =>
+				Math.max(map[b]?.lastUsed ?? 0, map[b]?.lastShown ?? 0) -
+				Math.max(map[a]?.lastUsed ?? 0, map[a]?.lastShown ?? 0),
+		);
 		for (const k of keys.slice(500)) delete map[k];
 	}
 	try {
@@ -723,6 +763,64 @@ export function recordMemoryUsage(ids: readonly string[], home = memoryStoreHome
 	} catch {
 		// best effort
 	}
+}
+
+/** Record explicit recall/open utility (read_ref("mem:<id>") or searchMemories). */
+export function recordMemoryUsage(ids: readonly string[], home = memoryStoreHome()): void {
+	if (ids.length === 0) return;
+	const map = { ...loadMemoryUsage(home) };
+	const now = Date.now();
+	for (const id of ids) {
+		if (!id) continue;
+		const cur = map[id] ?? { hits: 0, lastUsed: 0 };
+		const opened = (cur.opened ?? cur.hits ?? 0) + 1;
+		map[id] = {
+			...cur,
+			hits: cur.hits + 1,
+			opened,
+			lastUsed: now,
+			lastOpened: now,
+		};
+	}
+	persistUsageMap(home, map);
+}
+
+/** Record passive L1 fault-in impression without inflating explicit open utility (AMIE anti-crowding). */
+export function recordMemoryImpression(ids: readonly string[], home = memoryStoreHome()): void {
+	if (ids.length === 0) return;
+	const map = { ...loadMemoryUsage(home) };
+	const now = Date.now();
+	for (const id of ids) {
+		if (!id) continue;
+		const cur = map[id] ?? { hits: 0, lastUsed: 0 };
+		map[id] = {
+			...cur,
+			shown: (cur.shown ?? 0) + 1,
+			lastShown: now,
+		};
+	}
+	persistUsageMap(home, map);
+}
+
+/**
+ * AMIE-inspired utility multiplier:
+ *  - Rewards explicitly opened/recalled facts: 1 + 0.35 * ln(1 + opened)
+ *  - Applies bounded suppression (floor 0.55x) to repeatedly surfaced L1 facts that are never opened,
+ *    preventing rich-get-richer crowding while never deleting any memory.
+ */
+export function computeUtilityFactor(entry?: MemoryUsageEntry): number {
+	if (!entry) return 1.0;
+	const opened = entry.opened ?? entry.hits ?? 0;
+	const shown = entry.shown ?? 0;
+	const boost = 1.0 + 0.35 * Math.log1p(Math.max(0, opened));
+	const unusedExcess =
+		opened === 0
+			? Math.max(0, shown - 3)
+			: shown >= 6 && opened / shown < 0.1
+				? Math.max(0, shown - opened * 8 - 2)
+				: 0;
+	const suppression = unusedExcess > 0 ? Math.max(0.55, 1.0 / (1.0 + 0.25 * Math.log1p(unusedExcess))) : 1.0;
+	return boost * suppression;
 }
 
 // ---- Provenance Verification & OWASP ASI06 Sanitization ---- //
@@ -964,6 +1062,8 @@ export interface SaveHumanMemoryInput {
 	title?: string;
 	files?: string[];
 	tags?: string[];
+	slot?: string;
+	scope?: string;
 	global?: boolean;
 	cwd: string;
 	home?: string;
@@ -1007,6 +1107,8 @@ export function saveHumanMemory(input: SaveHumanMemoryInput): SaveMemoryResult &
 			source: "pi-sawtooth",
 			session: input.session,
 			branch: input.global ? undefined : input.branch,
+			slot: input.slot?.trim().toLowerCase() || undefined,
+			scope: input.scope?.trim().toLowerCase() || undefined,
 			prov: prov.length > 0 ? prov : undefined,
 			body: bodyLines.join("\n") + "\n",
 		},
@@ -1026,6 +1128,8 @@ export function formatMemoryDetail(mem: MemoryEntry, cwd: string): string {
 		"tags: [" + mem.tags.join(", ") + "]",
 	];
 	if (mem.branch) lines.push("branch: " + mem.branch);
+	if (mem.slot) lines.push("slot: " + mem.slot);
+	if (mem.scope) lines.push("scope: " + mem.scope);
 	if (mem.session) lines.push("session: " + mem.session);
 	if (mem.supersedes) lines.push("supersedes: " + mem.supersedes);
 	if (mem.prov && mem.prov.length > 0) lines.push("prov: " + mem.prov.join("; "));
@@ -1594,6 +1698,8 @@ export function ledgerEntryToFact(entry: LedgerEntry, meta: MemorySessionMeta): 
 		session: meta.session,
 		transcript: meta.transcript,
 		branch: meta.branch,
+		slot: entry.slot,
+		scope: entry.scope,
 		prov,
 		body: bodyLines.join("\n") + "\n",
 	};
@@ -1648,6 +1754,8 @@ export function factToLedgerEntry(mem: MemoryEntry): LedgerEntry | null {
 		failedBecause: fields.get("failed_because"),
 		revisitOnlyIf: fields.get("revisit_only_if"),
 		details: detailsPart || undefined,
+		slot: mem.slot,
+		scope: mem.scope,
 	};
 }
 
@@ -1687,10 +1795,12 @@ export function strictAnchorHarvest(summary: string): LedgerEntryInput[] {
 			if (idx > 0) fields.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
 		}
 		const files = (fields.get("files") ?? "").split(",").map((f) => f.trim()).filter(Boolean).slice(0, 4);
+		const slot = (fields.get("slot") ?? "").trim().toLowerCase().slice(0, 80) || undefined;
+		const scope = (fields.get("scope") ?? "").trim().toLowerCase().slice(0, 80) || undefined;
 		if (kind === "DECISION") {
 			const why = (fields.get("why") ?? "").trim();
 			if (!why) continue;
-			out.push({ kind, choice: head.slice(0, 200), why: why.slice(0, 200), files });
+			out.push({ kind, choice: head.slice(0, 200), why: why.slice(0, 200), files, slot, scope });
 		} else {
 			const failedBecause = (fields.get("failed_because") ?? fields.get("failedBecause") ?? "").trim();
 			if (!failedBecause) continue;
@@ -1700,13 +1810,15 @@ export function strictAnchorHarvest(summary: string): LedgerEntryInput[] {
 				failedBecause: failedBecause.slice(0, 200),
 				revisitOnlyIf: (fields.get("revisit_only_if") ?? "").trim().slice(0, 140) || undefined,
 				files,
+				slot,
+				scope,
 			});
 		}
 	}
 	return out;
 }
 
-// ---- IDF-Weighted BM25 + CJK + Path/Symbol + Utility Search (100% STALE suppression) ---- //
+// ---- BM25F + Suffix Stemming + Code-Identifier Splitting + MMR Diversity Search (100% STALE suppression) ---- //
 
 export interface MemorySearchHit {
 	mem: MemoryEntry;
@@ -1714,63 +1826,223 @@ export interface MemorySearchHit {
 	status: MemoryVerifyStatus;
 }
 
-function tokenizeSearchTerms(query: string): string[] {
-	const rawTerms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
-	const out: string[] = [];
-	for (const term of rawTerms) {
-		const cleaned = term.replace(/^[.,;:!?()[\]{}"'`]+|[.,;:!?()[\]{}"'`]+$/g, "");
-		if (!cleaned) continue;
-		const hasNonAscii = /[^\x00-\x7f]/.test(cleaned);
-		if (hasNonAscii || cleaned.length >= 2) out.push(cleaned);
+/**
+ * Lightweight, deterministic ASCII suffix normalizer (applied identically to queries & indexed docs).
+ * Normalizes common English/code inflections (retries/retry, caching/cached/cache, tokens/token)
+ * without touching short tokens (<4 chars, so "go"/"log" stay exact) or -ss/-us/-is words ("redis","status").
+ */
+export function stemAscii(word: string): string {
+	if (word.length < 4 || !/^[a-z]+$/.test(word)) return word;
+	if (word.endsWith("ss") || word.endsWith("us") || word.endsWith("is")) return word;
+	let s = word;
+	if (s.length >= 5 && s.endsWith("ies")) return s.slice(0, -3) + "y";
+	if (s.length >= 5 && s.endsWith("ied")) return s.slice(0, -3) + "y";
+	if (s.length >= 6 && s.endsWith("ing")) {
+		s = s.slice(0, -3);
+		if (s.length >= 3 && s[s.length - 1] === s[s.length - 2] && /[bcdfghjklmnpqrstvwxz]/.test(s[s.length - 1]!)) {
+			s = s.slice(0, -1);
+		}
+		return s;
+	}
+	if (s.length >= 5 && s.endsWith("ed")) {
+		s = s.slice(0, -2);
+		if (s.length >= 3 && s[s.length - 1] === s[s.length - 2] && /[bcdfghjklmnpqrstvwxz]/.test(s[s.length - 1]!)) {
+			s = s.slice(0, -1);
+		}
+		return s;
+	}
+	if (s.length >= 5 && (s.endsWith("ches") || s.endsWith("shes") || s.endsWith("xes") || s.endsWith("zes"))) {
+		return s.slice(0, -2);
+	}
+	if (s.length >= 5 && s.endsWith("es") && !s.endsWith("ees")) {
+		return s.slice(0, -2);
+	}
+	if (s.length >= 4 && s.endsWith("s")) {
+		s = s.slice(0, -1);
+	}
+	if (s.length >= 5 && s.endsWith("e") && /[bcdfghjklmnpqrstvwxz]/.test(s[s.length - 2]!)) {
+		return s.slice(0, -1);
+	}
+	return s;
+}
+
+/** Extract identifier-aware word counts (splits camelCase, snake_case, kebab-case, paths; keeps exact + stemmed forms). */
+function tokenizeFieldCounts(text: string): { counts: Map<string, number>; len: number; rawLower: string } {
+	const counts = new Map<string, number>();
+	const bump = (tok: string) => {
+		if (!tok) return;
+		const cur = counts.get(tok) ?? 0;
+		if (cur < 16) counts.set(tok, cur + 1);
+	};
+	const rawLower = text.toLowerCase();
+	let len = 0;
+
+	// Split on whitespace/punctuation while preserving snake_case/camelCase whole tokens AND their sub-parts.
+	const rawChunks = text.split(/[^a-zA-Z0-9_\p{L}\p{N}]+/u).filter(Boolean);
+	for (const chunk of rawChunks) {
+		const low = chunk.toLowerCase();
+		const hasNonAscii = /[^\x00-\x7f]/.test(low);
+		if (!hasNonAscii && low.length < 2) continue;
+		len++;
+		bump(low);
+		if (!hasNonAscii) {
+			const st = stemAscii(low);
+			if (st !== low) bump(st);
+		}
+		// Split camelCase and snake_case sub-identifiers (e.g. rateLimitConfig / rate_limit_config -> rate, limit, config)
+		if (/[A-Z_]/.test(chunk)) {
+			const parts = chunk
+				.replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+				.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+				.split(/[\s_]+/)
+				.map((p) => p.toLowerCase())
+				.filter((p) => p.length >= 2 && p !== low);
+			for (const part of parts) {
+				bump(part);
+				const pst = stemAscii(part);
+				if (pst !== part) bump(pst);
+			}
+		}
+	}
+	return { counts, len: Math.max(1, len), rawLower };
+}
+
+interface CompiledQueryTerm {
+	exact: string;
+	stem: string;
+	isAscii: boolean;
+}
+
+function compileQueryTerms(query: string): CompiledQueryTerm[] {
+	const rawChunks = query.trim().split(/\s+/).filter(Boolean);
+	const out: CompiledQueryTerm[] = [];
+	const seen = new Set<string>();
+	const pushTerm = (raw: string) => {
+		const cleaned = raw.replace(/^[.,;:!?()[\]{}"'`]+|[.,;:!?()[\]{}"'`]+$/g, "");
+		if (!cleaned) return;
+		const exact = cleaned.toLowerCase();
+		const isAscii = !/[^\x00-\x7f]/.test(exact);
+		if (isAscii && exact.length < 2) return;
+		const stem = isAscii ? stemAscii(exact) : exact;
+		const key = exact + "|" + stem;
+		if (seen.has(key)) return;
+		seen.add(key);
+		out.push({ exact, stem, isAscii });
+	};
+	for (const chunk of rawChunks) {
+		pushTerm(chunk);
+		if (/[A-Z_\/-]/.test(chunk)) {
+			const sub = chunk
+				.replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+				.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+				.split(/[\s_\/-]+/);
+			for (const p of sub) pushTerm(p);
+		}
 	}
 	return out;
 }
 
-interface CompiledSearchTerm {
-	term: string;
-	isAscii: boolean;
-	/** Word/identifier boundary matcher (splits camelCase/snake_case/paths, avoids "go" matching "algorithm"). */
-	wordRe: RegExp | null;
-}
-
-function splitCamelLower(text: string): string {
-	const low = text.toLowerCase();
-	if (!/[a-z0-9][A-Z]/.test(text)) return low;
-	return low + " " + text.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
-}
-
-function compileSearchTerms(terms: string[]): CompiledSearchTerm[] {
-	return terms.map((term) => {
-		const isAscii = !/[^\x00-\x7f]/.test(term);
-		const wordRe = isAscii ? new RegExp("(?<![a-z0-9])" + escapeRegex(term) + "(?![a-z0-9])", "g") : null;
-		return { term, isAscii, wordRe };
-	});
-}
-
-function termMatchesField(fieldSplitL: string, ct: CompiledSearchTerm): boolean {
-	if (!ct.wordRe) return fieldSplitL.includes(ct.term);
-	ct.wordRe.lastIndex = 0;
-	return ct.wordRe.test(fieldSplitL);
-}
-
-function countTermOccurrences(fieldSplitL: string, ct: CompiledSearchTerm): number {
-	if (!ct.wordRe) {
+function fieldTermTf(field: { counts: Map<string, number>; rawLower: string }, qt: CompiledQueryTerm): number {
+	if (!qt.isAscii) {
 		let tf = 0;
 		let pos = 0;
-		while ((pos = fieldSplitL.indexOf(ct.term, pos)) !== -1) {
+		while ((pos = field.rawLower.indexOf(qt.exact, pos)) !== -1) {
 			tf++;
-			pos += ct.term.length;
+			pos += qt.exact.length;
 			if (tf >= 16) break;
 		}
 		return tf;
 	}
-	ct.wordRe.lastIndex = 0;
-	let tf = 0;
-	while (ct.wordRe.exec(fieldSplitL) !== null) {
-		tf++;
-		if (tf >= 16) break;
+	const exactTf = field.counts.get(qt.exact) ?? 0;
+	const stemTf = qt.stem !== qt.exact ? (field.counts.get(qt.stem) ?? 0) : 0;
+	// Exact form gets full TF; morphological stem match gets 0.85x so exact matches win ties.
+	return Math.max(exactTf, stemTf * 0.85);
+}
+
+// ---- Token-Jaccard MMR Diversity Selection (xMemory anti-crowding) ---- //
+
+function memoryDiversityTokens(mem: MemoryEntry): Set<string> {
+	const text = mem.title + " " + mem.body.slice(0, 220);
+	const tokens = new Set<string>();
+	for (const w of normTitle(text).split(" ")) {
+		if ((w.length >= 3 || /[^\x00-\x7f]/.test(w)) && !SLOT_STOPWORDS.has(w)) {
+			tokens.add(stemAscii(w));
+		}
 	}
-	return tf;
+	return tokens;
+}
+
+function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+	if (a.size === 0 || b.size === 0) return 0;
+	let inter = 0;
+	const [small, big] = a.size <= b.size ? [a, b] : [b, a];
+	for (const t of small) if (big.has(t)) inter++;
+	const union = a.size + b.size - inter;
+	return union > 0 ? inter / union : 0;
+}
+
+/** Greedy MMR selection: maximizes score * (1 - redundancyPenalty * maxJaccard(cand, selected)). */
+export function selectWithMmr<T extends { mem: MemoryEntry; score: number }>(
+	ranked: readonly T[],
+	limit: number,
+	redundancyPenalty = 0.45,
+): T[] {
+	if (ranked.length <= 1 || limit <= 1 || redundancyPenalty <= 0) return ranked.slice(0, Math.max(0, limit));
+	const pool = ranked.slice(0, Math.max(limit * 4, 24));
+	const tokSets = pool.map((item) => memoryDiversityTokens(item.mem));
+	const chosenIdx: number[] = [0];
+	const used = new Set<number>([0]);
+
+	while (chosenIdx.length < limit && used.size < pool.length) {
+		let bestIdx = -1;
+		let bestVal = -Infinity;
+		for (let i = 0; i < pool.length; i++) {
+			if (used.has(i)) continue;
+			let maxSim = 0;
+			for (const sIdx of chosenIdx) {
+				const sim = jaccardSimilarity(tokSets[i]!, tokSets[sIdx]!);
+				if (sim > maxSim) maxSim = sim;
+			}
+			const val = pool[i]!.score * (1 - redundancyPenalty * maxSim);
+			if (val > bestVal) {
+				bestVal = val;
+				bestIdx = i;
+			}
+		}
+		if (bestIdx < 0) break;
+		used.add(bestIdx);
+		chosenIdx.push(bestIdx);
+	}
+	return chosenIdx.map((i) => pool[i]!);
+}
+
+/** Detect multi-fact conflicts on the same file#symbol (or >=2 DECISION facts on the same file) in search hits. */
+export function detectSearchConflicts(hits: readonly MemorySearchHit[]): Array<{ anchor: string; ids: string[] }> {
+	const bySym = new Map<string, Set<string>>();
+	const decisionsByFile = new Map<string, Set<string>>();
+	for (const h of hits) {
+		if (h.mem.type !== "fact") continue;
+		const anchors = extractProvAnchors(h.mem.prov);
+		for (const a of anchors) {
+			if (a.includes("#")) {
+				const set = bySym.get(a) ?? new Set<string>();
+				set.add(h.mem.id);
+				bySym.set(a, set);
+			} else if (h.mem.title.startsWith("DECISION:")) {
+				const set = decisionsByFile.get(a) ?? new Set<string>();
+				set.add(h.mem.id);
+				decisionsByFile.set(a, set);
+			}
+		}
+	}
+	const out: Array<{ anchor: string; ids: string[] }> = [];
+	for (const [anchor, ids] of bySym) {
+		if (ids.size >= 2) out.push({ anchor, ids: [...ids] });
+	}
+	for (const [anchor, ids] of decisionsByFile) {
+		if (ids.size >= 2) out.push({ anchor, ids: [...ids] });
+	}
+	return out;
 }
 
 export function searchMemories(
@@ -1778,77 +2050,90 @@ export function searchMemories(
 	cwd: string,
 	query: string,
 	limit: number,
-	opts?: { home?: string; trackUsage?: boolean },
+	opts?: { home?: string; trackUsage?: boolean; diversityPenalty?: number },
 ): MemorySearchHit[] {
-	const terms = tokenizeSearchTerms(query);
-	if (terms.length === 0) return [];
-	const compiled = compileSearchTerms(terms);
-	const phraseL = terms.length >= 2 ? query.toLowerCase().trim().replace(/\s+/g, " ") : "";
+	const compiled = compileQueryTerms(query);
+	if (compiled.length === 0) return [];
+	const phraseL = compiled.length >= 2 ? query.toLowerCase().trim().replace(/\s+/g, " ") : "";
 	const nowMs = Date.now();
 	const usage = loadMemoryUsage(opts?.home);
 
 	const candidates: Array<{
 		mem: MemoryEntry;
 		status: MemoryVerifyStatus;
-		titleL: string;
-		tagsL: string[];
-		provL: string[];
-		bodyL: string;
+		titleF: { counts: Map<string, number>; len: number; rawLower: string };
+		tagsF: { counts: Map<string, number>; len: number; rawLower: string };
+		provF: { counts: Map<string, number>; len: number; rawLower: string };
+		bodyF: { counts: Map<string, number>; len: number; rawLower: string };
 	}> = [];
 	const df = new Map<string, number>();
 
 	for (const mem of mems) {
 		const status = verifyMemory(mem, cwd);
 		if (status === "STALE") continue;
-		const titleL = splitCamelLower(mem.title);
-		const tagsL = mem.tags.map((t) => splitCamelLower(t));
-		const provL = (mem.prov ?? []).map((p) => splitCamelLower(p));
-		const bodyL = splitCamelLower(mem.body);
-		candidates.push({ mem, status, titleL, tagsL, provL, bodyL });
-		for (const ct of compiled) {
+		const titleF = tokenizeFieldCounts(mem.title + (mem.slot ? " " + mem.slot : "") + (mem.scope ? " " + mem.scope : ""));
+		const tagsF = tokenizeFieldCounts(mem.tags.join(" "));
+		const provF = tokenizeFieldCounts((mem.prov ?? []).join(" "));
+		const bodyF = tokenizeFieldCounts(mem.body);
+		candidates.push({ mem, status, titleF, tagsF, provF, bodyF });
+		for (const qt of compiled) {
 			if (
-				termMatchesField(titleL, ct) ||
-				termMatchesField(bodyL, ct) ||
-				tagsL.some((t) => t === ct.term || termMatchesField(t, ct)) ||
-				provL.some((p) => termMatchesField(p, ct))
+				fieldTermTf(titleF, qt) > 0 ||
+				fieldTermTf(tagsF, qt) > 0 ||
+				fieldTermTf(provF, qt) > 0 ||
+				fieldTermTf(bodyF, qt) > 0
 			) {
-				df.set(ct.term, (df.get(ct.term) ?? 0) + 1);
+				df.set(qt.exact, (df.get(qt.exact) ?? 0) + 1);
 			}
 		}
 	}
 
 	const N = Math.max(1, candidates.length);
-	const avgBodyLen = candidates.reduce((s, c) => s + Math.max(32, c.bodyL.length), 0) / N;
+	const avgTitle = Math.max(1, candidates.reduce((s, c) => s + c.titleF.len, 0) / N);
+	const avgTags = Math.max(1, candidates.reduce((s, c) => s + c.tagsF.len, 0) / N);
+	const avgProv = Math.max(1, candidates.reduce((s, c) => s + c.provF.len, 0) / N);
+	const avgBody = Math.max(8, candidates.reduce((s, c) => s + c.bodyF.len, 0) / N);
+	const k1 = 1.5;
 
 	const hits: MemorySearchHit[] = [];
 	for (const c of candidates) {
 		let rawScore = 0;
-		const lenNorm = 0.5 + 0.5 * (Math.max(32, c.bodyL.length) / avgBodyLen);
-		for (const ct of compiled) {
-			const idf = Math.log(1 + (N - (df.get(ct.term) ?? 0) + 0.5) / ((df.get(ct.term) ?? 0) + 0.5));
-			const weight = Math.max(0.5, idf);
-			if (c.tagsL.some((t) => t === ct.term || termMatchesField(t, ct))) rawScore += 5.0 * weight;
-			if (c.provL.some((p) => termMatchesField(p, ct))) rawScore += 4.0 * weight;
-			if (termMatchesField(c.titleL, ct)) rawScore += 3.0 * weight;
-			const tf = countTermOccurrences(c.bodyL, ct);
-			if (tf > 0) {
-				rawScore += ((tf * 2.5) / (tf + 1.5 * lenNorm)) * weight;
+		const normTitleLen = 0.6 + 0.4 * (c.titleF.len / avgTitle);
+		const normTagsLen = 0.8 + 0.2 * (c.tagsF.len / avgTags);
+		const normProvLen = 0.8 + 0.2 * (c.provF.len / avgProv);
+		const normBodyLen = 0.25 + 0.75 * (c.bodyF.len / avgBody);
+
+		for (const qt of compiled) {
+			const docFreq = df.get(qt.exact) ?? 0;
+			if (docFreq === 0) continue;
+			const idf = Math.max(0.5, Math.log(1 + (N - docFreq + 0.5) / (docFreq + 0.5)));
+			// True BM25F: length-normalized weighted pseudo-TF with sublinear body TF (blocks keyword stuffing).
+			const rawBodyTf = fieldTermTf(c.bodyF, qt);
+			const bodyTf = rawBodyTf > 0 ? 1 + Math.log(Math.max(1, rawBodyTf)) : 0;
+			const tfEff =
+				5.0 * (fieldTermTf(c.tagsF, qt) / normTagsLen) +
+				4.5 * (fieldTermTf(c.provF, qt) / normProvLen) +
+				3.5 * (fieldTermTf(c.titleF, qt) / normTitleLen) +
+				1.0 * (bodyTf / normBodyLen);
+			if (tfEff > 0) {
+				rawScore += idf * ((tfEff * (k1 + 1)) / (tfEff + k1));
 			}
 		}
 		if (rawScore <= 0) continue;
-		if (phraseL && (c.titleL.includes(phraseL) || c.bodyL.includes(phraseL))) {
-			rawScore += 4.0;
+		if (phraseL && (c.titleF.rawLower.includes(phraseL) || c.bodyF.rawLower.includes(phraseL))) {
+			rawScore += 2.5;
 		}
 
 		const ageDays = Math.max(0, (nowMs - c.mem.created) / 86_400_000);
 		const recency = 1.0 / (1.0 + ageDays / 90.0);
 		const provBoost = c.status === "VERIFIED-CURRENT" ? 1.25 : c.status === "MODIFIED-SYMBOL-PRESENT" ? 1.15 : 1.0;
-		const utilityBoost = 1.0 + 0.35 * Math.log1p(usage[c.mem.id]?.hits ?? 0);
+		const utilityBoost = computeUtilityFactor(usage[c.mem.id]);
 		hits.push({ mem: c.mem, score: rawScore * recency * provBoost * utilityBoost, status: c.status });
 	}
 
 	hits.sort((a, b) => b.score - a.score || (a.mem.created < b.mem.created ? 1 : -1));
-	const top = hits.slice(0, Math.max(1, limit));
+	const maxOut = Math.max(1, limit);
+	const top = selectWithMmr(hits, maxOut, opts?.diversityPenalty ?? 0.35);
 	if (opts?.trackUsage && top.length > 0) {
 		recordMemoryUsage(top.map((h) => h.mem.id), opts.home);
 	}
@@ -1945,20 +2230,20 @@ function faultInPriorityScore(
 	mem: MemoryEntry,
 	status: MemoryVerifyStatus,
 	hasSymbolAnchor: boolean,
-	usageHits: number,
+	usageEntry: MemoryUsageEntry | undefined,
 	nowMs: number,
 ): number {
 	let score =
 		status === "VERIFIED-CURRENT" ? 30 : status === "MODIFIED-SYMBOL-PRESENT" ? 22 : 8;
-	if (mem.title.startsWith("MUST:")) score += 26;
+	if (mem.title.startsWith("MUST:")) score += 52;
 	else if (mem.title.startsWith("DEAD_END:")) score += 15;
 	else if (mem.title.startsWith("DECISION:")) score += 12;
 	else score += 10;
 	if (hasSymbolAnchor) score += 8;
-	score += 6.0 * Math.log1p(usageHits);
 	const ageDays = Math.max(0, (nowMs - mem.created) / 86_400_000);
 	score += 4.0 / (1.0 + ageDays / 90.0);
-	return score;
+	// AMIE utility factor: boosts opened facts, gently damps repeatedly ignored impressions (floor 0.55x).
+	return score * computeUtilityFactor(usageEntry);
 }
 
 export function memoryFaultIn(
@@ -1967,7 +2252,7 @@ export function memoryFaultIn(
 	filePaths: string[],
 	shownIds: Set<string>,
 	maxNotes = 2,
-	opts?: { home?: string; trackUsage?: boolean },
+	opts?: { home?: string; trackUsage?: boolean; diversityPenalty?: number },
 ): string[] {
 	const wanted = new Set(filePaths.map((f) => normalizeRepoRelPath(cwd, f)).filter(Boolean));
 	if (wanted.size === 0 || maxNotes <= 0) return [];
@@ -1997,7 +2282,7 @@ export function memoryFaultIn(
 
 			const status = verifyMemory(mem, cwd);
 			if (status === "STALE") continue;
-			const score = faultInPriorityScore(mem, status, hasSymbolAnchor, usage[mem.id]?.hits ?? 0, nowMs);
+			const score = faultInPriorityScore(mem, status, hasSymbolAnchor, usage[mem.id], nowMs);
 			ranked.push({ mem, status, score });
 		} else {
 			const haystack = mem.title + "\n" + mem.body;
@@ -2009,24 +2294,26 @@ export function memoryFaultIn(
 				}
 			}
 			if (!matched) continue;
-			const score = faultInPriorityScore(mem, "UNVERIFIED", false, usage[mem.id]?.hits ?? 0, nowMs);
+			const score = faultInPriorityScore(mem, "UNVERIFIED", false, usage[mem.id], nowMs);
 			ranked.push({ mem, status: "UNVERIFIED", score });
 		}
 	}
 
 	if (ranked.length === 0) return [];
 	ranked.sort((a, b) => b.score - a.score || (a.mem.created < b.mem.created ? 1 : -1));
+	const selected = selectWithMmr(ranked, maxNotes, opts?.diversityPenalty ?? 0.55);
 
 	const notes: string[] = [];
 	const surfacedIds: string[] = [];
-	for (const cand of ranked.slice(0, maxNotes)) {
+	for (const cand of selected) {
 		const { mem, status } = cand;
+		const scopePart = mem.scope ? " scope:" + sanitizeMemoryLine(mem.scope, 24) : "";
 		const tag =
 			status === "VERIFIED-CURRENT"
-				? "[mem]"
+				? "[mem" + scopePart + "]"
 				: status === "MODIFIED-SYMBOL-PRESENT"
-					? "[mem ~sym]"
-					: "[mem unverified]";
+					? "[mem ~sym" + scopePart + "]"
+					: "[mem unverified" + scopePart + "]";
 		const { line, hasDeepDetails } = extractFaultInRationale(mem);
 		const deepHint = hasDeepDetails ? ` · read_ref("mem:${mem.id}")` : ` (id ${mem.id})`;
 		notes.push(tag + " " + sanitizeMemoryLine(mem.title, 80) + (line ? " — " + line : "") + deepHint);
@@ -2035,7 +2322,8 @@ export function memoryFaultIn(
 	}
 
 	if (opts?.trackUsage && surfacedIds.length > 0) {
-		recordMemoryUsage(surfacedIds, opts.home);
+		// Record passive L1 impression (AMIE): does NOT inflate explicit opened/hits utility.
+		recordMemoryImpression(surfacedIds, opts.home);
 	}
 	return notes;
 }

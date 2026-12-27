@@ -122,6 +122,7 @@ import {
 	canonicalLedgerKey,
 	canonicalMemoryKey,
 	computeMemoryStoreStamp,
+	detectSearchConflicts,
 	extractTouchedPathsFromToolCall,
 	factToLedgerEntry,
 	findMemoryById,
@@ -503,6 +504,8 @@ const LedgerWriteItemSchema = Type.Object({
 	revisitOnlyIf: Type.Optional(Type.String({ description: "Precondition to revisit (DEAD_END)." })),
 	details: Type.Optional(Type.String({ description: "Optional richer L2 context (commands, edge cases, root-cause narrative; <=1200 chars)." })),
 	tags: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: "Optional topical search tags." })),
+	slot: Type.Optional(Type.String({ description: "Optional deterministic replacement slot key (e.g. 'cache-backend')." })),
+	scope: Type.Optional(Type.String({ description: "Optional conditional scope (e.g. 'prod', 'test'); distinct scopes never supersede." })),
 });
 
 const CompactContextParams = Type.Object({
@@ -1959,6 +1962,14 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				if (memStore && (scope === "all" || scope === "ledger")) {
 					refreshMemStoreIfChanged();
 					const memHits = searchMemories(memStore.mems, ctx.cwd, rawQuery, limit * 2, { trackUsage: true });
+					const conflicts = detectSearchConflicts(memHits);
+					if (conflicts.length > 0) {
+						const summary = conflicts
+							.slice(0, 3)
+							.map((c) => `${c.anchor} (${c.ids.length}: ${c.ids.slice(0, 3).join(", ")})`)
+							.join("; ");
+						sections.push(`[conflict-check: multiple active facts on ${summary} — verify dates/scopes]`);
+					}
 					for (const h of memHits) {
 						const cKey = canonicalMemoryKey(h.mem);
 						if (cKey && seenLedgerKeys.has(cKey)) continue;
@@ -3117,23 +3128,29 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				let isGlobal = false;
 				const files: string[] = [];
 				const tags: string[] = [];
+				let slot: string | undefined;
+				let memScope: string | undefined;
 				const textParts: string[] = [];
 				for (let i = 0; i < tokens.length; i++) {
 					const tok = tokens[i]!;
 					if (tok === "--global" || tok === "-g") isGlobal = true;
 					else if ((tok === "--file" || tok === "-f") && i + 1 < tokens.length) files.push(tokens[++i]!);
 					else if ((tok === "--tags" || tok === "-t") && i + 1 < tokens.length) tags.push(...tokens[++i]!.split(","));
+					else if (tok === "--slot" && i + 1 < tokens.length) slot = tokens[++i]!;
+					else if (tok === "--scope" && i + 1 < tokens.length) memScope = tokens[++i]!;
 					else textParts.push(tok);
 				}
 				const text = textParts.join(" ").trim();
 				if (!text) {
-					notify("Usage: /memory save [--global] [--file path#sym] [--tags a,b] <text>", "warning");
+					notify("Usage: /memory save [--global] [--file path#sym] [--tags a,b] [--slot k] [--scope s] <text>", "warning");
 					return;
 				}
 				const res = saveHumanMemory({
 					text,
 					files,
 					tags,
+					slot,
+					scope: memScope,
 					global: isGlobal,
 					cwd: ctx.cwd,
 					session: ctx.sessionManager.getSessionId() || undefined,
