@@ -16,7 +16,7 @@
  *   multi-scale summary consolidation and byte-identical prompt prefixes.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -42,6 +42,7 @@ import {
 	type TranscriptEditEvent,
 	type TranscriptRevertEvent,
 } from "./meter.ts";
+import { Text } from "@earendil-works/pi-tui";
 import { parseGitStatus, renderSawtoothFooter, type FooterGitStatus, type FooterPaint } from "./footer.ts";
 import { isMutatingShellCommand, LivelockProgressMonitor } from "./livelock.ts";
 import { formatSessionDate, installCodemodeSectionCompactor } from "./prompt-hygiene.ts";
@@ -144,9 +145,18 @@ import {
 import {
 	getTinyMemorySyncStatus,
 	initTinyMemoryGitSync,
+	readTinySyncStamp,
 	syncTinyMemoryNow,
 	triggerBackgroundTinyMemorySync,
 } from "./memory-sync.ts";
+import {
+	MEM_UI_ENTRY_TYPE,
+	renderMemoryUiLines,
+	shouldEmitMemoryUiEvent,
+	singleLine,
+	type MemoryUiEvent,
+	type MemoryUiVerbosity,
+} from "./memory-ui.ts";
 
 export {
 	appendLedgerEntries,
@@ -551,6 +561,101 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	// The optional call is a no-op on Pi versions without registerCapabilities.
 	(pi as unknown as { registerCapabilities?: (capabilities: { messagesReadOnly: boolean }) => void })
 		.registerCapabilities?.({ messagesReadOnly: true });
+	// TUI-only colored memory interaction entries (0 LLM tokens, works through codemode).
+	const piUi = pi as unknown as {
+		registerEntryRenderer?: (
+			customType: string,
+			renderer: (
+				entry: { data?: unknown },
+				options: { expanded: boolean },
+				theme: { fg: (color: string, text: string) => string; bold: (text: string) => string },
+			) => unknown,
+		) => void;
+	};
+	piUi.registerEntryRenderer?.(MEM_UI_ENTRY_TYPE, (entry, options, theme) => {
+		const data = entry.data as MemoryUiEvent | undefined;
+		if (!data || typeof data.label !== "string") return new Text("", 0, 0);
+		const lines = renderMemoryUiLines(data, { expanded: Boolean(options.expanded) }, {
+			fg: (kind, text) => theme.fg(kind, text),
+			bold: (text) => theme.bold(text),
+		});
+		return new Text(lines.join("\n"), 0, 0);
+	});
+	let memoryUiVerbosity: MemoryUiVerbosity = "events";
+	let memorySyncStateCache: "ok" | "dirty" | "ahead" | "behind" | "error" | "off" | undefined = undefined;
+	let memorySyncCountCache = 0;
+	let lastSeenSyncStampMtimeMs = -1;
+	let lastSeenSyncStampTs = -1;
+	function emitMemoryUi(ctx: ExtensionContext, event: Omit<MemoryUiEvent, "ts"> & { ts?: number }): void {
+		if (!ctx.hasUI) return;
+		const full: MemoryUiEvent = { ...event, ts: event.ts ?? Date.now() };
+		if (!shouldEmitMemoryUiEvent(full, memoryUiVerbosity)) return;
+		try {
+			pi.appendEntry<MemoryUiEvent>(MEM_UI_ENTRY_TYPE, full);
+		} catch {
+			/* display-only hook must never fail a turn */
+		}
+	}
+	function pollTinySyncStampUi(ctx: ExtensionContext, tmHome = tinyMemoryHome(), emitChanges = true): void {
+		if (!tinyBridge) {
+			memorySyncStateCache = "off";
+			memorySyncCountCache = 0;
+			return;
+		}
+		const stampPath = join(tmHome, ".sync.stamp");
+		let mtimeMs = -1;
+		try {
+			mtimeMs = statSync(stampPath).mtimeMs;
+		} catch {
+			return;
+		}
+		if (mtimeMs === lastSeenSyncStampMtimeMs) return;
+		lastSeenSyncStampMtimeMs = mtimeMs;
+		const stamp = readTinySyncStamp(tmHome);
+		if (!stamp) return;
+		const isNew = lastSeenSyncStampTs >= 0 && stamp.ts > lastSeenSyncStampTs;
+		lastSeenSyncStampTs = stamp.ts;
+		if (!stamp.ok) {
+			memorySyncStateCache = "error";
+			memorySyncCountCache = 0;
+			if (emitChanges && isNew) {
+				emitMemoryUi(ctx, {
+					kind: "sync_error",
+					label: "✗ sync failed",
+					summary: stamp.error ? singleLine(stamp.error, 110) : "background git sync failed",
+					details: {
+						mode: stamp.mode ?? "bg",
+						...(stamp.error ? { stderr: stamp.error } : {}),
+						hint: "run /memory sync to retry",
+					},
+				});
+			}
+			return;
+		}
+		memorySyncStateCache = "ok";
+		memorySyncCountCache = 0;
+		if (emitChanges && isNew) {
+			const parts: string[] = [];
+			if ((stamp.committed ?? 0) > 0) parts.push(`committed ${stamp.committed}`);
+			if (stamp.pulled) parts.push("pulled updates");
+			if (stamp.pushed) parts.push("pushed → origin");
+			if (parts.length > 0) {
+				emitMemoryUi(ctx, {
+					kind: "sync",
+					label: "sync",
+					summary: parts.join(", "),
+					details: { mode: stamp.mode ?? "bg" },
+				});
+			} else if (stamp.mode === "pull") {
+				emitMemoryUi(ctx, {
+					kind: "sync",
+					label: "sync",
+					summary: "pull ok (no remote changes)",
+					verboseOnly: true,
+				});
+			}
+		}
+	}
 	let manager: SawtoothBackend | null = null;
 	let pagingEngine: VirtualPagingEngine | null = null;
 	let footerEnabled = true;
@@ -638,9 +743,26 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				const r = saveTinyMemory(fact, tinyBridge.slug.slug, { archiveSuperseded: true });
 				if (r.outcome === "saved") savedCount++;
 				archived += r.archived.length;
+				const head = entry.kind === "DECISION" ? entry.choice : entry.kind === "DEAD_END" ? entry.tried : entry.quote;
+				emitMemoryUi(ctx, {
+					kind: r.outcome === "saved" ? "save" : "dup",
+					label: r.outcome === "saved" ? "+1 saved" : "dup",
+					summary: `${entry.kind} ${entry.id} → TM · "${singleLine(head ?? "", 72)}"`,
+					details: {
+						kind: entry.kind,
+						id: r.id,
+						slug: tinyBridge.slug.slug,
+						...(entry.why ? { why: entry.why } : {}),
+						...(entry.failedBecause ? { failed: entry.failedBecause } : {}),
+						...(entry.files?.length ? { files: entry.files.join(", ") } : {}),
+						...(entry.prov?.length ? { prov: entry.prov.join(", ") } : {}),
+						...(r.archived.length > 0 ? { archived: r.archived.join(", ") } : {}),
+					},
+				});
 			}
 			refreshTinyBridgeIfChanged(true);
 			refreshLedgerFooterCache(ctx.cwd, projectDir);
+			if (savedCount > 0 || archived > 0) memorySyncStateCache = "dirty";
 			triggerBackgroundTinyMemorySync("push");
 			return {
 				entries: normalized,
@@ -1502,6 +1624,12 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					}
 					if (rejectedMsgs.length > 0) {
 						m.queueNote(`[m] ledger anchor harvest skipped ${rejectedMsgs.length} invalid entry: ${rejectedMsgs[0]}`);
+						emitMemoryUi(ctx, {
+							kind: "skip",
+							label: `⚠ skipped ${rejectedMsgs.length} anchor${rejectedMsgs.length === 1 ? "" : "s"}`,
+							summary: rejectedMsgs[0] ?? "invalid ledger anchor",
+							details: { errors: rejectedMsgs.join(" | ") },
+						});
 					}
 				}
 				// Access-frequency pinning (cf. TokenPilot): entries recalled >=2x must
@@ -1618,6 +1746,13 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const s = Math.max(1, Math.floor(params.startLine ?? 1));
 				const e = Math.min(total, Math.floor(params.endLine ?? total));
 				const body = allLines.slice(s - 1, e).join("\n");
+				emitMemoryUi(ctx, {
+					kind: "recall",
+					label: "recall",
+					summary: `ledger · ${entries.length} entries (${entries.length - staleCount} current, ${staleCount} stale)`,
+					badge: staleCount > 0 ? "STALE" : "VERIFIED-CURRENT",
+					details: { source: sourceLabel, lines: `${s}-${e}/${total}` },
+				});
 				return {
 					content: [
 						{
@@ -1648,6 +1783,16 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						: handoff.repoFreshness === "MOVED"
 							? ` | git=MOVED (handoff=${handoff.gitHead} now=${handoff.currentGitHead})`
 							: "";
+				emitMemoryUi(ctx, {
+					kind: "recall",
+					label: "recall",
+					summary: `handoff (${(handoff.previousSessionId ?? "unknown").slice(0, 8)})`,
+					badge: handoff.repoFreshness === "CURRENT" || handoff.repoFreshness === "MOVED" ? handoff.repoFreshness : undefined,
+					details: {
+						previous: handoff.previousSessionId ?? "unknown",
+						...(handoff.gitHead ? { head: handoff.gitHead } : {}),
+					},
+				});
 				return {
 					content: [
 						{
@@ -1749,6 +1894,12 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					ledgerHitCount,
 					sessionHitCount,
 					tmHitCount,
+				});
+				emitMemoryUi(ctx, {
+					kind: "recall",
+					label: "recall",
+					summary: `"${singleLine(rawQuery, 48)}" → ledger=${ledgerHitCount} tm=${tmHitCount} shards=${sessionHitCount}`,
+					details: { query: rawQuery, scope },
 				});
 				return {
 					content: [{ type: "text", text: `${header}\n${body}` }],
@@ -1951,6 +2102,31 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					if (notes.length > 0) {
 						tinyBridge.notesSent += notes.length;
 						m.queueNote(notes.join("\n"));
+						const firstNote = notes[0] ?? "";
+						const badge = firstNote.startsWith("[tm ~sym]")
+							? "MODIFIED-SYMBOL-PRESENT"
+							: firstNote.startsWith("[tm unverified]")
+								? "UNVERIFIED"
+								: "VERIFIED-CURRENT";
+						const displayNote = firstNote.replace(/^\[tm(?:\s+(?:~sym|unverified))?\]\s*/, "");
+						emitMemoryUi(ctx, {
+							kind: "fault_in",
+							label: "fault-in",
+							summary: `${notes.length} note${notes.length === 1 ? "" : "s"} · ${paths.slice(0, 2).join(", ")}`,
+							badge,
+							details: {
+								paths: paths.join(", "),
+								note: displayNote,
+								...(notes.length > 1 ? { more: `+${notes.length - 1} note(s)` } : {}),
+							},
+						});
+					} else {
+						emitMemoryUi(ctx, {
+							kind: "fault_in",
+							label: "fault-in",
+							summary: `0 hits · ${paths.slice(0, 2).join(", ")}`,
+							verboseOnly: true,
+						});
 					}
 				}
 			}
@@ -2075,6 +2251,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						pinCount: pagingEngine ? pagingEngine.getStats().pinnedCount : 0,
 						memoryCount: ledgerCountCache,
 						memoryStaleCount: ledgerStaleCountCache,
+						memorySyncState: memorySyncStateCache,
+						memorySyncCount: memorySyncCountCache,
 						handoffPending,
 						resetAdvised,
 						emergencySweeps: emergencySweepCount,
@@ -2121,9 +2299,18 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		// auto-migrate any legacy LEDGER.md / HANDOFF.md once, and load memories in-process.
 		tinyBridge = null;
 		const tmHome = tinyMemoryHome();
+		lastSeenSyncStampMtimeMs = -1;
+		lastSeenSyncStampTs = -1;
 		if (!isTinyMemoryAvailable(tmHome)) {
+			memorySyncStateCache = "off";
+			memorySyncCountCache = 0;
 			const notice = `[m] tinymemory not found (checked ${tmHome} and PATH) — memory bridge disabled (install via 'mise use -g github:arkrtm/tinymemory', GitHub Releases, or 'cargo install --git https://github.com/arkrtm/tinymemory')`;
 			m.queueNote(notice);
+			emitMemoryUi(ctx, {
+				kind: "disabled",
+				label: "disabled",
+				summary: `tinymemory not found (checked ${tmHome}, PATH)`,
+			});
 		} else {
 			const slug = resolveTinySlug(ctx.cwd, tmHome);
 			if (slug) {
@@ -2135,6 +2322,24 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					shownIds: new Set(),
 					notesSent: 0,
 				};
+				const stamp = readTinySyncStamp(tmHome);
+				memorySyncStateCache = stamp ? (stamp.ok ? "ok" : "error") : undefined;
+				memorySyncCountCache = 0;
+				pollTinySyncStampUi(ctx, tmHome, false);
+				const syncLabel = memorySyncStateCache === "error" ? "sync error" : memorySyncStateCache === "ok" ? "sync ok" : "local";
+				emitMemoryUi(ctx, {
+					kind: memorySyncStateCache === "error" ? "sync_error" : "startup",
+					label: memorySyncStateCache === "error" ? "✗ sync error" : "ready",
+					summary: `${slug.slug} · ${tinyBridge.mems.length} mems · ${syncLabel}`,
+					details: {
+						home: tmHome,
+						identity: slug.how,
+						...(stamp?.error ? { stderr: stamp.error } : {}),
+						...(mig.ledgerMigrated > 0 || mig.handoffMigrated
+							? { migrated: `facts=${mig.ledgerMigrated}, handoff=${mig.handoffMigrated ? 1 : 0}` }
+							: {}),
+					},
+				});
 				if (mig.ledgerMigrated > 0 || mig.handoffMigrated) {
 					triggerBackgroundTinyMemorySync("push", tmHome);
 				} else {
@@ -2179,6 +2384,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 	pi.on("agent_end", (_event, ctx) => {
 		pagingEngine?.flushCheckpointIfDirty();
 		recordStore?.flushIfDirty();
+		pollTinySyncStampUi(ctx);
 		if (manager) {
 			try { attemptAutoFrameFold(ctx, manager); } catch { /* automation must never break a turn */ }
 		}
@@ -2654,7 +2860,14 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		if (tinyBridge) {
 			const saved = saveTinyHandoff(tinyBridge.slug.slug, tinyBridge.slug.name, packetInput, ctx.cwd);
 			refreshTinyBridgeIfChanged(true);
+			memorySyncStateCache = "dirty";
 			triggerBackgroundTinyMemorySync("push");
+			emitMemoryUi(ctx, {
+				kind: "handoff",
+				label: saved.outcome === "saved" ? "handoff" : "dup",
+				summary: `session baton ${saved.id} → TM`,
+				details: { path: saved.path, ...(saved.archived.length > 0 ? { archived: saved.archived.join(", ") } : {}) },
+			});
 			return saved.path;
 		}
 		return writeHandoffPacket(projectDir, packetInput);
@@ -2699,22 +2912,50 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		},
 	});
 	pi.registerCommand("memory", {
-		description: "Unified tinymemory continuity (/memory status | list | handoff [next] | migrate [sessionId] | init [remote] | sync)",
+		description: "Unified tinymemory continuity (/memory status | list | handoff [next] | migrate [sessionId] | init [remote] | sync | ui off|events|all)",
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
 			const notify = (msg: string, level: "info" | "warning" = "info"): void => {
 				if (ctx.hasUI) ctx.ui.notify(msg, level);
 			};
+			if (/^ui(?:\s|$)/i.test(trimmed)) {
+				const mode = trimmed.slice(2).trim().toLowerCase();
+				if (mode === "off" || mode === "events" || mode === "all") {
+					memoryUiVerbosity = mode;
+					notify(`memory UI verbosity: ${memoryUiVerbosity}`);
+				} else {
+					notify(`memory UI verbosity: ${memoryUiVerbosity} (usage: /memory ui off|events|all)`);
+				}
+				return;
+			}
 			if (/^init(?:\s|$)/i.test(trimmed)) {
 				const remoteUrl = trimmed.slice(4).trim() || undefined;
 				const res = initTinyMemoryGitSync(remoteUrl);
 				refreshTinyBridgeIfChanged(true);
+				memorySyncStateCache = res.ok ? "ok" : "error";
+				memorySyncCountCache = 0;
+				pollTinySyncStampUi(ctx, tinyMemoryHome(), false);
+				emitMemoryUi(ctx, {
+					kind: res.ok ? "sync" : "sync_error",
+					label: res.ok ? "sync" : "✗ sync failed",
+					summary: res.message,
+					...(res.remote ? { details: { remote: res.remote } } : {}),
+				});
 				notify(`tinymemory git init: ${res.message}`, res.ok ? "info" : "warning");
 				return;
 			}
 			if (/^sync(?:\s|$)/i.test(trimmed)) {
 				const res = syncTinyMemoryNow();
 				refreshTinyBridgeIfChanged(true);
+				memorySyncStateCache = res.ok ? "ok" : "error";
+				memorySyncCountCache = 0;
+				pollTinySyncStampUi(ctx, tinyMemoryHome(), false);
+				emitMemoryUi(ctx, {
+					kind: res.ok ? "sync" : "sync_error",
+					label: res.ok ? "sync" : "✗ sync failed",
+					summary: res.message,
+					...(res.remote ? { details: { remote: res.remote } } : {}),
+				});
 				notify(`tinymemory sync: ${res.message}`, res.ok ? "info" : "warning");
 				return;
 			}
@@ -2776,9 +3017,29 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				else if (v === "UNVERIFIED") unverified++;
 				else stale++;
 			}
+			if (!tinyBridge) {
+				memorySyncStateCache = "off";
+				memorySyncCountCache = 0;
+			} else if (st.lastSyncOk === false) {
+				memorySyncStateCache = "error";
+				memorySyncCountCache = 0;
+			} else if (st.dirtyCount > 0) {
+				memorySyncStateCache = "dirty";
+				memorySyncCountCache = st.dirtyCount;
+			} else if (st.ahead > 0) {
+				memorySyncStateCache = "ahead";
+				memorySyncCountCache = st.ahead;
+			} else if (st.behind > 0) {
+				memorySyncStateCache = "behind";
+				memorySyncCountCache = st.behind;
+			} else {
+				memorySyncStateCache = "ok";
+				memorySyncCountCache = 0;
+			}
+			const errPart = st.lastError ? `, lastErr=${singleLine(st.lastError, 80)}` : "";
 			const syncDesc = !st.gitInitialized
 				? "git-sync: off (run /memory init <git-remote-url> for multi-machine sync)"
-				: `git-sync: ${st.remote ?? "local-only"} (branch=${st.branch ?? "?"}, dirty=${st.dirtyCount}, ahead=${st.ahead}, behind=${st.behind})`;
+				: `git-sync: ${st.remote ?? "local-only"} (branch=${st.branch ?? "?"}, dirty=${st.dirtyCount}, ahead=${st.ahead}, behind=${st.behind}${errPart})`;
 			const conflict = detectStockTinyMemoryExtension(getAgentDir());
 			const conflictWarn = conflict ? ` | WARN: stock extension detected at ${conflict} (remove to avoid system-prompt injection)` : "";
 			const sessPart = sessions > 0 ? `, sessions=${sessions}` : "";

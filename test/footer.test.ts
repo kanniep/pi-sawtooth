@@ -133,6 +133,31 @@ describe("Sawtooth two-row footer", () => {
 		assert.ok(visibleWidth(alerted[0]!) <= 120);
 	});
 
+	it("renders colored tinymemory sync suffixes alongside M<n>[!<stale>]", () => {
+		const painted: Array<{ kind: FooterPaintKind; text: string }> = [];
+		const paint = (kind: FooterPaintKind, text: string) => {
+			painted.push({ kind, text });
+			return text;
+		};
+		const off = renderSawtoothFooter({ ...baseInput(baseMeta()), memoryCount: 0, memorySyncState: "off", paint });
+		assert.ok(off[0]!.endsWith("M:off"));
+
+		const dirty = renderSawtoothFooter({ ...baseInput(baseMeta()), memoryCount: 4, memorySyncState: "dirty", paint });
+		assert.ok(dirty[0]!.endsWith("M4*"));
+		assert.ok(painted.some((p) => p.kind === "warn" && p.text === "*"));
+
+		painted.length = 0;
+		const ahead = renderSawtoothFooter({ ...baseInput(baseMeta()), memoryCount: 4, memorySyncState: "ahead", memorySyncCount: 2, paint });
+		assert.ok(ahead[0]!.endsWith("M4↑2"));
+		assert.ok(painted.some((p) => p.kind === "warn" && p.text === "↑2"));
+
+		painted.length = 0;
+		const err = renderSawtoothFooter({ ...baseInput(baseMeta()), memoryCount: 4, memoryStaleCount: 1, memorySyncState: "error", paint });
+		assert.ok(err[0]!.endsWith("M4!1✗"));
+		assert.ok(painted.some((p) => p.kind === "warn" && p.text === "!1"));
+		assert.ok(painted.some((p) => p.kind === "bad" && p.text === "✗"));
+	});
+
 	it("falls back to raw ctx when the window is unknown and formats tokens like stock", () => {
 		const lines = renderSawtoothFooter(baseInput(baseMeta(null)));
 		assert.ok(lines[1]!.includes("ctx 18k"));

@@ -30,11 +30,22 @@ const GITIGNORE_LINES = [
 	"/.sync.lock/",
 	"/.sync.log",
 	"/.sync.stamp",
+	"/.sync.err",
 	"*.tmp",
 ];
 
 const PULL_COOLDOWN_MS = 5 * 60 * 1000;
 const LOCK_STALE_MS = 45 * 1000;
+
+export interface TinySyncStamp {
+	ts: number;
+	ok: boolean;
+	mode?: "pull" | "push" | "manual";
+	committed?: number;
+	pulled?: boolean;
+	pushed?: boolean;
+	error?: string | null;
+}
 
 export interface TinySyncStatus {
 	home: string;
@@ -46,6 +57,8 @@ export interface TinySyncStatus {
 	ahead: number;
 	behind: number;
 	lastSyncAt: number | null;
+	lastSyncOk?: boolean | null;
+	lastError?: string | null;
 }
 
 export interface TinySyncResult {
@@ -141,8 +154,48 @@ function acquireSyncLock(home: string): (() => void) | null {
 function writeSyncStamp(home: string, summary: Record<string, unknown>): void {
 	try {
 		writeFileSync(join(home, ".sync.stamp"), JSON.stringify({ ts: Date.now(), ...summary }) + "\n", "utf8");
+		if (summary.ok === true) {
+			rmSync(join(home, ".sync.err"), { force: true });
+		}
 	} catch {
 		/* non-fatal */
+	}
+}
+
+export function readTinySyncStamp(home = tinyMemoryHome()): TinySyncStamp | null {
+	const stampPath = join(home, ".sync.stamp");
+	if (!existsSync(stampPath)) return null;
+	try {
+		const raw = readFileSync(stampPath, "utf8").trim();
+		if (!raw) return null;
+		let errText: string | null = null;
+		const errPath = join(home, ".sync.err");
+		if (existsSync(errPath)) {
+			try {
+				const e = readFileSync(errPath, "utf8").replace(/[\r\n\t]+/g, " ").trim();
+				if (e) errText = e.slice(0, 240);
+			} catch {
+				/* ignore */
+			}
+		}
+		if (raw.startsWith("{")) {
+			const parsed = JSON.parse(raw) as Partial<TinySyncStamp>;
+			const ok = parsed.ok !== false;
+			return {
+				ts: typeof parsed.ts === "number" ? parsed.ts : statSync(stampPath).mtimeMs,
+				ok,
+				mode: parsed.mode,
+				committed: typeof parsed.committed === "number" ? parsed.committed : undefined,
+				pulled: Boolean(parsed.pulled),
+				pushed: Boolean(parsed.pushed),
+				error: ok ? null : (typeof parsed.error === "string" && parsed.error.trim() ? parsed.error.trim() : errText),
+			};
+		}
+		const epochSec = Number.parseInt(raw, 10);
+		const ts = Number.isFinite(epochSec) && epochSec > 0 ? epochSec * 1000 : statSync(stampPath).mtimeMs;
+		return { ts, ok: !errText, error: errText };
+	} catch {
+		return null;
 	}
 }
 
@@ -185,7 +238,20 @@ export function getTinyMemorySyncStatus(home = tinyMemoryHome()): TinySyncStatus
 			/* ignore */
 		}
 	}
-	return { home, storeExists, gitInitialized, remote, branch, dirtyCount, ahead, behind, lastSyncAt };
+	const stamp = readTinySyncStamp(home);
+	return {
+		home,
+		storeExists,
+		gitInitialized,
+		remote,
+		branch,
+		dirtyCount,
+		ahead,
+		behind,
+		lastSyncAt,
+		lastSyncOk: stamp ? stamp.ok : null,
+		lastError: stamp?.error ?? null,
+	};
 }
 
 export function initTinyMemoryGitSync(remoteUrl?: string, home = tinyMemoryHome()): TinySyncResult {
@@ -412,24 +478,37 @@ export function triggerBackgroundTinyMemorySync(mode: "pull" | "push", home = ti
 	}
 
 	const host = (hostname() || "local").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 32) || "local";
-	const pushStep = mode === "push" ? 'git push --quiet -u origin "HEAD:$BR" >/dev/null 2>&1 || true' : "";
+	const pushStep =
+		mode === "push"
+			? 'if git push --quiet -u origin "HEAD:$BR" >/dev/null 2>.sync.err; then PUSHED=true; else OK=false; fi'
+			: "";
 	const script = [
 		'mkdir ".sync.lock" 2>/dev/null || exit 0',
 		"trap 'rmdir \".sync.lock\" 2>/dev/null || true' EXIT",
+		'OK=true; COMMITTED=0; PULLED=false; PUSHED=false; rm -f .sync.err',
 		'git -c commit.gpgsign=false add .gitignore memories 2>/dev/null || true',
-		'if [ -n "$(git status --porcelain -- .gitignore memories 2>/dev/null)" ]; then',
-		`  git -c commit.gpgsign=false commit -q -m "tm-sync(${host}): auto" 2>/dev/null || true`,
+		'CHG=$(git status --porcelain -- .gitignore memories 2>/dev/null | wc -l | tr -d " ")',
+		'if [ "${CHG:-0}" -gt 0 ]; then',
+		`  if git -c commit.gpgsign=false commit -q -m "tm-sync(${host}): auto" 2>.sync.err; then COMMITTED="$CHG"; else OK=false; fi`,
 		"fi",
-		"git fetch --quiet origin 2>/dev/null || exit 0",
+		'if ! git fetch --quiet origin 2>.sync.err; then',
+		'  OK=false',
+		`  printf '{"ts":%s,"ok":false,"mode":"%s","committed":%s,"pulled":false,"pushed":false}\\n' "$(date +%s)000" "${mode}" "$COMMITTED" > .sync.stamp`,
+		"  exit 0",
+		"fi",
 		'BR=$(git symbolic-ref --short HEAD 2>/dev/null || echo main)',
 		'if git rev-parse --verify "refs/remotes/origin/$BR" >/dev/null 2>&1; then',
-		'  git -c commit.gpgsign=false rebase -X ours "origin/$BR" >/dev/null 2>&1 || git rebase --abort >/dev/null 2>&1 || true',
+		'  BEHIND=$(git rev-list --count "HEAD..origin/$BR" 2>/dev/null || echo 0)',
+		'  if [ "${BEHIND:-0}" -gt 0 ]; then',
+		'    if git -c commit.gpgsign=false rebase -X ours "origin/$BR" >/dev/null 2>.sync.err; then PULLED=true; else git rebase --abort >/dev/null 2>&1 || true; OK=false; fi',
+		"  fi",
 		"fi",
 		pushStep,
-		'date +%s > .sync.stamp 2>/dev/null || true',
+		'if [ "$OK" = "true" ]; then rm -f .sync.err; fi',
+		`printf '{"ts":%s,"ok":%s,"mode":"%s","committed":%s,"pulled":%s,"pushed":%s}\\n' "$(date +%s)000" "$OK" "${mode}" "$COMMITTED" "$PULLED" "$PUSHED" > .sync.stamp`,
 	]
 		.filter(Boolean)
-		.join("; ");
+		.join("\n");
 
 	try {
 		const child = spawn("sh", ["-c", script], {

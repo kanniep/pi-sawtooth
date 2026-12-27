@@ -62,6 +62,8 @@ export interface SawtoothFooterInput {
 	pinCount: number;
 	memoryCount?: number;
 	memoryStaleCount?: number;
+	memorySyncState?: "ok" | "dirty" | "ahead" | "behind" | "error" | "off";
+	memorySyncCount?: number;
 	ledgerCount?: number;
 	ledgerStaleCount?: number;
 	handoffPending?: boolean;
@@ -157,12 +159,18 @@ export function renderSawtoothFooter(input: SawtoothFooterInput): string[] {
 	const right1Parts: string[] = [paint("dim", counters)];
 	const memCount = input.memoryCount ?? input.ledgerCount ?? 0;
 	const memStaleCount = input.memoryStaleCount ?? input.ledgerStaleCount ?? 0;
-	if (memCount > 0) {
-		right1Parts.push(
-			memStaleCount > 0
-				? paint("dim", "M" + memCount) + paint("warn", "!" + memStaleCount)
-				: paint("dim", "M" + memCount),
-		);
+	const memSyncState = input.memorySyncState;
+	const memSyncCount = input.memorySyncCount ?? 0;
+	if (memSyncState === "off" && memCount === 0) {
+		right1Parts.push(paint("dim", "M:off"));
+	} else if (memCount > 0 || (memSyncState && memSyncState !== "ok" && memSyncState !== "off")) {
+		let badge = paint("dim", "M" + memCount);
+		if (memStaleCount > 0) badge += paint("warn", "!" + memStaleCount);
+		if (memSyncState === "dirty") badge += paint("warn", "*");
+		else if (memSyncState === "ahead") badge += paint("warn", "↑" + (memSyncCount > 0 ? memSyncCount : ""));
+		else if (memSyncState === "behind") badge += paint("warn", "↓" + (memSyncCount > 0 ? memSyncCount : ""));
+		else if (memSyncState === "error") badge += paint("bad", "✗");
+		right1Parts.push(badge);
 	}
 	const emergencySweeps = input.emergencySweeps ?? 0;
 	if (emergencySweeps > 0) right1Parts.push(paint("bad", "EMG:" + emergencySweeps));
