@@ -60,7 +60,7 @@ Standard compaction on long sessions usually falls into one of three traps:
 - **Image paging & scoped exploration (`v5.2`)** — large image tool results are archived and folded with a recall handle; `read_ref` returns the image block on demand. `/frame open|return|status|cancel` scopes an exploration span and folds it on return with **zero** tool-schema bloat. F2 plan-anchor extraction and unverified-symbol fold warnings guard summary fidelity.
 - **Modular economics & planner (`v5.2`)** — cache pricing/budget policy (`extensions/economics.ts`) and the two-regime curation planner (`extensions/planner.ts`) are extracted from `index.ts` as pure, independently testable modules.
 - **Headless automation (`v5.3`)** — on a detected topic shift the governor auto-folds the cold exploration span behind the last condensed summary (`planAutoFrameFold`, cutoff-guarded, 8-turn cooldown, `2×` min-batch floor) at `agent_end`, and `session_shutdown` compiles a lossless `/handoff` baton for the next session. Both reuse `compact_context`/`read_ref` with **zero** new tool schemas and **zero** startup prompt bloat; the deterministic paging gate is unchanged.
-- **Cross-harness & multi-machine memory bridge (`v5.4`)** — a shared [tinymemory](https://github.com/arkrtm/tinymemory) store (one Rust binary, no daemon/MCP/embeddings; shared with Claude Code & Codex) is read and written **in-process** with **zero** dynamic system-prompt injection (`-6 tok` static prompt delta vs `v5.3`): memories carry LF-normalized repo-relative `prov: ["path[#symbol]@sha256_12:size"]` anchors, fault in as sanitized tail notes when a `codemode` script touches their file (`[tm]`, `[tm ~sym]` when edited with `#symbol` intact, or `[tm unverified]` for cross-harness notes; capped at 4/session), deduplicate cleanly in `read_ref({query})`, and backfill `read_ref({id:"ledger"})` across synced machines. Stale memories never surface. Multi-machine sync works via `/memory init <git-remote-url>` (0-conflict write-once `memories/` files keyed by git root-commit SHA8, `/state/` gitignored, detached 0 ms background auto-sync) or any folder sync (`Syncthing` / `TINYMEMORY_HOME`). Fixture benchmark (`npm run bench:memory`): **99.77%–99.96%** injected-token rent reduction vs stock per-turn recall blocks, **100%** stale suppression, **0** prefix-cache breaks.
+- **Unified `tinymemory` continuity & hot-path I/O overhaul (`v5.5`)** — consolidates all durable facts (`MUST` / `DECISION` / `DEAD_END`, `type: fact`) and `/handoff` batons (`type: session`) onto the shared [tinymemory](https://github.com/arkrtm/tinymemory) store (shared with Claude Code & Codex) with archive-on-supersede (**0** `tinymemory dream` debt, **0** dual-writes/lockfiles) and automatic one-time migration of legacy `LEDGER.md` / `HANDOFF.md`. Shares a single-spawn workspace identity core (`extensions/repo-identity.ts`) with persisted `state/repo-roots.json`, zero-spawn `.git/HEAD` freshness checks, nanosecond stat-cached provenance verification, CJK + upstream-weighted search, and deferred `v4-paging` checkpoints/refs (**0** mid-turn disk writes). Benchmarks (`$0` API spend): **1.55 ms** warm `session_start`, **0.23 ms** `tool_result` p50, **0.85 ms** in-process load+verify (**29.2×** faster than CLI), **99.77%–99.96%** token-rent reduction vs stock per-turn recall blocks, **100%** stale suppression, **0** prefix-cache breaks.
 - **`[m]` budget meter** — shows context fill and suggests when to curate; includes a 3-turn grace window and a hard ceiling guard.
 
 ---
@@ -89,9 +89,9 @@ pi update --extensions
 Inside Pi:
 
 - `/transcript` — inspect turn count, context budget, active span, and fold count.
-- `/handoff [next step]` — compile a `<=40`-line repo-verified `HANDOFF.md` baton for a fresh session.
-- `/ledger` — check repo-verified `LEDGER.md` status (including synced multi-machine `tinymemory` facts).
-- `/memory [status | init <git-remote-url> | sync]` — inspect the shared `~/.tinymemory` store or initialize/run multi-machine git sync (`memories/` tracked, machine-local `state/` excluded).
+- `/handoff [next step]` — compile a `<=40`-line repo-verified `type: session` handoff baton in `~/.tinymemory` (superseding prior same-branch handoffs into `archive/`).
+- `/ledger` — check repo-verified durable memory status across `~/.tinymemory` facts and optional read-only team `.pi/LEDGER.md`.
+- `/memory [status | list | handoff [next] | migrate [sessionId] | init <git-remote-url> | sync]` — inspect/list memories, write a handoff, migrate a legacy session into `~/.tinymemory`, or initialize/run multi-machine git sync (`memories/` tracked, machine-local `state/` excluded).
 - `/footer` — toggle the sawtooth footer (off restores the stock Pi footer).
 
 ### Multi-machine sync & dotfiles managers
@@ -110,8 +110,10 @@ From a checkout:
 
 ```bash
 npm install && npm run check      # typecheck + test suite
-npm run bench:hotpath             # per-turn CPU & checkpoint I/O microbenchmark
-npm run bench:memory              # tinymemory bridge rent/staleness/latency fixture benchmark
+npm run bench:hotpath             # per-turn paging CPU & checkpoint I/O microbenchmark
+npm run bench:lifecycle           # end-to-end extension hook latency & mid-turn disk I/O profiler
+npm run bench:memory              # tinymemory rent/staleness/dream-debt/CJK/latency benchmark
+npm run bench:holdout             # bounded shipped-code replay vs v5.0 (--full for full corpus)
 npm run report                    # cross-session cost, cache-hit%, and fold KPIs
 npm run bench                     # counterfactual replay benchmark
 npm run sim -- --fast             # calibrated prefix-cache simulation
@@ -122,22 +124,17 @@ npm run sim -- --fast             # calibrated prefix-cache simulation
 ## Reading the Footer
 
 ```text
-~/proj (main* ↑2 ↓1)                          🪚 ⟲2 ✎1 ⚑3
+~/proj (main* ↑2 ↓1)                                  🪚 ⟲2 M6
 ↑34k ↓8.8k R202k CH91.3% $0.106 22%/150k-bud        (alibaba-maas) qwen4-max · high
 ```
 
-- **`🪚 ⟲2 ✎1 ⚑3`** — activity counters (zero counters are hidden):
+- **`🪚 ⟲2 M6`** — slim activity & memory indicators (zero counters are hidden):
   - **⟲ folds** — times old conversation was compressed into a summary.
-  - **✎ edits** — total history rewrites (folds + smaller trims).
-  - **⚑ pins** — archived outputs kept readily available.
+  - **`M6` / `M6!1`** — active repo-verified durable memory count in `~/.tinymemory`; `!<n>` (yellow) marks stale file/symbol anchors.
 - **`22%/150k-bud`** — working-memory fill against the active budget (15% floor, EOQ-adjusted); yellow at 60%, red at 100%; `!` = fold now, `!!` = hard gate active.
 - **`(main* ↑2 ↓1)`** — git status: `*` dirty, `↑n ↓n` ahead/behind, `✗n` conflicts.
-- **`L4` / `L6!1`** — cached `LEDGER.md` entry count; `!<n>` (yellow) marks stale file/symbol entries.
-- **`HO`** — unread handoff baton from a prior session (clears once read via `read_ref({id:"handoff"})`).
-- **`reset?`** — U-curve reset advisor triggered (good point to run `/handoff`).
 - **`LL!`** — Stage-2 compaction livelock breaker active (stalled fold epochs without new payload/write progress).
 - **`EMG:1`** — `>=92%` overflow emergency sweep count.
-- **`⚠pending`** — a history rewrite is waiting for provider acceptance.
 
 ---
 

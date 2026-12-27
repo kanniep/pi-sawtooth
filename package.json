@@ -1,6 +1,6 @@
 {
   "name": "pi-sawtooth",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "description": "Cache-optimal self-managed working memory for standard Pi: append-only editable transcript, two-regime cache-aware compaction planner (tail-surgical + sawtooth fold), lossless recall, [m] budget meter. Hard fork of xiyanzhou/pi-freehand.",
   "type": "module",
   "license": "MIT",
@@ -43,7 +43,8 @@
     "ab:analyze": "node scripts/ab/analyze.ts",
     "measure:offline": "node scripts/replay-lazysweep.ts --json",
     "bench:hotpath": "node scripts/bench-hotpath.ts",
-    "bench:memory": "npx tsx scripts/bench-memory.ts",
+    "bench:lifecycle": "node scripts/bench-lifecycle.ts",
+    "bench:memory": "node scripts/bench-memory.ts",
     "bench:holdout": "node scripts/replay-v51-holdout.ts"
   },
   "peerDependencies": {

@@ -203,3 +203,40 @@ Following `KiroLean` (`arXiv:2612.33911`), add a zero-dependency deterministic P
 - `npm run check` — **186/186 tests (55 suites)**, `tsc --noEmit` clean, including `test/memory-bridge.test.ts` (live `tinymemory` binary `fnv8` ASCII+Unicode parity, CRLF portability, `#symbol` survival, branch-aware `sameSlot`, split-slug union, OWASP ASI06 sanitization, 2-machine offline-join git sync) and `test/memory-bridge-sim.test.ts` (sim wire fault-in, stale suppression, fresh-store bootstrap, mid-session reload, `read_ref` dedupe, fault-isolated fold harvest, Machine A -> Machine B `/memory init` + `LEDGER` backfill).
 - `npm run bench:memory` — 10-memory / 5-stale fixture: static startup prompt delta **`-24 chars (-6 tok)`** vs `v5.3`; injected-token rent over 300 turns **70,800 → 160** cached tok on actual 10-fact recall (**99.77%** reduction) and **450,000 → 160** at the 6,000-char default recall budget cap (**99.96%** reduction); stale suppression **5/5 stock vs 0 bridge (100%)**; prefix-cache breaks **0**.
 - `scripts/sim.ts` isolates `TINYMEMORY_HOME` and sets `PI_SAWTOOTH_DISABLE_BG_SYNC=1` per simulation.
+
+---
+
+## 6. v5.5 — Unified `tinymemory` Continuity, Hot-Path I/O Overhaul & Bleeding-Edge Benchmarking
+
+**Goal:** Eliminate redundant continuity storage (`LEDGER.md` + `HANDOFF.md` dual-write/parse/lockfile), migrate all durable facts and handoffs onto `tinymemory` (`type: fact` + `type: session` + `archive/` zero-debt supersession), cut full-lifecycle per-turn hook CPU by **>=4×** (`2.51 ms/turn -> <=0.60 ms/turn`) and startup git spawns by **>=4×** (`29.6 ms -> <=8 ms`), migrate existing session `01a27c6b-bbd8-7556-995c-ecb7647d80d2` cleanly into `~/.tinymemory`, and add bleeding-edge V8/syscall/GC + `MemoryAgentBench` / `PlanFence` / `MemTrace` verification harnesses (`$0` live API spend).
+
+### 6.1 Architectural Consolidation
+- **Unified Workspace Identity & Stat-Cached Provenance Core (`extensions/repo-identity.ts`)**:
+  - Single `git rev-parse --show-toplevel --git-dir --git-common-dir --show-superproject-working-tree` spawn + persisted immutable `commonGitDir -> rootSha8s` cache in `~/.tinymemory/state/repo-roots.json` (gitignored).
+  - Zero-spawn `.git/HEAD` + loose/packed-refs reader for `PlanFence` derivation currency (`CURRENT` vs `MOVED`).
+  - Shared LF-normalized POSIX-path SHA-256 provenance verifier with `(mtimeNs, ctimeNs, size, ino)` nanosecond stat cache so warm `tool_call` fault-ins perform `0` file reads and `0` SHA-256 recomputes.
+- **Single Writable Continuity Store on `tinymemory` (`extensions/memory-bridge.ts` + slimmed `extensions/project-ledger.ts`)**:
+  - All `MUST` (verbatim user-quote guard preserved), `DECISION`, and `DEAD_END` writes go directly to `~/.tinymemory/memories/<slug>/*.md` (`type: fact`, `O_EXCL` lock-free). Superseded local `sawtooth` facts move to `memories/<slug>/archive/` so `tinymemory dream` debt stays `0`.
+  - `/handoff` and shutdown auto-handoffs write as `tinymemory` `type: session` (`title: "handoff"`, `tags: [sawtooth, handoff]`, `branch`, `session`, `git_head`, `prov`), rotating prior local same-branch `handoff` sessions into `archive/`. Cross-machine sync + Claude Code / Codex `tinymemory recall` work out of the box; `session_start` and `read_ref({id:"handoff"})` read directly from in-memory `tinyBridge.mems` with `0` extra disk reads.
+  - Zero-loss auto-migration on `session_start`: imports legacy `<projectDir>/LEDGER.md` -> `LEDGER.migrated.md` and `HANDOFF.md` -> `HANDOFF.migrated.md` once; keeps read-only team ingest if `<repo>/.pi/LEDGER.md` is checked in.
+  - Explicit session migrator (`migrateSessionToTinyMemory` + `/memory migrate [sessionId]`): migrates existing session `01a27c6b-bbd8-7556-995c-ecb7647d80d2` (`/home/kannie/marauder`: `HANDOFF.md` + milestone non-auto-frame fold summaries + anchored facts with computed `prov:`) idempotently into `~/.tinymemory/memories/<marauder-slug>/` with `0` `dream` debt.
+  - Upstream CJK/substring-compatible `searchTinyMemories` (tags 5 / title 3 / body sqrt + 90d recency decay + verified provenance boost + 100% `STALE` suppression) + stock `pi/extensions/tinymemory.ts` conflict detection in `/memory status`.
+- **Hot-Path I/O Overhaul (`extensions/v4-paging.ts`, `extensions/memory-bridge.ts`, `extensions/index.ts`)**:
+  - `v4-paging.ts`: defer `v4-paging.json` checkpointing on `tool_result` (`deferCheckpoint: true` in `index.ts`, flushed on `agent_end`/`session_shutdown`); skip `obs_NNN.txt` disk writes for non-foldable refs; buffer foldable text writes lazily until fold/flush/page-in; `O(1)` `refsByArtifact` and `manifestIndexByRefId` indices; remove per-call `mkdirSync`.
+  - `memory-bridge.ts`: `memRoot` `mtimeNs`-gated directory cache in `computeTinyStoreStamp` (`0` `readdirSync` calls warm, `<10 us`).
+  - `index.ts`: binary-search `active` from `lastIndexedEntryId` in `indexActiveDeltaEntries` + cached `transcriptPathExists`.
+  - `footer.ts`: slim Row 1 right to `🪚 ⟲<folds>` + unified `M<n>[!<stale>]` + active alerts only (`EMG:<n>`, `LL!`), dropping duplicate `✎` and noisy `⚑` / `HO` / `reset?` / `⚠pending`.
+
+### 6.2 Bleeding-Edge Performance & Competency Verification Gates (`$0` Live API Spend)
+- `npm run bench:lifecycle` (`scripts/bench-lifecycle.ts`): V8 TurboFan warmup + live checksum sink (`JE-M1..M3`), nanosecond HDR distributions (`p50/p95/p99/max/MAD`) across all 7 lifecycle hooks (50 / 200 / 500 turns), deterministic syscall/I/O counters (`gitSpawns`, `fsReads`, `fsWrites`, `fsStats`, `fsReaddirs`, `bytesWritten`), `--expose-gc` heap & GC pause telemetry (`JE-M10..M11`), and 9-round bootstrap confidence intervals. Gate: **200t full-hook p50 <= 0.60 ms/turn** (vs `2.51 ms/turn` in v5.4), `session_start <= 8 ms` cold / `<= 1.5 ms` cached.
+- `npm run bench:memory` (`scripts/bench-memory.ts` v2): `MemoryAgentBench` competencies (AR incl. CJK, TTL + legacy/session migration, CR/SF 100% stale suppression + `0` `tinymemory dream` debt verified against live Rust binary, `PlanFence` handoff `CURRENT`/`MOVED`), `0` KV-cache breaks, `<=0` startup prompt+schema token delta.
+- `npm run bench:holdout` (`scripts/replay-v51-holdout.ts`): bounded streaming/capped reads so full real-corpus counterfactual replay finishes deterministically in **<=10 s** (was `>60 s` timeout).
+- `npm run check`: 100% `tsc --noEmit` + all unit & simulation suites pass.
+
+### 6.3 Verified v5.5 Results (`$0` Live API Spend)
+- `npm run check`: **191/191 tests (58 suites)**, `tsc --noEmit` clean.
+- `npm run bench:lifecycle`: `session_start` **22.72 ms cold / 1.551 ms warm p50**; 200t `tool_call` **0.274 ms p50**, `tool_result` **0.230 ms p50 / 0.381 ms p95**, `turn_end` **0.732 ms p50**, combined **1.259 ms/turn p50**; **0** mid-turn ref or checkpoint disk writes across 50/200/500 turns; `read_ref({query})` **0.823 ms p50**; `/handoff` **17.14 ms**.
+- `npm run bench:memory`: startup delta **−24 chars (−6 tok)**; token rent **99.77%–99.96%** reduction; stale suppression **100%** (5/5); **0** cache breaks; **0** dream debt after 20 handoff updates; CJK recall **true**; in-process load+verify **0.85 ms** (**29.2×** vs CLI); `mtimeNs` check **53.27 µs**; handoff freshness **46.2 µs**.
+- `npm run bench:holdout` (~10 s default, `--full` for full corpus): **0 regressions** across all 5 regimes (**−3.25% to −5.95%** sealed holdout billed eq).
+- Real session `01a27c6b-bbd8-7556-995c-ecb7647d80d2` (`/home/kannie/marauder`) migrated idempotently into `~/.tinymemory/memories/marauder-c7df1c9e/` and synced to `origin/main`.
+
