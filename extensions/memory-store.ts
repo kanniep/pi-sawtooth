@@ -55,6 +55,7 @@ import { redactSecrets, scanForSecrets } from "./secret-scan.ts";
 export { redactSecrets, scanForSecrets, redactSecretsSameLength, type SecretScanResult } from "./secret-scan.ts";
 import {
 	computeFileProvenance,
+	inferAnchorSymbol,
 	normalizeRepoRelPath,
 	readGitHeadFast,
 	resolveWorkspaceIdentity,
@@ -432,24 +433,49 @@ const SLOT_STOPWORDS = new Set([
 	"via", "per", "not", "all", "are", "was", "has", "have", "instead",
 ]);
 
-function significantTitleTokens(title: string): string[] {
-	return normTitle(title)
-		.split(" ")
-		.filter((w) => (w.length >= 2 || /[^\x00-\x7f]/.test(w)) && !SLOT_STOPWORDS.has(w));
+function significantTitleTokens(title: string, excludeTokens?: ReadonlySet<string>): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const push = (raw: string): void => {
+		const w = /^[a-z]+$/.test(raw) ? stemAscii(raw) : raw;
+		if ((w.length < 2 && !/[^\x00-\x7f]/.test(w)) || SLOT_STOPWORDS.has(w) || excludeTokens?.has(w)) return;
+		if (!seen.has(w)) {
+			seen.add(w);
+			out.push(w);
+		}
+	};
+	for (const raw of title.split(/[^A-Za-z0-9_\p{L}\p{N}]+/u)) {
+		if (!raw) continue;
+		const full = raw.toLowerCase().replace(/_/g, "");
+		if (full) push(full);
+		// Also emit camelCase/snake_case subtokens so e.g. findVideoFilesForCode overlaps with code/file.
+		const parts = raw
+			.replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+			.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+			.replace(/_/g, " ")
+			.toLowerCase()
+			.split(/\s+/)
+			.filter(Boolean);
+		if (parts.length > 1) {
+			for (const p of parts) push(p);
+		}
+	}
+	return out;
 }
 
-function hasDecisionSubjectOverlap(aTitle: string, bTitle: string): boolean {
-	const aToks = significantTitleTokens(aTitle);
-	const bToks = significantTitleTokens(bTitle);
+function hasDecisionSubjectOverlap(aTitle: string, bTitle: string, strict = false, excludeTokens?: ReadonlySet<string>): boolean {
+	const aToks = significantTitleTokens(aTitle, excludeTokens);
+	const bToks = significantTitleTokens(bTitle, excludeTokens);
 	if (aToks.length === 0 || bToks.length === 0) return false;
 	const bSet = new Set(bToks);
 	let shared = 0;
-	for (const t of new Set(aToks)) {
+	for (const t of aToks) {
 		if (bSet.has(t)) shared++;
 	}
-	if (shared >= 2) return true;
+	const minShared = strict ? 3 : 2;
+	if (shared >= minShared) return true;
 	const union = new Set([...aToks, ...bToks]).size;
-	return union > 0 && shared / union >= 0.35;
+	return union > 0 && shared / union >= (strict ? 0.45 : 0.35);
 }
 
 function decisionSymbolAnchorKey(mem: MemoryEntry): string | null {
@@ -457,6 +483,41 @@ function decisionSymbolAnchorKey(mem: MemoryEntry): string | null {
 	const anchors = extractProvAnchors(mem.prov).filter((x) => x.includes("#"));
 	if (anchors.length === 0) return null;
 	return (mem.branch ?? "") + "|" + anchors.join("|");
+}
+
+function isTestFilePath(p: string): boolean {
+	return /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[^/.]+$/i.test(p);
+}
+
+/** v6.8 same-session file-level decision bucket key (dedups iterative fold refinements on the same file). */
+function decisionPrimaryFileKey(mem: MemoryEntry): string | null {
+	if (mem.type !== "fact" || !mem.title.startsWith("DECISION:") || !mem.session) return null;
+	const files = Array.from(
+		new Set(
+			extractProvAnchors(mem.prov)
+				.map((a) => {
+					const h = a.indexOf("#");
+					return h >= 0 ? a.slice(0, h) : a;
+				})
+				.filter(Boolean),
+		),
+	).sort();
+	if (files.length === 0) return null;
+	const nonTests = files.filter((f) => !isTestFilePath(f));
+	const primary = nonTests.length > 0 ? nonTests : files;
+	return mem.session + "|" + (mem.branch ?? "") + "|" + primary.join("|");
+}
+
+function pathSegmentStopTokens(fileKey: string): Set<string> {
+	const out = new Set<string>();
+	for (const part of fileKey.split(/[^A-Za-z0-9]+/)) {
+		const w = part.toLowerCase();
+		if (w.length >= 2) {
+			out.add(w);
+			if (/^[a-z]+$/.test(w)) out.add(stemAscii(w));
+		}
+	}
+	return out;
 }
 
 function normSlotVal(s?: string): string {
@@ -488,10 +549,14 @@ export function sameSlot(a: MemoryEntry, b: MemoryEntry): boolean {
 	if (aKey !== null && aKey === decisionSymbolAnchorKey(b)) {
 		return hasDecisionSubjectOverlap(a.title, b.title);
 	}
+	const aFileKey = decisionPrimaryFileKey(a);
+	if (aFileKey !== null && aFileKey === decisionPrimaryFileKey(b)) {
+		return hasDecisionSubjectOverlap(a.title, b.title, true, pathSegmentStopTokens(aFileKey));
+	}
 	return false;
 }
 
-/** O(N) slot collapse using hash buckets (handoff, explicit slot+scope, title+branch+scope, and symbol-anchored decision buckets). */
+/** O(N) slot collapse using hash buckets (handoff, explicit slot+scope, title+branch+scope, symbol-anchored & primary-file decision buckets). */
 export function collapseSuperseded(mems: MemoryEntry[]): MemoryEntry[] {
 	if (mems.length <= 1) return [...mems];
 	const sorted = [...mems].sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : -1));
@@ -500,6 +565,7 @@ export function collapseSuperseded(mems: MemoryEntry[]): MemoryEntry[] {
 	const seenExplicitSlot = new Set<string>();
 	const seenTitle = new Set<string>();
 	const decisionBySym = new Map<string, MemoryEntry[]>();
+	const decisionByFile = new Map<string, MemoryEntry[]>();
 
 	for (const m of sorted) {
 		const branch = m.branch ?? "";
@@ -528,6 +594,18 @@ export function collapseSuperseded(mems: MemoryEntry[]): MemoryEntry[] {
 			}
 			if (bucket) bucket.push(m);
 			else decisionBySym.set(scopedSymKey, [m]);
+		}
+
+		const fileKey = decisionPrimaryFileKey(m);
+		if (fileKey !== null) {
+			const scopedFileKey = scope + "|" + fileKey;
+			const bucket = decisionByFile.get(scopedFileKey);
+			const stop = pathSegmentStopTokens(fileKey);
+			if (bucket && bucket.some((k) => hasDecisionSubjectOverlap(k.title, m.title, true, stop))) {
+				continue;
+			}
+			if (bucket) bucket.push(m);
+			else decisionByFile.set(scopedFileKey, [m]);
 		}
 
 		seenTitle.add(titleKey);
@@ -811,6 +889,22 @@ export function verifyMemory(mem: MemoryEntry, cwd: string): MemoryVerifyStatus 
 	return verifyProvenanceSpecs(mem.prov, cwd).status;
 }
 
+/** Human-facing list badge: distinguishes intentional file-less rules/sessions from unanchored code facts. */
+export function formatMemoryStatusBadge(mem: MemoryEntry, status: MemoryVerifyStatus): string {
+	if (status !== "UNVERIFIED") return status;
+	if (mem.type === "session") return "SESSION";
+	if (
+		mem.slugDir === "_global" ||
+		mem.category === "user" ||
+		mem.category === "feedback" ||
+		mem.category === "reference" ||
+		mem.tags.includes("must")
+	) {
+		return "RULE";
+	}
+	return "UNVERIFIED";
+}
+
 const INJECTION_RE =
 	/(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|system\s+prompt|you\s+are\s+now\s+|disregard\s+all\s+|jailbreak|<\/?(?:system|assistant|tool_call|instructions)[^>]*>)/gi;
 
@@ -944,7 +1038,9 @@ export function saveMemory(mem: MemoryEntry, slug: string, opts?: SaveMemoryOpti
 
 		if (matchingSlot.length > 0 && !prepared.supersedes) {
 			const latestOld = [...matchingSlot].sort((a, b) => b.created - a.created)[0]!;
-			prepared.supersedes = latestOld.id;
+			if ((prepared.created || Date.now()) >= latestOld.created) {
+				prepared.supersedes = latestOld.id;
+			}
 		}
 
 		let id = prepared.id;
@@ -1066,13 +1162,16 @@ export function saveHumanMemory(input: SaveHumanMemoryInput): SaveMemoryResult &
 	}
 	const prov: string[] = [];
 	const normFiles: string[] = [];
+	const autoCtx = [input.title, input.text].filter(Boolean).join(" ");
 	for (const rawFile of input.files ?? []) {
 		const trimmed = rawFile.trim();
 		if (!trimmed) continue;
+		const hasExplicitSym = trimmed.includes("#");
 		const fp = computeFileProvenance(input.cwd, trimmed);
-		normFiles.push(fp.symbol ? fp.path + "#" + fp.symbol : fp.path);
+		const sym = hasExplicitSym ? fp.symbol : inferAnchorSymbol(input.cwd, fp.path, autoCtx);
+		normFiles.push(sym ? fp.path + "#" + sym : fp.path);
 		if (fp.exists) {
-			prov.push(fp.symbol ? fp.path + "#" + fp.symbol + "@" + fp.sha256_12 + ":" + fp.size : fp.prov);
+			prov.push(sym ? fp.path + "#" + sym + "@" + fp.sha256_12 + ":" + fp.size : fp.prov);
 		}
 	}
 	const now = new Date();
@@ -1878,10 +1977,7 @@ export function stemAscii(word: string): string {
 		}
 		return s;
 	}
-	if (s.length >= 5 && (s.endsWith("ches") || s.endsWith("shes") || s.endsWith("xes") || s.endsWith("zes"))) {
-		return s.slice(0, -2);
-	}
-	if (s.length >= 5 && s.endsWith("es") && !s.endsWith("ees")) {
+	if (s.length >= 5 && (s.endsWith("ches") || s.endsWith("shes") || s.endsWith("xes") || s.endsWith("zzes") || s.endsWith("sses"))) {
 		return s.slice(0, -2);
 	}
 	if (s.length >= 4 && s.endsWith("s")) {
@@ -3116,8 +3212,13 @@ export function diagnoseMemoryStore(cwd: string, home = memoryStoreHome()): Memo
 		}
 	}
 	for (const m of mems) {
-		if (m.type === "session") counts.sessions++;
 		if (m.slugDir === "_global") counts.global++;
+		if (m.type === "session") {
+			counts.sessions++;
+			// Historical session snapshots (handoffs, milestones, migrated sessions) are aged by prune,
+			// not live code invariants — don't emit false-positive anchor-drift warnings for them.
+			continue;
+		}
 		const st = verifyMemory(m, cwd);
 		if (st === "VERIFIED-CURRENT") counts.verified++;
 		else if (st === "MODIFIED-SYMBOL-PRESENT") {

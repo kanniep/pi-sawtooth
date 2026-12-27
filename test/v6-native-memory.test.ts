@@ -28,6 +28,8 @@ import {
 	findMemoryById,
 	findStaleMemoriesForPaths,
 	formatMemoryDetail,
+	formatMemoryStatusBadge,
+	ledgerEntryToFact,
 	loadMemoryCandidates,
 	loadMemoryUsage,
 	loadProjectAndGlobalMemories,
@@ -52,7 +54,8 @@ import {
 	verifyMemory,
 } from "../extensions/memory-store.ts";
 import { syncMemoryNow } from "../extensions/memory-sync.ts";
-import { computeFileProvenance } from "../extensions/repo-identity.ts";
+import { validateAndNormalizeLedgerEntries } from "../extensions/project-ledger.ts";
+import { computeFileProvenance, inferAnchorSymbol } from "../extensions/repo-identity.ts";
 import { sanitizeForIndex } from "../extensions/project-record.ts";
 import { redactSecretsSameLength } from "../extensions/secret-scan.ts";
 import { scrubAgentArtifacts } from "../extensions/secret-scrub.ts";
@@ -1445,6 +1448,209 @@ describe("v6.6 aborted-tool pairing + recall-artifact secret redaction", () => {
 			assert.ok(!readFileSync(ckptFile, "utf8").includes("Synth98765"));
 			assert.ok(!readFileSync(sessFile, "utf8").includes("Synth98765"));
 			assert.equal(scrubAgentArtifacts(root, { apply: false, sessions: true }).filesWithSecrets, 0);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v6.8 auto-symbol anchoring, same-session dedup, session !stale exclusion & ledger ergonomics", () => {
+	it("auto-infers #symbol on bare file anchors so unrelated file edits stay MODIFIED-SYMBOL-PRESENT instead of STALE", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			writeFileSync(
+				join(repo, "db.ts"),
+				"export function getReviewQueue(limit: number) { return limit; }\nexport function unrelatedHelper() { return 1; }\n",
+			);
+			assert.equal(inferAnchorSymbol(repo, "db.ts", "Push active-download filter into getReviewQueue SQL"), "getReviewQueue");
+
+			const entries = validateAndNormalizeLedgerEntries(repo, [
+				{
+					kind: "DECISION",
+					choice: "Push active-download filter into getReviewQueue SQL",
+					why: "Avoid pagination mismatches",
+					files: ["db.ts"],
+				},
+			]);
+			assert.equal(entries[0]!.files?.[0], "db.ts#getReviewQueue");
+			const fact = ledgerEntryToFact(entries[0]!, { project: slug.name, session: "sess-a" });
+			assert.ok(fact.prov?.[0]?.startsWith("db.ts#getReviewQueue@"), JSON.stringify(fact.prov));
+			saveMemory(fact, slug.slug, { home, archiveSuperseded: true });
+
+			// Unrelated edit to db.ts keeps the memory MODIFIED-SYMBOL-PRESENT (not STALE!)
+			writeFileSync(
+				join(repo, "db.ts"),
+				"export function getReviewQueue(limit: number) { return limit; }\nexport function unrelatedHelper() { return 2; }\n",
+			);
+			const loaded = loadProjectAndGlobalMemories(slug.slug, home, false);
+			assert.equal(verifyMemory(loaded[0]!, repo), "MODIFIED-SYMBOL-PRESENT");
+
+			// saveHumanMemory also auto-infers #symbol when bare path passed
+			const human = saveHumanMemory({
+				title: "Note on getReviewQueue",
+				text: "Always filter active downloads inside getReviewQueue()",
+				files: ["db.ts"],
+				cwd: repo,
+				home,
+			});
+			assert.equal(human.outcome, "saved");
+			const found = findMemoryById(loadProjectAndGlobalMemories(slug.slug, home, false), human.id).mem!;
+			assert.ok(found.prov?.[0]?.startsWith("db.ts#getReviewQueue@"), JSON.stringify(found.prov));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("auto-supersedes same-session near-duplicate file decisions while preserving unrelated decisions in the same file", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			writeFileSync(join(repo, "stream.ts"), "export function findVideoFilesForCode(c: string) { return c; }\n");
+			writeFileSync(join(repo, "stream.test.ts"), "export const t = 1;\n");
+			writeFileSync(join(repo, "reader.tsx"), "export function Reader() { return null; }\n");
+			const pStream = computeFileProvenance(repo, "stream.ts").prov;
+			const pStreamTest = computeFileProvenance(repo, "stream.test.ts").prov;
+			const pReader = computeFileProvenance(repo, "reader.tsx").prov;
+			const t0 = Date.now();
+
+			saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: Bound reader chapter query retry to 5 and wire alternative search button",
+					tags: ["sawtooth", "decision"],
+					session: "sess-1",
+					created: t0,
+					createdRaw: new Date(t0).toISOString(),
+					prov: [pReader],
+					body: "choice: retry 5\nwhy: avoid infinite retry\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			const r2 = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: Bound reader chapter retries to 5 and expose alternative sources modal",
+					tags: ["sawtooth", "decision"],
+					session: "sess-1",
+					created: t0 + 1000,
+					createdRaw: new Date(t0 + 1000).toISOString(),
+					prov: [pReader],
+					body: "choice: retries 5 + modal\nwhy: avoid infinite retry\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			assert.equal(r2.archived.length, 1);
+
+			saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: Reject empty/whitespace code in findVideoFilesForCode",
+					tags: ["sawtooth", "decision"],
+					session: "sess-1",
+					created: t0 + 2000,
+					createdRaw: new Date(t0 + 2000).toISOString(),
+					prov: [pStream],
+					body: "choice: reject empty code\nwhy: avoid empty substring match\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			const s2 = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: Reject short/blank codes in stream file resolution",
+					tags: ["sawtooth", "decision"],
+					session: "sess-1",
+					created: t0 + 3000,
+					createdRaw: new Date(t0 + 3000).toISOString(),
+					prov: [pStream, pStreamTest],
+					body: "choice: reject short/blank codes\nwhy: avoid arbitrary video streaming\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			assert.equal(s2.archived.length, 1);
+
+			// Unrelated decision in the same file MUST NOT be superseded
+			const unrelated = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: Enforce Range header byte-offset bounds on HTTP responses",
+					tags: ["sawtooth", "decision"],
+					session: "sess-1",
+					created: t0 + 4000,
+					createdRaw: new Date(t0 + 4000).toISOString(),
+					prov: [pStream],
+					body: "choice: clamp byte ranges\nwhy: prevent 416 errors\n",
+				},
+				slug.slug,
+				{ home, archiveSuperseded: true },
+			);
+			assert.equal(unrelated.archived.length, 0);
+
+			const active = loadProjectAndGlobalMemories(slug.slug, home, false);
+			assert.equal(active.length, 3);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("excludes historical session snapshots from doctor stale warnings, distinguishes RULE/SESSION badges, and raises ledger file cap to 8", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
+			const provA = computeFileProvenance(repo, "a.ts").prov;
+			saveMemory(
+				{
+					id: "",
+					type: "session",
+					title: "migrated-session-deadbeef",
+					tags: ["sawtooth", "migrated", "milestone"],
+					created: Date.now(),
+					createdRaw: new Date().toISOString(),
+					prov: [provA],
+					body: "Historical snapshot\n",
+				},
+				slug.slug,
+				{ home },
+			);
+			writeFileSync(join(repo, "a.ts"), "export const a = 2;\n");
+			const rep = diagnoseMemoryStore(repo, home);
+			assert.equal(rep.counts.sessions, 1);
+			assert.equal(rep.counts.stale, 0);
+			assert.equal(rep.issues.some((i) => i.kind === "stale_anchor"), false);
+
+			assert.equal(
+				formatMemoryStatusBadge({ id: "1", type: "fact", title: "x", tags: ["sawtooth", "feedback"], category: "feedback", created: 0, createdRaw: "", body: "" }, "UNVERIFIED"),
+				"RULE",
+			);
+			assert.equal(
+				formatMemoryStatusBadge({ id: "2", type: "session", title: "handoff", tags: ["sawtooth", "handoff"], created: 0, createdRaw: "", body: "" }, "UNVERIFIED"),
+				"SESSION",
+			);
+			assert.equal(
+				formatMemoryStatusBadge({ id: "3", type: "fact", title: "x", tags: ["sawtooth", "project"], category: "project", created: 0, createdRaw: "", body: "" }, "UNVERIFIED"),
+				"UNVERIFIED",
+			);
+
+			for (let i = 1; i <= 6; i++) writeFileSync(join(repo, "f" + i + ".ts"), "export const x" + i + " = " + i + ";\n");
+			const six = validateAndNormalizeLedgerEntries(repo, [
+				{ kind: "DECISION", choice: "Use strict typing", why: "catch bugs", files: ["f1.ts", "f2.ts", "f3.ts", "f4.ts", "f5.ts", "f6.ts"] },
+			]);
+			assert.equal(six[0]!.files?.length, 6);
+			assert.throws(
+				() => validateAndNormalizeLedgerEntries(repo, [{ kind: "MUST", choice: "wrong field" }]),
+				/verbatim quote.*not choice/i,
+			);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

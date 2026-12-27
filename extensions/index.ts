@@ -132,6 +132,7 @@ import {
 	findStaleMemoriesForPaths,
 	formatMemoryDetail,
 	formatMemoryDoctorReport,
+	formatMemoryStatusBadge,
 	isMemoryStoreEnabled,
 	ledgerEntryToFact,
 	loadMemoryCandidates,
@@ -508,7 +509,7 @@ const LedgerWriteItemSchema = Type.Object({
 	kind: Type.Union([Type.Literal("MUST"), Type.Literal("DECISION"), Type.Literal("DEAD_END")]),
 	quote: Type.Optional(Type.String({ description: "Exact verbatim user constraint quote (MUST)." })),
 	sourceId: Type.Optional(Type.Integer({ minimum: 0, description: "Entry #id containing the verbatim MUST quote." })),
-	files: Type.Optional(Type.Array(Type.String(), { maxItems: 4, description: 'Repo files or "path#symbol" anchors.' })),
+	files: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: 'Repo files or "path#symbol" anchors.' })),
 	choice: Type.Optional(Type.String({ description: "Chosen design/invariant (DECISION)." })),
 	why: Type.Optional(Type.String({ description: "Rationale (DECISION)." })),
 	tried: Type.Optional(Type.String({ description: "Rejected approach (DEAD_END)." })),
@@ -757,13 +758,29 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		repoEditsThisSession: number;
 	} | null = null;
 
+	let lastExternalMemSyncAt = 0;
+
 	/** Sub-10us mtime-gated live reload so mid-session writes & synced remote updates appear immediately. */
 	function refreshMemStoreIfChanged(force = false): void {
 		if (!memStore) return;
 		const nextStamp = computeMemoryStoreStamp(memStore.slug.slug);
 		if (force || nextStamp !== memStore.stamp) {
+			const externalChange = !force && nextStamp !== memStore.stamp;
 			memStore.mems = loadProjectAndGlobalMemories(memStore.slug.slug);
 			memStore.stamp = computeMemoryStoreStamp(memStore.slug.slug);
+			if (externalChange && Date.now() - lastExternalMemSyncAt >= 30_000) {
+				try {
+					const st = getMemorySyncStatus();
+					if (st.gitInitialized && st.dirtyCount > 0) {
+						lastExternalMemSyncAt = Date.now();
+						memorySyncStateCache = "dirty";
+						memorySyncCountCache = st.dirtyCount;
+						triggerBackgroundMemorySync("push");
+					}
+				} catch {
+					/* best effort */
+				}
+			}
 		}
 	}
 
@@ -920,7 +937,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			for (const mem of memStore.mems) {
 				if (mem.type === "session" && mem.tags.includes("handoff")) continue;
 				total += 1;
-				if (verifyMemory(mem, cwd) === "STALE") stale += 1;
+				// Historical session snapshots (milestones/migrated) don't trip the live-invariant !stale badge.
+				if (mem.type !== "session" && verifyMemory(mem, cwd) === "STALE") stale += 1;
 			}
 			const teamPath = resolveTeamLedgerPath(cwd);
 			if (teamPath && existsSync(teamPath)) {
@@ -1907,11 +1925,15 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					badge: staleCount > 0 ? "STALE" : "VERIFIED-CURRENT",
 					details: { source: sourceLabel, ...staleDetails, lines: `${s}-${e}/${total}` },
 				});
+				const remediateHint =
+					staleCount > 0
+						? `\n\n[remediate: /memory verify <id>|--all, /memory prune, or CLI sawtooth-memory verify|archive|prune|doctor|sync]`
+						: "";
 				return {
 					content: [
 						{
 							type: "text",
-							text: `[Project Ledger | ${entries.length} entries | ${sourceLabel}]\n${body}`,
+							text: `[Project Ledger | ${entries.length} entries | ${sourceLabel}]\n${body}${remediateHint}`,
 						},
 					],
 					details: { found: true, entries: entries.length, path: sourceLabel },
@@ -3478,7 +3500,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					return;
 				}
 				const lines = mems.slice(0, 15).map((mem) => {
-					const v = verifyMemory(mem, ctx.cwd);
+					const v = formatMemoryStatusBadge(mem, verifyMemory(mem, ctx.cwd));
 					const scopeTag = mem.slugDir === "_global" ? "[global] " : "";
 					const archTag = mem.archived ? "[archived] " : "";
 					return `${archTag}${scopeTag}[${mem.type}] [${v}] ${sanitizeMemoryLine(mem.title, 84)} (${mem.id})`;

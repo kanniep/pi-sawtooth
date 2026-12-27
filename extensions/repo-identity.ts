@@ -302,6 +302,66 @@ function escapeRegex(s: string): string {
 	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const AUTO_SYMBOL_STOP = new Set([
+	"http", "https", "json", "html", "css", "sql", "api", "url", "uri", "cli", "uuid", "utf8", "utf",
+	"todo", "fixme", "note", "decision", "dead_end", "must", "readme", "true", "false", "null",
+	"undefined", "function", "return", "const", "async", "await", "import", "export", "class",
+	"interface", "type", "string", "number", "boolean", "error", "array", "object", "promise",
+	"record", "response", "request", "date", "math", "set", "map", "buffer", "process", "console",
+]);
+
+/**
+ * v6.8 Auto-symbol anchoring: when a caller anchors a bare file path without `#symbol`,
+ * infer a real symbol mentioned in the decision/memory context that actually exists in the file.
+ * Uses the stat-cached file reader; returns undefined if no high-confidence symbol matches.
+ */
+export function inferAnchorSymbol(cwd: string, rawPath: string, contextText: string): string | undefined {
+	if (!contextText || !rawPath) return undefined;
+	const relPath = normalizeRepoRelPath(cwd, rawPath);
+	const abs = isAbsolute(relPath) ? relPath : join(cwd, relPath);
+	const info = getCachedFileHash(abs, true);
+	if (!info?.text || info.text.length === 0 || info.text.length > 512_000) return undefined;
+	const text = info.text;
+
+	const seen = new Set<string>();
+	const tier1: string[] = [];
+	const tier2: string[] = [];
+	const push = (bucket: string[], raw: string): void => {
+		const id = raw.trim();
+		if (id.length < 3 || id.length > 60 || seen.has(id)) return;
+		if (AUTO_SYMBOL_STOP.has(id.toLowerCase())) return;
+		seen.add(id);
+		bucket.push(id);
+	};
+
+	// Tier 1: explicit backticked identifiers or fn() call mentions
+	for (const m of contextText.matchAll(/`([A-Za-z_][A-Za-z0-9_]{2,60})`|\b([A-Za-z_][A-Za-z0-9_]{2,60})\s*\(/g)) {
+		push(tier1, m[1] ?? m[2] ?? "");
+	}
+	// Tier 2: camelCase, PascalCase (2+ humps), or snake_case identifiers
+	for (const m of contextText.matchAll(/\b([a-z][a-z0-9]*[A-Z][A-Za-z0-9]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[a-z][a-z0-9]*_[a-z0-9_]+)\b/g)) {
+		const id = m[1] ?? "";
+		if (id.length >= 4) push(tier2, id);
+	}
+
+	const candidates = [...tier1, ...tier2];
+	if (candidates.length === 0) return undefined;
+
+	// Prefer a definition site in the file, then fall back to any exact word-boundary occurrence.
+	for (const sym of candidates) {
+		const esc = escapeRegex(sym);
+		const defRe = new RegExp(
+			`(?:^|[^A-Za-z0-9_])(?:function|class|interface|type|const|let|var|def|fn|struct|enum|trait|impl)\\s+${esc}\\b|^\\s*(?:export\\s+)?(?:default\\s+)?(?:public|private|protected|static|async|get|set)?\\s*${esc}\\s*\\(`,
+			"m",
+		);
+		if (defRe.test(text)) return sym;
+	}
+	for (const sym of candidates) {
+		if (new RegExp(`\\b${escapeRegex(sym)}\\b`).test(text)) return sym;
+	}
+	return undefined;
+}
+
 /** Compute deterministic LF-normalized provenance `relPath@sha12:bytes` for a file or `file#symbol`. */
 export function computeFileProvenance(cwd: string, fileSpec: string): FileProvenance {
 	const hashIdx = fileSpec.indexOf("#");

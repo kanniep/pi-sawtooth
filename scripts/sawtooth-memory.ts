@@ -39,6 +39,7 @@ import {
 	findMemoryById,
 	formatMemoryDetail,
 	formatMemoryDoctorReport,
+	formatMemoryStatusBadge,
 	loadMemoryCandidates,
 	loadProjectAndGlobalMemories,
 	memoryStoreHome,
@@ -232,7 +233,7 @@ function main(): void {
 			console.log("(no matching memories)");
 		} else {
 			for (const m of mems) {
-				const st = verifyMemory(m, cwd);
+				const st = formatMemoryStatusBadge(m, verifyMemory(m, cwd));
 				const scope = m.slugDir === "_global" ? "[global] " : "";
 				const arch = m.archived ? "[archived] " : "";
 				console.log(arch + scope + "[" + m.type + "] [" + st + "] " + sanitizeMemoryLine(m.title, 90) + " (" + m.id + ")");

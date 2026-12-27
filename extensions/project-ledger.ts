@@ -23,6 +23,7 @@ import { dirname, join } from "node:path";
 import { tokenizeCodeQuery } from "./project-record.ts";
 import {
 	computeFileProvenance,
+	inferAnchorSymbol,
 	lfNormalizeBuffer,
 	normalizeRepoRelPath,
 	readGitHeadFast,
@@ -262,7 +263,7 @@ export function validateAndNormalizeLedgerEntries(cwd: string, inputs: LedgerEnt
 			}
 		} else if (input.kind === "MUST") {
 			if (!input.quote || !input.quote.trim()) {
-				throw new Error("MUST entry requires a non-empty verbatim quote.");
+				throw new Error('MUST entry requires a non-empty verbatim quote (put the exact standing rule in quote:"...", not choice).');
 			}
 			if (input.sourceText != null) {
 				const nq = normWs(input.quote);
@@ -276,10 +277,15 @@ export function validateAndNormalizeLedgerEntries(cwd: string, inputs: LedgerEnt
 				}
 			}
 		}
-		const files = (input.files ?? []).slice(0, 4).map((f) => {
+		const contextText = [input.choice, input.tried, input.quote, input.why, input.failedBecause]
+			.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+			.join(" ");
+		const files = (input.files ?? []).slice(0, 8).map((f) => {
 			const i = f.indexOf("#");
 			const p = normalizeRepoRelPath(cwd, i >= 0 ? f.slice(0, i) : f);
-			return i >= 0 ? `${p}#${f.slice(i + 1)}` : p;
+			if (i >= 0) return `${p}#${f.slice(i + 1)}`;
+			const inferred = inferAnchorSymbol(cwd, p, contextText);
+			return inferred ? `${p}#${inferred}` : p;
 		});
 		const prov = files.map((f) => computeFileProvenance(cwd, f).prov);
 		const provisional: LedgerEntry = {
@@ -311,8 +317,9 @@ export function validateAndNormalizeLedgerEntries(cwd: string, inputs: LedgerEnt
 		if (lineCount > 10) {
 			throw new Error(`Ledger ${entry.kind} entry exceeds the 10-line cap (${lineCount} lines). Trim it before writing.`);
 		}
-		if (block.length > 600) {
-			throw new Error(`Ledger ${entry.kind} entry exceeds the 600-char cap (${block.length} chars). Trim it before writing.`);
+		const charCap = files.length > 4 ? 1000 : 600;
+		if (block.length > charCap) {
+			throw new Error(`Ledger ${entry.kind} entry exceeds the ${charCap}-char cap (${block.length} chars). Trim it before writing.`);
 		}
 		normalized.push(entry);
 	}
