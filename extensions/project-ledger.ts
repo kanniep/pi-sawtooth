@@ -453,6 +453,7 @@ export interface HandoffInput {
 	repo?: HandoffRepoSnapshot;
 	musts?: LedgerEntry[];
 	state?: string;
+	stateIsPriorFold?: boolean;
 	recentActivity?: string[];
 	deadEnds?: LedgerEntry[];
 	nextStep?: string;
@@ -610,7 +611,10 @@ export function compileHandoffPacket(input: HandoffInput): string {
 		);
 	}
 	if (input.state) {
-		pushSection("## State (VERIFIED vs OPEN + next)", sanitizeHandoffState(input.state, 12, 160).split("\n").filter(Boolean), 12);
+		const heading = input.stateIsPriorFold
+			? "## Prior Fold Summary (predates post-fold activity above)"
+			: "## State (VERIFIED vs OPEN + next)";
+		pushSection(heading, sanitizeHandoffState(input.state, 12, 160).split("\n").filter(Boolean), 12);
 	}
 	if (input.deadEnds?.length) {
 		pushSection(

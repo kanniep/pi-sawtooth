@@ -1,6 +1,6 @@
 # pi-sawtooth
 
-**Cache-aware working memory for long Pi sessions.**
+**Sawtooth context compaction + native cross-session memory for Pi.**
 
 `pi-sawtooth` is a self-managed context extension for [Pi](https://github.com/earendil-works/pi-mono). It keeps long coding sessions on a **15% working-memory budget floor** (EOQ may raise it on 1M/200k windows when cheaper) while protecting your provider's prompt cache — so compacting context actually *saves* money and turns instead of quietly costing more.
 
@@ -52,7 +52,7 @@ Standard compaction on long sessions usually falls into one of three traps:
 - **Lossless recall** — folded messages remain on disk and are retrievable by span or grep.
 - **Local image snapshots** — `{"type":"image","path":"..."}` inputs are pinned to session-local snapshots across rewrites, resumes, and reverts; raw JSONL stays free of base64 payloads.
 - **Per-turn fast path (`v5.0`)** — content-verified `WeakMap` message token/fingerprint cache, 3-tier `O(1) / O(Δ) / O(N)` `syncFromSession`, turn-deduped/dirty-gated rent checkpoints, and a `>=92%` overflow emergency sweep.
-- **Two-tier cross-session continuity (`v5.0`)** — zero dynamic startup prompt tokens. Local BM25 session shards (`ProjectRecordStore`) and a repo-verified `LEDGER.md` (`MUST` verbatim check + live SHA-256/`#symbol` staleness verification) are pulled on demand via `read_ref` (`query`, `id:"ledger"`, `id:"handoff"`, `sessionId`) and updated via `compact_context({ledger:[...]})`.
+- **Two-tier cross-session continuity (`v5.0`, native store since `v6.0`)** — zero dynamic startup prompt tokens. Local BM25 session shards (`ProjectRecordStore`) and repo-verified durable facts (`MUST` verbatim check + live SHA-256/`#symbol` staleness verification) live in `~/.pi/agent/memory` (optional read-only team `.pi/LEDGER.md` still merged) and are pulled on demand via `read_ref` (`query`, `id:"ledger"`, `id:"handoff"`, `sessionId`) and updated via `compact_context({ledger:[...]})`.
 - **Edit-aware provenance & supersession (`v5.1`)** — canonical repo-relative path keys, separated read/write namespaces, full `cmd:`/`search:` SHA-256 keying, workspace-epoch fault isolation, and nested `codemode` child-call provenance eliminate 90%+ false page faults and let superseded snapshots exit the hot window after 2 turns without ever breaking prefix-cache monotonicity.
 - **Compaction livelock governor (`v5.1`)** — tracks unseen tool-output hashes and mutating writes across fold epochs (`arXiv:2612.29384`); applies Stage-1 temporary working-set relief on epoch 2 and a Stage-2 loop-breaker warning (`LL!`) on epoch `>= 3`, plus live `usage.cacheWrite > 0` surcharge detection and deterministic unverified-path fold warnings.
 - **U-curve reset advisor (`v5.0`)** — emits a cooldown-gated `[m]` tip when multi-fold depth, repeated failed commands, or topic shifts indicate a fresh session is cleaner (and clears automatically after a clean fold below budget).
@@ -60,7 +60,7 @@ Standard compaction on long sessions usually falls into one of three traps:
 - **Image paging & scoped exploration (`v5.2`)** — large image tool results are archived and folded with a recall handle; `read_ref` returns the image block on demand. `/frame open|return|status|cancel` scopes an exploration span and folds it on return with **zero** tool-schema bloat. F2 plan-anchor extraction and unverified-symbol fold warnings guard summary fidelity.
 - **Modular economics & planner (`v5.2`)** — cache pricing/budget policy (`extensions/economics.ts`) and the two-regime curation planner (`extensions/planner.ts`) are extracted from `index.ts` as pure, independently testable modules.
 - **Headless automation (`v5.3`)** — on a detected topic shift the governor auto-folds the cold exploration span behind the last condensed summary (`planAutoFrameFold`, cutoff-guarded, 8-turn cooldown, `2×` min-batch floor) at `agent_end`, and `session_shutdown` compiles a lossless `/handoff` baton for the next session. Both reuse `compact_context`/`read_ref` with **zero** new tool schemas and **zero** startup prompt bloat; the deterministic paging gate is unchanged.
-- **Native zero-dependency memory engine (`v6.0`–`v6.2`)** — self-contained markdown+YAML memory store (`~/.pi/agent/memory`, `extensions/memory-store.ts` + `extensions/memory-sync.ts`, plus standalone `sawtooth-memory` CLI for Claude Code / Codex hooks) with **0** external binaries. Separates 4 non-derivable durable categories (`user`, `feedback`, `project`, `reference`) so standing rules never decay on code refactors, combines a 12-rule fail-closed secret scanner + `<private>...</private>` firewall, bi-temporal `supersedes:` lineage, deterministic `slot` + conditional `scope` isolation, `[conflict-check]` cues, MemHouse stale-on-touch + `git mv` rename detection, GovMem `needs-review` fold candidate staging (`state/candidates.json`, zero blind auto-promotion), REM bounded milestone records + in-loop struggle-gate recall, reversible `archive/` + `restore`, L2 drill-down (`read_ref({id:"mem:<id>"})`), zero-LLM `/memory prune`, BM25F + stemming + `WeakMap` scale caches (**2.65 ms** fault-in / **50.1 ms** search at 5,000 memories), Token-Jaccard MMR & AMIE anti-crowding utility, and 3-tier SHA-256/`#symbol` verification (**100%** stale suppression). Benchmarks (`$0` API spend): **−24 chars (−6 tok)** startup prompt vs `v5.3`, **99.55%–99.96%** token-rent reduction, **100%** morphological/identifier recall, **0** prefix-cache breaks, **0** external binaries.
+- **Native zero-dependency memory engine (`v6.0`–`v6.3`)** — self-contained markdown+YAML memory store (`~/.pi/agent/memory`, `extensions/memory-store.ts` + `extensions/memory-sync.ts`, plus standalone `sawtooth-memory` CLI for Claude Code / Codex hooks) with **0** external binaries. Separates 4 non-derivable durable categories (`user`, `feedback`, `project`, `reference`) so standing rules never decay on code refactors, combines a 12-rule fail-closed secret scanner + `<private>...</private>` firewall, bi-temporal `supersedes:` lineage, deterministic `slot` + conditional `scope` isolation, `[conflict-check]` cues, MemHouse stale-on-touch + `git mv` rename detection, GovMem `needs-review` fold candidate staging (`state/candidates.json`, zero blind auto-promotion), REM bounded milestone records + in-loop struggle-gate recall, reversible `archive/` + `restore`, L2 drill-down (`read_ref({id:"mem:<id>"})`), zero-LLM `/memory prune`, BM25F + stemming + `WeakMap` scale caches (**2.65 ms** fault-in / **50.1 ms** search at 5,000 memories), Token-Jaccard MMR & AMIE anti-crowding utility, 3-tier SHA-256/`#symbol` verification (**100%** stale suppression), and `v6.3` lifecycle closure: `/memory verify` re-hashes drifted `~sym` anchors in place and follows `git mv` renames (refusing genuinely broken anchors without `--file`/`--force`), `/memory doctor` runs real diagnostics (unreadable files, drifted/stale anchors, staged candidates, legacy store, sync health), and `sawtooth-memory hook user-prompt` emits relevance-gated verified recall for Claude Code / Codex prompt hooks (silent on noise). Benchmarks (`$0` API spend): **−24 chars (−6 tok)** startup prompt vs `v5.3`, **99.55%–99.96%** token-rent reduction, **100%** morphological/identifier recall, **0** prefix-cache breaks, **0** external binaries.
 - **`[m]` budget meter** — shows context fill and suggests when to curate; includes a 3-turn grace window and a hard ceiling guard.
 
 ---
@@ -91,7 +91,7 @@ Inside Pi:
 - `/transcript` — inspect turn count, context budget, active span, and fold count.
 - `/handoff [next step]` — compile a `<=40`-line repo-verified `type: session` handoff baton in `~/.pi/agent/memory` (superseding prior same-branch handoffs into `archive/`).
 - `/ledger` — check repo-verified durable memory status across `~/.pi/agent/memory` facts and optional read-only team `.pi/LEDGER.md`.
-- `/memory [status | doctor | list [--stale|--global|--archive] | show <id> | save [--global] [--category user|feedback|project|reference] [--file <p>] [--tags a,b] [--slot k] [--scope s] <text> | candidates [promote|dismiss <id>] | archive <id> | restore <id> | prune [--apply] [--unverified-days N] | handoff [next] | migrate [sessionId] | init <git-remote-url> | sync | ui <off|events|all>]` — full native memory management, GovMem candidate review, zero-LLM staleness pruning, and multi-machine git sync (`memories/` tracked, machine-local `state/` excluded).
+- `/memory [status | doctor | list [--stale|--global|--archive] | show <id> | save [--global] [--category user|feedback|project|reference] [--file <p>] [--tags a,b] [--slot k] [--scope s] <text> | verify <id>|--all [--force] [--file p#sym] | candidates [promote|dismiss <id>] | archive <id> | restore <id> | prune [--apply] [--unverified-days N] | handoff [next] | migrate [sessionId] | init <git-remote-url> | sync | ui <off|events|all>]` — full native memory management, anchor re-verification, store diagnostics, GovMem candidate review, zero-LLM staleness pruning, and multi-machine git sync (`memories/` tracked, machine-local `state/` excluded).
 - `/footer` — toggle the sawtooth footer (off restores the stock Pi footer).
 
 ### Standalone CLI & Cross-Harness Hooks
@@ -103,7 +103,16 @@ sawtooth-memory status
 sawtooth-memory save --file src/auth.ts#verifyToken "Keep constant-time HMAC check"
 sawtooth-memory search "HMAC"
 sawtooth-memory prune --apply
+sawtooth-memory verify --all     # re-hash drifted ~sym anchors / follow git mv renames
+sawtooth-memory doctor           # diagnostics: unreadable files, stale anchors, candidates, sync health
 sawtooth-memory migrate-store    # one-time move from a legacy store directory into ~/.pi/agent/memory
+```
+
+External harness hooks (Claude Code / Codex) emit JSON `{additionalContext}`:
+
+```bash
+sawtooth-memory hook session-start --budget 3000   # SessionStart: compact verified recall
+sawtooth-memory hook user-prompt "fix the HMAC check"  # UserPromptSubmit: relevance-gated recall (silent on noise; prompt via arg or stdin JSON {prompt})
 ```
 
 ### Multi-machine sync & dotfiles managers

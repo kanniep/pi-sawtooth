@@ -1,5 +1,7 @@
 # pi-sawtooth vs pi-vctx
 
+> **Scope note:** mechanism comparison frozen at `v4.2` (historical). Since `v6.0`, pi-sawtooth also ships a native zero-dependency cross-session memory store (`~/.pi/agent/memory`) with provenance verification and git sync — see `TECHNICAL.md` §7 and `README.md`.
+
 Comparison of `pi-sawtooth v4.2` and [`pi-vctx`](https://github.com/nethangabrielb/pi-vctx) (r/PiCodingAgent post: [pi-vctx: made a Pi extension that replaces LLM compaction with disk paging + KV cache break-even math](https://www.reddit.com/r/PiCodingAgent/s/KEXKKEbQXH)).
 
 > **Scope:** mechanism comparison + published numbers. The pi-vctx benchmarks below are quoted from its post/BENCHMARK.md and have **not** been independently re-run by pi-sawtooth. Workloads, providers, and sample sizes differ, so the headline percentages are **not directly comparable**. For a controlled comparison, run both extensions on the same tasks/seeds/model billing.

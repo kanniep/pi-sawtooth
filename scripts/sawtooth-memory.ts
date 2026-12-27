@@ -21,10 +21,12 @@
  *   init [remote-url]
  *   sync
  *   migrate-store [--from <dir>] [--to <dir>]
+ *   verify [<id> | --all] [--force] [--file p#sym]
  *   hook session-start [--budget N]
+ *   hook user-prompt [prompt | stdin JSON {prompt}] [--budget N]
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -32,14 +34,17 @@ import {
 	auditAndPruneMemories,
 	buildRecallBlock,
 	detectSearchConflicts,
+	diagnoseMemoryStore,
 	dismissMemoryCandidate,
 	findMemoryById,
 	formatMemoryDetail,
+	formatMemoryDoctorReport,
 	loadMemoryCandidates,
 	loadProjectAndGlobalMemories,
 	memoryStoreHome,
 	migrateLegacyStoreDir,
 	promoteMemoryCandidate,
+	refreshMemoryProvenance,
 	resolveProjectSlug,
 	restoreMemoryById,
 	sanitizeMemoryLine,
@@ -106,12 +111,14 @@ function main(): void {
 				"sawtooth-memory — native pi-sawtooth memory CLI (zero external dependencies)",
 				"",
 				"Commands:",
-				"  status | doctor [--json]                          Show store health, provenance & sync status",
+				"  status [--json]                                   Show store counts, provenance & sync status",
+				"  doctor [--json]                                   Diagnose unreadable files, drifted/stale anchors, candidates & sync",
 				"  list [--global] [--stale] [--archive] [--json]    List memories for current repo",
 				"  search <query> [--limit N] [--json]               IDF-BM25 + provenance-verified search",
 				"  show <id-or-prefix>                               Show full L2 memory details",
 				"  save [--global] [--category user|feedback|project|reference] [--title T] [--file p#sym] [--tags a,b] [--slot k] [--scope s] <text>",
 				"  candidates [promote <id> | dismiss <id>] [--json] Review GovMem needs-review candidates",
+				"  verify [<id> | --all] [--force] [--file p#sym]    Re-hash ~sym anchors / follow git mv renames",
 				"  archive <id-or-prefix>                            Move memory to reversible archive/",
 				"  restore <id-or-prefix>                            Restore memory from archive/",
 				"  prune [--apply] [--days 30] [--unverified-days N] [--json] Audit & archive stale/duplicate/aging entries",
@@ -120,6 +127,7 @@ function main(): void {
 				"  sync                                              Commit, rebase/merge, and push memory store",
 				"  migrate-store [--from <dir>] [--to <dir>]         Move legacy ~/.tinymemory -> ~/.pi/agent/memory",
 				"  hook session-start [--budget 3000]                Emit session-start recall for external hooks",
+				"  hook user-prompt [prompt] [--budget 1200]         Emit relevant verified recall for a prompt (arg or stdin)",
 			].join("\n"),
 		);
 		return;
@@ -157,7 +165,15 @@ function main(): void {
 		return;
 	}
 
-	if (cmd === "status" || cmd === "doctor") {
+	if (cmd === "doctor") {
+		const rep = diagnoseMemoryStore(cwd, home);
+		if (asJson) console.log(JSON.stringify(rep, null, 2));
+		else console.log(formatMemoryDoctorReport(rep));
+		if (!rep.ok) process.exitCode = 1;
+		return;
+	}
+
+	if (cmd === "status") {
 		const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
 		const sync = getMemorySyncStatus(home);
 		const counts = { total: mems.length, verified: 0, sym: 0, unverified: 0, stale: 0, sessions: 0, global: 0 };
@@ -340,6 +356,46 @@ function main(): void {
 		return;
 	}
 
+	if (cmd === "verify") {
+		const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+		const force = hasFlag(flags, "--force");
+		const all = hasFlag(flags, "--all");
+		const overrideFiles = [...(flags.get("--file") ?? []), ...(flags.get("-f") ?? [])];
+		const needle = positionals[0];
+		let targets: ReturnType<typeof loadProjectAndGlobalMemories>;
+		if (all) {
+			targets = mems.filter((m) => {
+				const st = verifyMemory(m, cwd);
+				return st === "MODIFIED-SYMBOL-PRESENT" || st === "STALE";
+			});
+		} else if (needle) {
+			const found = findMemoryById(mems, needle);
+			if (found.ambiguous) {
+				console.error("Ambiguous ID: " + found.ambiguous.join(", "));
+				process.exitCode = 1;
+				return;
+			}
+			if (!found.mem) {
+				console.error("Memory not found: " + needle);
+				process.exitCode = 1;
+				return;
+			}
+			targets = [found.mem];
+		} else {
+			console.error("Usage: sawtooth-memory verify <id> | --all [--force] [--file p#sym]");
+			process.exitCode = 1;
+			return;
+		}
+		const results = targets.map((m) =>
+			refreshMemoryProvenance(m, cwd, { force, overrideFiles: overrideFiles.length > 0 ? overrideFiles : undefined, home }),
+		);
+		if (asJson) console.log(JSON.stringify(results, null, 2));
+		else if (results.length === 0) console.log("(no drifted or stale memories to verify)");
+		else for (const r of results) console.log(r.message);
+		if (results.some((r) => !r.ok)) process.exitCode = 1;
+		return;
+	}
+
 	if (cmd === "restore") {
 		const needle = positionals[0];
 		if (!needle) {
@@ -372,6 +428,46 @@ function main(): void {
 				console.log("  - [" + c.reason + "] " + c.id + ": " + sanitizeMemoryLine(c.title, 80));
 			}
 		}
+		return;
+	}
+
+	if (cmd === "hook" && positionals[0] === "user-prompt") {
+		const budget = Number.parseInt(getFlag(flags, "--budget") ?? "1200", 10) || 1200;
+		let prompt = positionals.slice(1).join(" ").trim();
+		if (!prompt && !process.stdin.isTTY) {
+			try {
+				const raw = readFileSync(0, "utf8").trim();
+				if (raw) {
+					try {
+						const parsed = JSON.parse(raw) as { prompt?: string };
+						prompt = (parsed.prompt ?? raw).trim();
+					} catch {
+						prompt = raw;
+					}
+				}
+			} catch { /* no stdin */ }
+		}
+		if (!prompt) {
+			console.log(JSON.stringify({ additionalContext: "" }));
+			return;
+		}
+		const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+		const hits = searchMemories(mems, cwd, prompt, 3, { home, trackUsage: false });
+		const relevant = hits.filter((h) => h.score >= 4 && h.status !== "STALE");
+		if (relevant.length === 0) {
+			console.log(JSON.stringify({ additionalContext: "" }));
+			return;
+		}
+		const lines: string[] = ["[sawtooth-memory] relevant verified memories:"];
+		let used = 0;
+		for (const h of relevant) {
+			const bodyLine = h.mem.body.split(/\r?\n/).find((l) => l.trim() && !l.startsWith("files:"))?.trim() ?? h.mem.title;
+			const line = `- [${h.mem.id} | ${h.status}] ${sanitizeMemoryLine(h.mem.title, 80)} — ${sanitizeMemoryLine(bodyLine, 160)}`;
+			if (used + line.length > budget) break;
+			lines.push(line);
+			used += line.length;
+		}
+		console.log(JSON.stringify({ additionalContext: lines.join("\n") }));
 		return;
 	}
 

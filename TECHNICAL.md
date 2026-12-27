@@ -303,3 +303,34 @@ compact_context({
 - **Auto-handoff (`index.ts` `compileHandoffBaton`):** `session_shutdown` (turn `>= 2`) compiles the verified `/handoff` baton (next step, ledger anchors, repo SHA) off the hot path so a fresh session resumes with 0 carry; `/handoff` shares the helper.
 - **Zero bloat & monotonicity:** both reuse `compact_context`/`read_ref` with **0** new tool schemas and **0** startup prompt tokens; auto-frame never unfolds or mutates `foldedMap` (100% prefix-cache monotonicity).
 - **Verified impact (100-session Sealed Holdout, `v5.3` vs `c9990bf`):** paging flat vs v5.2 — billed eq **−2.72%** Claude (`p=3.47e-6`, 31W/4L, faults `367→30`, pins `129→5`), **−3.09%** OpenAI, **−3.07%** Qwen, **−1.15%** Gemini (`p=0.0127`), **−1.54%** DeepSeek (`p=0.0386`); 27-session dev **−4.65% to −5.03%** Claude/OpenAI/Qwen. Hotpath warm `0.259 ms/t` @200t (`9.61×`); `167/167` tests (`48` suites).
+
+---
+
+## 7. v6.0–v6.3 Native Cross-Session Memory Engine
+
+Self-contained markdown+YAML store at `~/.pi/agent/memory` (`extensions/memory-store.ts` + `extensions/memory-sync.ts` + standalone `scripts/sawtooth-memory.ts` CLI) — **0** external binaries, **0** daemons/MCP servers/SQLite/vector DBs, **0** startup prompt tokens, **0** new tool schemas.
+
+### 7.1 Storage & Identity
+- `memories/<name>-<sha8>/YYYYMMDD-HHMMSS-<4hex>.md` — O_EXCL write-once files; project slug keyed by git root-commit SHA8 (path-hash fallback for non-git dirs), stable across machines/checkouts; `memories/_global/` for cross-repo rules; reversible `archive/` on supersede/prune.
+- `state/` is machine-local (gitignored): `usage.json` (AMIE impressions/opens), `candidates.json` (GovMem staging), `repo-roots.json`. Multi-machine sync is pure file-set union over git (`memories/` tracked), **0** merge conflicts by construction.
+- Single-spawn workspace identity + zero-spawn `.git/HEAD` freshness (`extensions/repo-identity.ts`).
+
+### 7.2 Write Gate & Safety
+- Fail-closed 12-rule secret scanner + `<private>...</private>` firewall before any disk write (**2.5 µs/call**).
+- 4 durable categories: `user`/`feedback`/`reference` (unanchored, immune to code-age decay) vs `project` (SHA-256/`#symbol` anchored).
+- GovMem 3-way gate: high-signal fold candidates stage into `state/candidates.json` for explicit `/memory candidates promote|dismiss` — **0** blind auto-promotion of fold prose.
+- Deterministic `slot` supersession + conditional `scope` isolation + bi-temporal `supersedes:` lineage; `[conflict-check]` cues on multi-fact anchors.
+
+### 7.3 Retrieval & Verification
+- BM25F field saturation + ASCII suffix stemming + identifier splitting + CJK; Token-Jaccard MMR diversity; AMIE shown-vs-opened utility with crowding floor.
+- 3-tier stat-cached verification (`VERIFIED-CURRENT` / `MODIFIED-SYMBOL-PRESENT` / `STALE` / `UNVERIFIED`), **100%** STALE suppression from recall/fault-in.
+- MemHouse stale-on-touch cues (max 2/session) + `git mv` rename following; REM bounded milestone records + `struggleRecall` after ≥2 consecutive tool errors.
+- O(N) supersession buckets + per-file `(mtimeNs, size)` parse cache + `WeakMap` tokenization/path indices: **2.65 ms** fault-in / **50.1 ms** search / **61.9 ms** load at N=5,000.
+- L1 fault-in/search → L2 `read_ref({id:"mem:<id>"})` → L3 transcript progressive disclosure; deferred checkpoints (**0** mid-turn disk writes).
+
+### 7.4 v6.3 Lifecycle Closure
+- `refreshMemoryProvenance` (`/memory verify`, `sawtooth-memory verify`): re-hashes `~sym` anchors in place, follows `git mv` renames, refuses genuinely broken STALE anchors without `--file`/`--force`; invalidates the parse-cache entry on same-size rewrites.
+- `diagnoseMemoryStore` (`doctor`): unreadable/invalid-frontmatter files, drifted/stale anchors with fix commands, staged candidates, legacy `~/.tinymemory`, git sync health (local probe, no circular module import).
+- `hook user-prompt`: relevance-gated (`score >= 4`, non-STALE) verified recall for Claude Code / Codex `UserPromptSubmit`; silent `{additionalContext:""}` on noise.
+- Handoff batons label pre-fold state `## Prior Fold Summary (predates post-fold activity above)` when post-fold activity exists, so fresh sessions never mistake shipped work for open tasks.
+- CI `memory` job gates all `bench-memory` invariants + `bench-hotpath` + hermetic CLI smoke on every push/PR.

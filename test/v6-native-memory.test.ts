@@ -22,6 +22,7 @@ import {
 	computeUtilityFactor,
 	detectMovedAnchorPath,
 	detectSearchConflicts,
+	diagnoseMemoryStore,
 	dismissMemoryCandidate,
 	extractFoldCandidates,
 	findMemoryById,
@@ -36,6 +37,7 @@ import {
 	recordMemoryImpression,
 	recordMemoryUsage,
 	redactSecrets,
+	refreshMemoryProvenance,
 	resolveProjectSlug,
 	restoreMemoryById,
 	saveHumanMemory,
@@ -1116,6 +1118,109 @@ describe("v6.2 memory lifecycle: 4 categories, MemHouse stale-on-touch/rename, G
 			assert.ok(hints.length >= 1, JSON.stringify(hints));
 			assert.ok(hints[0]!.includes("[mem struggle]"), hints[0]);
 			assert.ok(hints[0]!.includes("DEAD_END"), hints[0]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("v6.3 verify: refreshes ~sym anchors, follows git mv, refuses broken STALE without --file/--force", async () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const saved = saveHumanMemory({
+				title: "DECISION: keep cacheKey pure",
+				text: "cacheKey must stay side-effect free.",
+				files: ["cache.ts#cacheKey"],
+				category: "project",
+				slot: "verify-me",
+				cwd: repo,
+				home,
+			});
+			assert.equal(saved.outcome, "saved");
+			const load = () => loadProjectAndGlobalMemories(slug.slug, home, false).find((m) => m.slot === "verify-me")!;
+			assert.equal(verifyMemory(load(), repo), "VERIFIED-CURRENT");
+
+			// Modify file with symbol intact -> ~sym, verify refreshes to VERIFIED-CURRENT
+			writeFileSync(join(repo, "cache.ts"), "export function cacheKey(k: string) { return k.trim(); }\n// touched\n");
+			assert.equal(verifyMemory(load(), repo), "MODIFIED-SYMBOL-PRESENT");
+			const r1 = refreshMemoryProvenance(load(), repo, { home });
+			assert.equal(r1.action, "refreshed", r1.message);
+			assert.equal(verifyMemory(load(), repo), "VERIFIED-CURRENT");
+
+			// git mv rename with symbol intact -> verify follows the move
+			git(repo, "mv", "cache.ts", "cache2.ts");
+			git(repo, "commit", "-qm", "rename cache");
+			assert.equal(verifyMemory(load(), repo), "STALE");
+			const r2 = refreshMemoryProvenance(load(), repo, { home });
+			assert.equal(r2.action, "moved", r2.message);
+			const moved = load();
+			assert.equal(verifyMemory(moved, repo), "VERIFIED-CURRENT");
+			assert.ok(moved.prov?.[0]?.startsWith("cache2.ts#cacheKey@"), JSON.stringify(moved.prov));
+			assert.ok(moved.body.includes("files: cache2.ts#cacheKey"), moved.body);
+
+			// Broken anchor (symbol removed) -> STALE refused; explicit --file override re-anchors
+			writeFileSync(join(repo, "cache2.ts"), "export function renamedKey(k: string) { return k; }\n");
+			assert.equal(verifyMemory(load(), repo), "STALE");
+			const r3 = refreshMemoryProvenance(load(), repo, { home });
+			assert.equal(r3.ok, false);
+			assert.equal(r3.action, "skipped");
+			const r4 = refreshMemoryProvenance(load(), repo, { home, overrideFiles: ["cache2.ts#renamedKey"] });
+			assert.equal(r4.ok, true, r4.message);
+			assert.equal(verifyMemory(load(), repo), "VERIFIED-CURRENT");
+
+			// doctor flags unreadable file + reports counts
+			writeFileSync(join(home, "memories", slug.slug, "20990101-000000-ffff.md"), "not yaml at all\n");
+			const rep = diagnoseMemoryStore(repo, home);
+			assert.ok(rep.counts.unreadable >= 1 || rep.issues.some((i) => i.kind === "unreadable_file"), JSON.stringify(rep.issues));
+			assert.equal(rep.ok, false);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("v6.3 CLI doctor & hook user-prompt: relevant recall only, silent on noise; handoff marks prior-fold state", async () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const cli = resolve("scripts/sawtooth-memory.ts");
+			const runCli = (args: string[], input?: string) =>
+				spawnSync(process.execPath, [cli, ...args, "--cwd", repo], {
+					encoding: "utf8",
+					input,
+					env: { ...process.env, PI_SAWTOOTH_MEMORY_DIR: home },
+				});
+			saveHumanMemory({
+				title: "DECISION: HMAC constant-time",
+				text: "verifyToken must use constant-time HMAC comparison in auth.ts.",
+				files: ["auth.ts#checkAuth"],
+				category: "project",
+				slot: "hook-auth",
+				cwd: repo,
+				home,
+			});
+			const rel = runCli(["hook", "user-prompt"], JSON.stringify({ prompt: "fix verifyToken HMAC checkAuth timing" }));
+			assert.equal(rel.status, 0, rel.stderr);
+			const relCtx = JSON.parse(rel.stdout).additionalContext as string;
+			assert.ok(relCtx.includes("HMAC"), relCtx);
+			const noise = runCli(["hook", "user-prompt", "what is the weather tomorrow"]);
+			assert.equal(noise.status, 0, noise.stderr);
+			assert.equal(JSON.parse(noise.stdout).additionalContext, "");
+
+			const doc = runCli(["doctor", "--json"]);
+			const rep = JSON.parse(doc.stdout);
+			assert.equal(rep.counts.total, 1);
+			assert.ok(Array.isArray(rep.issues));
+
+			// handoff packet: post-fold activity present -> prior-fold heading
+			const { compileHandoffPacket } = await import("../extensions/project-ledger.ts");
+			const withFold = compileHandoffPacket({
+				sessionId: "s1",
+				state: "OPEN: wire v6.2",
+				stateIsPriorFold: true,
+				recentActivity: ["[assistant #9] Shipped v6.2"],
+			});
+			assert.ok(withFold.includes("## Prior Fold Summary (predates post-fold activity above)"), withFold);
+			const withoutFold = compileHandoffPacket({ sessionId: "s1", state: "OPEN: wire v6.2" });
+			assert.ok(withoutFold.includes("## State (VERIFIED vs OPEN + next)"));
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

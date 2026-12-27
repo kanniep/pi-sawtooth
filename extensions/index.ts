@@ -123,6 +123,7 @@ import {
 	canonicalMemoryKey,
 	computeMemoryStoreStamp,
 	detectSearchConflicts,
+	diagnoseMemoryStore,
 	dismissMemoryCandidate,
 	extractFoldCandidates,
 	extractTouchedPathsFromToolCall,
@@ -130,6 +131,7 @@ import {
 	findMemoryById,
 	findStaleMemoriesForPaths,
 	formatMemoryDetail,
+	formatMemoryDoctorReport,
 	isMemoryStoreEnabled,
 	ledgerEntryToFact,
 	loadMemoryCandidates,
@@ -141,6 +143,7 @@ import {
 	promoteMemoryCandidate,
 	readHandoffMemory,
 	recordMemoryUsage,
+	refreshMemoryProvenance,
 	resolveProjectSlug,
 	restoreMemoryById,
 	sanitizeMemoryLine,
@@ -3107,6 +3110,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			repo,
 			musts,
 			state,
+			stateIsPriorFold: latestSummary != null && recentActivity.length > 0,
 			recentActivity: recentActivity.slice(-6),
 			deadEnds,
 			nextStep,
@@ -3372,6 +3376,47 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					...cands.slice(0, 12).map((c) => `  - [${c.id}] [${c.category}/${c.kind}] ${sanitizeMemoryLine(c.text, 84)}`),
 				];
 				notify(lines.join("\n"));
+				return;
+			}
+			if (/^doctor(?:\s|$)/i.test(trimmed)) {
+				const rep = diagnoseMemoryStore(ctx.cwd, memoryStoreHome());
+				notify(formatMemoryDoctorReport(rep), rep.ok ? "info" : "warning");
+				return;
+			}
+			if (/^verify(?:\s|$)/i.test(trimmed)) {
+				if (!memStore) {
+					notify("Memory store is disabled.", "warning");
+					return;
+				}
+				const rest = trimmed.slice(6).trim();
+				const force = /--force\b/i.test(rest);
+				const all = /--all\b/i.test(rest);
+				const fileMatch = /--file\s+(\S+)/i.exec(rest);
+				const overrideFiles = fileMatch ? [fileMatch[1]!] : undefined;
+				const needle = rest.replace(/--(force|all)\b/gi, "").replace(/--file\s+\S+/gi, "").trim();
+				const targets = all
+					? memStore.mems.filter((m) => {
+							const st = verifyMemory(m, ctx.cwd);
+							return st === "MODIFIED-SYMBOL-PRESENT" || st === "STALE";
+						})
+					: (() => {
+							if (!needle) return [];
+							const f = findMemoryById(memStore.mems, needle);
+							return f.mem ? [f.mem] : [];
+						})();
+				if (targets.length === 0) {
+					notify(all ? "No drifted (~sym) or stale memories to verify." : "Usage: /memory verify <id> | --all [--force] [--file p#sym]", "warning");
+					return;
+				}
+				const results = targets.map((m) => refreshMemoryProvenance(m, ctx.cwd, { force, overrideFiles }));
+				refreshMemStoreIfChanged(true);
+				const { projectDir } = ensureRecordStore(ctx);
+				refreshLedgerFooterCache(ctx.cwd, projectDir);
+				if (results.some((r) => r.ok && r.action !== "unchanged" && r.action !== "skipped")) {
+					memorySyncStateCache = "dirty";
+					triggerBackgroundMemorySync("push");
+				}
+				notify(results.map((r) => r.message).join("\n"), results.every((r) => r.ok) ? "info" : "warning");
 				return;
 			}
 			if (/^prune(?:\s|$)/i.test(trimmed)) {
