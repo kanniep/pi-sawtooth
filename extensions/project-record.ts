@@ -130,7 +130,7 @@ function sanitizeFailedCommand(lines: string[]): string {
  * then hard-caps to <=10 lines & <=600 chars (failed_command: cmd + last <=6 error lines, <=500 chars).
  */
 export function sanitizeForIndex(text: string, kind: RecordDocKind): string {
-	const t = stripAnsi(text);
+	const t = stripAnsi(text).replace(/<private>[\s\S]*?<\/private>/gi, "");
 	const lines = t
 		.split("\n")
 		.filter((ln) => !(ln.length > 200 && /^\s*[\[{]/.test(ln)))

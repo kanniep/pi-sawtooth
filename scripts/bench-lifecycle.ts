@@ -174,10 +174,10 @@ async function runHorizon(repo: string, sessDir: string, turns: number, bigPaylo
 
 const root = mkdtempSync(join(tmpdir(), "saw-lifecycle-"));
 const prevAgent = process.env.PI_CODING_AGENT_DIR;
-const prevTm = process.env.TINYMEMORY_HOME;
+const prevMemDir = process.env.PI_SAWTOOTH_MEMORY_DIR;
 const prevBg = process.env.PI_SAWTOOTH_DISABLE_BG_SYNC;
 process.env.PI_CODING_AGENT_DIR = join(root, "agent");
-process.env.TINYMEMORY_HOME = join(root, "tinymemory");
+process.env.PI_SAWTOOTH_MEMORY_DIR = join(root, "memory");
 process.env.PI_SAWTOOTH_DISABLE_BG_SYNC = "1";
 
 try {
@@ -256,8 +256,8 @@ try {
 } finally {
 	if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = prevAgent;
-	if (prevTm === undefined) delete process.env.TINYMEMORY_HOME;
-	else process.env.TINYMEMORY_HOME = prevTm;
+	if (prevMemDir === undefined) delete process.env.PI_SAWTOOTH_MEMORY_DIR;
+	else process.env.PI_SAWTOOTH_MEMORY_DIR = prevMemDir;
 	if (prevBg === undefined) delete process.env.PI_SAWTOOTH_DISABLE_BG_SYNC;
 	else process.env.PI_SAWTOOTH_DISABLE_BG_SYNC = prevBg;
 	rmSync(root, { recursive: true, force: true });

@@ -3,7 +3,7 @@
  *
  * Uses Pi's `pi.appendEntry()` + `pi.registerEntryRenderer()` so every memory
  * interaction is visible on screen at 0 LLM tokens, works inside `codemode`,
- * collapses to one scannable line, and expands in place with full provenance.
+ * collapses to one aligned scannable line, and expands in place with full details.
  * Pure and testable: styling is injected, no TUI globals.
  */
 
@@ -33,9 +33,9 @@ export type MemoryUiKind =
 
 export interface MemoryUiEvent {
 	kind: MemoryUiKind;
-	/** Short status verb shown bold right after `[mem]`, e.g. "+1 saved". */
+	/** Short icon + verb shown bold in an aligned column, e.g. "↓ ledger", "↑ saved". */
 	label: string;
-	/** Primary single-line summary after the separator. */
+	/** Primary single-line summary after the aligned label column. */
 	summary: string;
 	/** Optional verification or freshness badge (rendered with semantic color). */
 	badge?: string;
@@ -47,9 +47,30 @@ export interface MemoryUiEvent {
 	ts: number;
 }
 
+const LABEL_COL_WIDTH = 10;
+
 export function singleLine(text: string, maxLen = 140): string {
 	const cleaned = text.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
 	return cleaned.length > maxLen ? cleaned.slice(0, maxLen - 1) + "…" : cleaned;
+}
+
+export function formatLedgerSummary(total: number, stale: number): string {
+	if (total === 0) return "empty";
+	if (stale === 0) return `${total} ${total === 1 ? "memory" : "memories"}`;
+	const current = total - stale;
+	return `${stale} stale (${current} current)`;
+}
+
+export function formatSearchSummary(
+	query: string,
+	counts: { ledger: number; mem?: number; tm?: number; sessions: number },
+): string {
+	const parts: string[] = [];
+	const memHits = counts.ledger + (counts.mem ?? counts.tm ?? 0);
+	if (memHits > 0) parts.push(`${memHits} ${memHits === 1 ? "note" : "notes"}`);
+	if (counts.sessions > 0) parts.push(`${counts.sessions} ${counts.sessions === 1 ? "shard" : "shards"}`);
+	const hits = parts.length > 0 ? parts.join(", ") : "no hits";
+	return `"${singleLine(query, 48)}" → ${hits}`;
 }
 
 export function shouldEmitMemoryUiEvent(event: MemoryUiEvent, verbosity: MemoryUiVerbosity): boolean {
@@ -103,14 +124,15 @@ export function renderMemoryUiLines(
 ): string[] {
 	const prefix = style.fg("accent", "[mem]");
 	const labelColor = memoryUiLabelColor(event.kind);
-	const label = style.fg(labelColor, style.bold(singleLine(event.label, 32)));
-	const sep = style.fg("dim", " · ");
+	const rawLabel = singleLine(event.label, 24);
+	const paddedLabel = event.summary ? rawLabel.padEnd(LABEL_COL_WIDTH) : rawLabel;
+	const label = style.fg(labelColor, style.bold(paddedLabel));
 	const summaryColor: MemoryUiColorKind = event.kind === "sync_error" ? "error" : "dim";
 	let head = `${prefix} ${label}`;
-	if (event.summary) head += `${sep}${style.fg(summaryColor, singleLine(event.summary, 140))}`;
+	if (event.summary) head += ` ${style.fg(summaryColor, singleLine(event.summary, 140))}`;
 	if (event.badge) {
 		const bColor = memoryUiBadgeColor(event.badge);
-		head += " " + style.fg(bColor, formatBadgeText(event.badge));
+		head += "  " + style.fg(bColor, formatBadgeText(event.badge));
 	}
 	const lines = [head];
 	if (options.expanded && event.details) {
@@ -119,7 +141,7 @@ export function renderMemoryUiLines(
 		for (const [k, v] of entries) {
 			const keyStr = style.fg("muted", (k + ":").padEnd(pad));
 			const valColor: MemoryUiColorKind = k === "stderr" || k === "error" ? "error" : "dim";
-			lines.push(`  ${keyStr} ${style.fg(valColor, singleLine(v, 220))}`);
+			lines.push(`  ${keyStr} ${style.fg(valColor, singleLine(v, 240))}`);
 		}
 	}
 	return lines;

@@ -1,11 +1,11 @@
 /**
- * Multi-machine git sync for ~/.tinymemory (v5.4).
+ * Multi-machine git sync for pi-sawtooth native memory store (v6.0).
  *
- * Project folders are keyed by git root-commit SHA8 (`<name>-<sha8>`), independent
+ * Project folders are keyed by git root-commit SHA8 (<name>-<sha8>), independent
  * of local checkout path across Linux, macOS, Windows, and remote SSH devboxes.
- * Memory files are O_EXCL write-once (`YYYYMMDD-HHMMSS-<4hex>.md`); concurrent
+ * Memory files are O_EXCL write-once (YYYYMMDD-HHMMSS-<4hex>.md); concurrent
  * offline writes across N machines merge by pure file-set union with 0 conflicts.
- * Machine-local `state/` is excluded via `.gitignore`.
+ * Machine-local state/ is excluded via .gitignore.
  */
 
 import { execFileSync, spawn } from "node:child_process";
@@ -15,17 +15,17 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
-	rmSync,
 	rmdirSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { tinyMemoryHome } from "./memory-bridge.ts";
+import { memoryStoreHome } from "./memory-store.ts";
 
 const GITIGNORE_LINES = [
-	"# Machine-local ephemeral session transcript pointers & worktree notes",
+	"# Machine-local ephemeral caches & sync metadata",
 	"/state/",
 	"/.sync.lock/",
 	"/.sync.log",
@@ -37,7 +37,7 @@ const GITIGNORE_LINES = [
 const PULL_COOLDOWN_MS = 5 * 60 * 1000;
 const LOCK_STALE_MS = 45 * 1000;
 
-export interface TinySyncStamp {
+export interface MemorySyncStamp {
 	ts: number;
 	ok: boolean;
 	mode?: "pull" | "push" | "manual";
@@ -47,7 +47,7 @@ export interface TinySyncStamp {
 	error?: string | null;
 }
 
-export interface TinySyncStatus {
+export interface MemorySyncStatus {
 	home: string;
 	storeExists: boolean;
 	gitInitialized: boolean;
@@ -61,7 +61,7 @@ export interface TinySyncStatus {
 	lastError?: string | null;
 }
 
-export interface TinySyncResult {
+export interface MemorySyncResult {
 	ok: boolean;
 	home: string;
 	committed: number;
@@ -99,7 +99,7 @@ function runGit(cwd: string, args: string[], timeout = 15_000): { ok: boolean; s
 	}
 }
 
-export function ensureTinyGitIgnore(home = tinyMemoryHome()): void {
+export function ensureMemoryGitIgnore(home = memoryStoreHome()): void {
 	mkdirSync(join(home, "memories"), { recursive: true });
 	const p = join(home, ".gitignore");
 	const existing = existsSync(p) ? readFileSync(p, "utf8") : "";
@@ -116,10 +116,10 @@ export function ensureTinyGitIgnore(home = tinyMemoryHome()): void {
 
 function ensureLocalGitIdentity(home: string): void {
 	if (!runGit(home, ["config", "--get", "user.email"]).stdout) {
-		runGit(home, ["config", "user.email", `tinymemory@${hostname() || "localhost"}`]);
+		runGit(home, ["config", "user.email", "sawtooth-memory@" + (hostname() || "localhost")]);
 	}
 	if (!runGit(home, ["config", "--get", "user.name"]).stdout) {
-		runGit(home, ["config", "user.name", `pi-sawtooth (${hostname() || "local"})`]);
+		runGit(home, ["config", "user.name", "pi-sawtooth (" + (hostname() || "local") + ")"]);
 	}
 }
 
@@ -129,11 +129,7 @@ function acquireSyncLock(home: string): (() => void) | null {
 		try {
 			mkdirSync(lockDir);
 			return () => {
-				try {
-					rmdirSync(lockDir);
-				} catch {
-					/* best effort */
-				}
+				try { rmdirSync(lockDir); } catch { /* best effort */ }
 			};
 		} catch {
 			try {
@@ -154,15 +150,13 @@ function acquireSyncLock(home: string): (() => void) | null {
 function writeSyncStamp(home: string, summary: Record<string, unknown>): void {
 	try {
 		writeFileSync(join(home, ".sync.stamp"), JSON.stringify({ ts: Date.now(), ...summary }) + "\n", "utf8");
-		if (summary.ok === true) {
-			rmSync(join(home, ".sync.err"), { force: true });
-		}
+		if (summary.ok === true) rmSync(join(home, ".sync.err"), { force: true });
 	} catch {
 		/* non-fatal */
 	}
 }
 
-export function readTinySyncStamp(home = tinyMemoryHome()): TinySyncStamp | null {
+export function readMemorySyncStamp(home = memoryStoreHome()): MemorySyncStamp | null {
 	const stampPath = join(home, ".sync.stamp");
 	if (!existsSync(stampPath)) return null;
 	try {
@@ -174,12 +168,10 @@ export function readTinySyncStamp(home = tinyMemoryHome()): TinySyncStamp | null
 			try {
 				const e = readFileSync(errPath, "utf8").replace(/[\r\n\t]+/g, " ").trim();
 				if (e) errText = e.slice(0, 240);
-			} catch {
-				/* ignore */
-			}
+			} catch { /* ignore */ }
 		}
 		if (raw.startsWith("{")) {
-			const parsed = JSON.parse(raw) as Partial<TinySyncStamp>;
+			const parsed = JSON.parse(raw) as Partial<MemorySyncStamp>;
 			const ok = parsed.ok !== false;
 			return {
 				ts: typeof parsed.ts === "number" ? parsed.ts : statSync(stampPath).mtimeMs,
@@ -199,21 +191,11 @@ export function readTinySyncStamp(home = tinyMemoryHome()): TinySyncStamp | null
 	}
 }
 
-export function getTinyMemorySyncStatus(home = tinyMemoryHome()): TinySyncStatus {
+export function getMemorySyncStatus(home = memoryStoreHome()): MemorySyncStatus {
 	const storeExists = existsSync(home);
 	const gitInitialized = storeExists && existsSync(join(home, ".git"));
 	if (!gitInitialized) {
-		return {
-			home,
-			storeExists,
-			gitInitialized: false,
-			remote: null,
-			branch: null,
-			dirtyCount: 0,
-			ahead: 0,
-			behind: 0,
-			lastSyncAt: null,
-		};
+		return { home, storeExists, gitInitialized: false, remote: null, branch: null, dirtyCount: 0, ahead: 0, behind: 0, lastSyncAt: null };
 	}
 	const remoteRes = runGit(home, ["remote", "get-url", "origin"]);
 	const remote = remoteRes.ok && remoteRes.stdout ? remoteRes.stdout : null;
@@ -234,44 +216,25 @@ export function getTinyMemorySyncStatus(home = tinyMemoryHome()): TinySyncStatus
 		try {
 			const m = statSync(p).mtimeMs;
 			if (lastSyncAt === null || m > lastSyncAt) lastSyncAt = m;
-		} catch {
-			/* ignore */
-		}
+		} catch { /* ignore */ }
 	}
-	const stamp = readTinySyncStamp(home);
-	return {
-		home,
-		storeExists,
-		gitInitialized,
-		remote,
-		branch,
-		dirtyCount,
-		ahead,
-		behind,
-		lastSyncAt,
-		lastSyncOk: stamp ? stamp.ok : null,
-		lastError: stamp?.error ?? null,
-	};
+	const stamp = readMemorySyncStamp(home);
+	return { home, storeExists, gitInitialized, remote, branch, dirtyCount, ahead, behind, lastSyncAt, lastSyncOk: stamp ? stamp.ok : null, lastError: stamp?.error ?? null };
 }
 
-export function initTinyMemoryGitSync(remoteUrl?: string, home = tinyMemoryHome()): TinySyncResult {
+export function initMemoryGitSync(remoteUrl?: string, home = memoryStoreHome()): MemorySyncResult {
 	mkdirSync(join(home, "memories"), { recursive: true });
 	const trimmedRemote = remoteUrl?.trim() || undefined;
-
 	if (!existsSync(join(home, ".git"))) {
 		if (trimmedRemote) {
-			const tmp = mkdtempSync(join(tmpdir(), "tm-clone-"));
+			const tmp = mkdtempSync(join(tmpdir(), "saw-mem-clone-"));
 			try {
 				const cloneRes = runGit(tmp, ["clone", "--quiet", trimmedRemote, "repo"], 20_000);
 				const clonedRepo = join(tmp, "repo");
 				if (cloneRes.ok && existsSync(join(clonedRepo, ".git"))) {
 					cpSync(join(clonedRepo, ".git"), join(home, ".git"), { recursive: true });
 					if (existsSync(join(clonedRepo, "memories"))) {
-						cpSync(join(clonedRepo, "memories"), join(home, "memories"), {
-							recursive: true,
-							force: false,
-							errorOnExist: false,
-						});
+						cpSync(join(clonedRepo, "memories"), join(home, "memories"), { recursive: true, force: false, errorOnExist: false });
 					}
 				}
 			} finally {
@@ -286,10 +249,8 @@ export function initTinyMemoryGitSync(remoteUrl?: string, home = tinyMemoryHome(
 			}
 		}
 	}
-
 	ensureLocalGitIdentity(home);
-	ensureTinyGitIgnore(home);
-
+	ensureMemoryGitIgnore(home);
 	if (trimmedRemote) {
 		const cur = runGit(home, ["remote", "get-url", "origin"]);
 		if (cur.ok && cur.stdout) {
@@ -298,161 +259,90 @@ export function initTinyMemoryGitSync(remoteUrl?: string, home = tinyMemoryHome(
 			runGit(home, ["remote", "add", "origin", trimmedRemote]);
 		}
 	}
-
-	return syncTinyMemoryNow(home);
+	return syncMemoryNow(home);
 }
 
-export function syncTinyMemoryNow(home = tinyMemoryHome()): TinySyncResult {
+export function syncMemoryNow(home = memoryStoreHome()): MemorySyncResult {
 	if (!existsSync(home) || !existsSync(join(home, ".git"))) {
-		return {
-			ok: false,
-			home,
-			committed: 0,
-			pulled: false,
-			pushed: false,
-			remote: null,
-			message: `tinymemory git sync not initialized at ${home} (run /memory init <git-remote-url>)`,
-		};
+		return { ok: false, home, committed: 0, pulled: false, pushed: false, remote: null, message: "memory git sync not initialized at " + home + " (run /memory init <git-remote-url>)" };
 	}
 	const release = acquireSyncLock(home);
 	if (!release) {
-		return {
-			ok: true,
-			home,
-			committed: 0,
-			pulled: false,
-			pushed: false,
-			remote: null,
-			message: "sync already in progress in another session",
-		};
+		return { ok: true, home, committed: 0, pulled: false, pushed: false, remote: null, message: "sync already in progress in another session" };
 	}
 	try {
 		ensureLocalGitIdentity(home);
-		ensureTinyGitIgnore(home);
+		ensureMemoryGitIgnore(home);
 		runGit(home, ["add", ".gitignore"]);
 		if (existsSync(join(home, "memories"))) runGit(home, ["add", "-A", "memories"]);
-
 		const status = runGit(home, ["status", "--porcelain", "--", ".gitignore", "memories"]);
 		const changedLines = status.ok && status.stdout ? status.stdout.split("\n").filter(Boolean) : [];
 		let committed = 0;
 		if (changedLines.length > 0) {
 			const host = (hostname() || "local").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 32) || "local";
-			const cm = runGit(home, ["commit", "-q", "-m", `tm-sync(${host}): ${changedLines.length} change(s)`]);
+			const cm = runGit(home, ["commit", "-q", "-m", "mem-sync(" + host + "): " + changedLines.length + " change(s)"]);
 			if (cm.ok) committed = changedLines.length;
 		}
 		if (!runGit(home, ["rev-parse", "--verify", "HEAD"]).ok) {
-			runGit(home, ["commit", "-q", "--allow-empty", "-m", "tm-sync: init"]);
+			runGit(home, ["commit", "-q", "--allow-empty", "-m", "mem-sync: init"]);
 		}
-
 		const remoteRes = runGit(home, ["remote", "get-url", "origin"]);
 		const remote = remoteRes.ok && remoteRes.stdout ? remoteRes.stdout : null;
 		if (!remote) {
-			writeSyncStamp(home, { ok: true, committed, pulled: false, pushed: false });
-			return {
-				ok: true,
-				home,
-				committed,
-				pulled: false,
-				pushed: false,
-				remote: null,
-				message: `committed ${committed} local change(s) (no origin remote configured)`,
-			};
+			writeSyncStamp(home, { ok: true, mode: "manual", committed, pulled: false, pushed: false });
+			return { ok: true, home, committed, pulled: false, pushed: false, remote: null, message: "committed " + committed + " local change(s) (no origin remote configured)" };
 		}
-
 		const fetchRes = runGit(home, ["fetch", "--quiet", "origin"], 20_000);
 		if (!fetchRes.ok) {
-			writeSyncStamp(home, { ok: false, committed, error: fetchRes.stderr });
-			return {
-				ok: false,
-				home,
-				committed,
-				pulled: false,
-				pushed: false,
-				remote,
-				message: `committed ${committed} locally; fetch failed: ${fetchRes.stderr.slice(0, 160)}`,
-			};
+			writeSyncStamp(home, { ok: false, mode: "manual", committed, error: fetchRes.stderr });
+			return { ok: false, home, committed, pulled: false, pushed: false, remote, message: "committed " + committed + " locally; fetch failed: " + fetchRes.stderr.slice(0, 160) };
 		}
-
 		const branch = runGit(home, ["symbolic-ref", "--short", "HEAD"]).stdout || "main";
 		let remoteBranch: string | null = null;
 		for (const cand of [branch, "main", "master"]) {
-			if (runGit(home, ["rev-parse", "--verify", `refs/remotes/origin/${cand}`]).ok) {
+			if (runGit(home, ["rev-parse", "--verify", "refs/remotes/origin/" + cand]).ok) {
 				remoteBranch = cand;
 				break;
 			}
 		}
-
 		let pulled = false;
 		if (remoteBranch) {
-			const behindRes = runGit(home, ["rev-list", "--count", `HEAD..origin/${remoteBranch}`]);
+			const behindRes = runGit(home, ["rev-list", "--count", "HEAD..origin/" + remoteBranch]);
 			const behindCount = Number.parseInt(behindRes.stdout, 10) || 0;
 			if (behindCount > 0) {
-				const rb = runGit(home, ["rebase", "-X", "ours", `origin/${remoteBranch}`]);
+				const rb = runGit(home, ["rebase", "-X", "ours", "origin/" + remoteBranch]);
 				if (!rb.ok) {
 					runGit(home, ["rebase", "--abort"]);
-					const mg = runGit(home, [
-						"merge",
-						"--no-edit",
-						"--allow-unrelated-histories",
-						"-X",
-						"ours",
-						`origin/${remoteBranch}`,
-					]);
+					const mg = runGit(home, ["merge", "--no-edit", "--allow-unrelated-histories", "-X", "ours", "origin/" + remoteBranch]);
 					if (!mg.ok) {
 						runGit(home, ["merge", "--abort"]);
-						writeSyncStamp(home, { ok: false, committed, error: mg.stderr });
-						return {
-							ok: false,
-							home,
-							committed,
-							pulled: false,
-							pushed: false,
-							remote,
-							message: `sync merge aborted cleanly: ${mg.stderr.slice(0, 160)}`,
-						};
+						writeSyncStamp(home, { ok: false, mode: "manual", committed, error: mg.stderr });
+						return { ok: false, home, committed, pulled: false, pushed: false, remote, message: "sync merge aborted cleanly: " + mg.stderr.slice(0, 160) };
 					}
-					ensureTinyGitIgnore(home);
+					ensureMemoryGitIgnore(home);
 					const giDirty = runGit(home, ["status", "--porcelain", "--", ".gitignore"]);
 					if (giDirty.stdout) {
 						runGit(home, ["add", ".gitignore"]);
-						runGit(home, ["commit", "-q", "-m", "tm-sync: normalize .gitignore"]);
+						runGit(home, ["commit", "-q", "-m", "mem-sync: normalize .gitignore"]);
 					}
 				}
 				pulled = true;
 			}
 		}
-
 		const targetRef = remoteBranch ?? branch;
-		const pushRes = runGit(home, ["push", "--quiet", "-u", "origin", `HEAD:${targetRef}`], 20_000);
+		const pushRes = runGit(home, ["push", "--quiet", "-u", "origin", "HEAD:" + targetRef], 20_000);
 		if (!pushRes.ok) {
-			writeSyncStamp(home, { ok: false, committed, pulled, error: pushRes.stderr });
-			return {
-				ok: false,
-				home,
-				committed,
-				pulled,
-				pushed: false,
-				remote,
-				message: `push failed: ${pushRes.stderr.slice(0, 160)}`,
-			};
+			writeSyncStamp(home, { ok: false, mode: "manual", committed, pulled, error: pushRes.stderr });
+			return { ok: false, home, committed, pulled, pushed: false, remote, message: "push failed: " + pushRes.stderr.slice(0, 160) };
 		}
-
-		writeSyncStamp(home, { ok: true, committed, pulled, pushed: true });
-		return {
-			ok: true,
-			home,
-			committed,
-			pulled,
-			pushed: true,
-			remote,
-			message: `synced (${committed} committed${pulled ? ", pulled remote updates" : ""}, pushed to origin/${targetRef})`,
-		};
+		writeSyncStamp(home, { ok: true, mode: "manual", committed, pulled, pushed: true });
+		return { ok: true, home, committed, pulled, pushed: true, remote, message: "synced (" + committed + " committed" + (pulled ? ", pulled remote updates" : "") + ", pushed to origin/" + targetRef + ")" };
 	} finally {
 		release();
 	}
 }
 
-export function triggerBackgroundTinyMemorySync(mode: "pull" | "push", home = tinyMemoryHome()): boolean {
+export function triggerBackgroundMemorySync(mode: "pull" | "push", home = memoryStoreHome()): boolean {
 	if (process.env.PI_SAWTOOTH_DISABLE_BG_SYNC === "1") return false;
 	if (!existsSync(join(home, ".git"))) return false;
 	try {
@@ -465,18 +355,13 @@ export function triggerBackgroundTinyMemorySync(mode: "pull" | "push", home = ti
 		try {
 			const age = Date.now() - statSync(join(home, ".sync.stamp")).mtimeMs;
 			if (age >= 0 && age < PULL_COOLDOWN_MS) return false;
-		} catch {
-			/* no stamp yet -> proceed */
-		}
+		} catch { /* no stamp yet -> proceed */ }
 	}
 	if (existsSync(join(home, ".sync.lock"))) {
 		try {
 			if (Date.now() - statSync(join(home, ".sync.lock")).mtimeMs < LOCK_STALE_MS) return false;
-		} catch {
-			/* vanished */
-		}
+		} catch { /* vanished */ }
 	}
-
 	const host = (hostname() || "local").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 32) || "local";
 	const pushStep =
 		mode === "push"
@@ -489,11 +374,11 @@ export function triggerBackgroundTinyMemorySync(mode: "pull" | "push", home = ti
 		'git -c commit.gpgsign=false add .gitignore memories 2>/dev/null || true',
 		'CHG=$(git status --porcelain -- .gitignore memories 2>/dev/null | wc -l | tr -d " ")',
 		'if [ "${CHG:-0}" -gt 0 ]; then',
-		`  if git -c commit.gpgsign=false commit -q -m "tm-sync(${host}): auto" 2>.sync.err; then COMMITTED="$CHG"; else OK=false; fi`,
+		'  if git -c commit.gpgsign=false commit -q -m "mem-sync(' + host + '): auto" 2>.sync.err; then COMMITTED="$CHG"; else OK=false; fi',
 		"fi",
 		'if ! git fetch --quiet origin 2>.sync.err; then',
 		'  OK=false',
-		`  printf '{"ts":%s,"ok":false,"mode":"%s","committed":%s,"pulled":false,"pushed":false}\\n' "$(date +%s)000" "${mode}" "$COMMITTED" > .sync.stamp`,
+		'  printf \'{"ts":%s,"ok":false,"mode":"' + mode + '","committed":%s,"pulled":false,"pushed":false}\\n\' "$(date +%s)000" "$COMMITTED" > .sync.stamp',
 		"  exit 0",
 		"fi",
 		'BR=$(git symbolic-ref --short HEAD 2>/dev/null || echo main)',
@@ -505,18 +390,13 @@ export function triggerBackgroundTinyMemorySync(mode: "pull" | "push", home = ti
 		"fi",
 		pushStep,
 		'if [ "$OK" = "true" ]; then rm -f .sync.err; fi',
-		`printf '{"ts":%s,"ok":%s,"mode":"%s","committed":%s,"pulled":%s,"pushed":%s}\\n' "$(date +%s)000" "$OK" "${mode}" "$COMMITTED" "$PULLED" "$PUSHED" > .sync.stamp`,
+		'printf \'{"ts":%s,"ok":%s,"mode":"' + mode + '","committed":%s,"pulled":%s,"pushed":%s}\\n\' "$(date +%s)000" "$OK" "$COMMITTED" "$PULLED" "$PUSHED" > .sync.stamp',
 	]
 		.filter(Boolean)
 		.join("\n");
 
 	try {
-		const child = spawn("sh", ["-c", script], {
-			cwd: home,
-			detached: true,
-			stdio: "ignore",
-			env: nonInteractiveEnv(),
-		});
+		const child = spawn("sh", ["-c", script], { cwd: home, detached: true, stdio: "ignore", env: nonInteractiveEnv() });
 		child.unref();
 		return true;
 	} catch {

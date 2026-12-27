@@ -16,21 +16,19 @@ import {
 	verifyProvenanceSpecs,
 } from "../extensions/repo-identity.ts";
 import {
-	computeTinyStoreStamp,
-	detectStockTinyMemoryExtension,
+	computeMemoryStoreStamp,
 	factToLedgerEntry,
-	loadProjectAndGlobal,
+	loadProjectAndGlobalMemories,
+	memoryFaultIn,
 	migrateLegacyProjectContinuity,
-	migrateSessionToTinyMemory,
-	readTinyHandoff,
-	resolveTinySlug,
-	saveTinyHandoff,
-	saveTinyMemory,
-	searchTinyMemories,
-	tinyMemoryFaultIn,
-	verifyTinyMemory,
-	type TinyMemory,
-} from "../extensions/memory-bridge.ts";
+	migrateSessionToMemory,
+	readHandoffMemory,
+	resolveProjectSlug,
+	saveHandoffMemory,
+	saveMemory,
+	searchMemories,
+	verifyMemory,
+} from "../extensions/memory-store.ts";
 import { appendLedgerEntries, writeHandoffPacket } from "../extensions/project-ledger.ts";
 import { ProjectRecordStore, resolveProjectStorageDir } from "../extensions/project-record.ts";
 import { VirtualPagingEngine } from "../extensions/v4-paging.ts";
@@ -97,7 +95,7 @@ describe("v5.5 repo-identity: single-spawn workspace & zero-spawn HEAD", () => {
 	});
 });
 
-describe("v5.5 unified tinymemory: handoff, archive-on-supersede, CJK search & STALE suppression", () => {
+describe("v5.5+ native memory: handoff, archive-on-supersede, CJK search & STALE suppression", () => {
 	it("saves/supersedes handoffs as type:session with 0 dream debt and live CURRENT->MOVED freshness", () => {
 		const root = mkdtempSync(join(tmpdir(), "saw-v55-ho-"));
 		const repo = join(root, "repo");
@@ -112,22 +110,22 @@ describe("v5.5 unified tinymemory: handoff, archive-on-supersede, CJK search & S
 			git(repo, "commit", "-qm", "c1");
 			const h1 = git(repo, "rev-parse", "--short", "HEAD");
 
-			const slug = resolveTinySlug(repo, tmHome)!;
-			saveTinyHandoff(slug.slug, slug.name, {
+			const slug = resolveProjectSlug(repo, tmHome)!;
+			saveHandoffMemory(slug.slug, slug.name, {
 				sessionId: "sess-1",
 				state: "First checkpoint",
 				repo: { cwd: repo, branch: "main", head: h1, dirtyCount: 0 },
 				nextStep: "Step 1",
 			}, repo, tmHome);
-			saveTinyHandoff(slug.slug, slug.name, {
+			saveHandoffMemory(slug.slug, slug.name, {
 				sessionId: "sess-2",
 				state: "Second checkpoint",
 				repo: { cwd: repo, branch: "main", head: h1, dirtyCount: 0 },
 				nextStep: "Step 2",
 			}, repo, tmHome);
 
-			// Archive-on-supersede -> only 1 active handoff file, old moved to archived/
-			const mems = loadProjectAndGlobal(slug.slug, tmHome);
+			// Archive-on-supersede -> only 1 active handoff file, old moved to archive/
+			const mems = loadProjectAndGlobalMemories(slug.slug, tmHome);
 			const activeHandoffs = mems.filter((m) => m.type === "session" && m.tags.includes("handoff"));
 			assert.equal(activeHandoffs.length, 1);
 			assert.equal(activeHandoffs[0]!.session, "sess-2");
@@ -135,7 +133,7 @@ describe("v5.5 unified tinymemory: handoff, archive-on-supersede, CJK search & S
 			assert.equal(existsSync(archDir), true);
 			assert.ok(readdirSync(archDir).length >= 1);
 
-			const ho1 = readTinyHandoff(mems, repo);
+			const ho1 = readHandoffMemory(mems, repo);
 			assert.equal(ho1.found, true);
 			assert.equal(ho1.previousSessionId, "sess-2");
 			assert.equal(ho1.repoFreshness, "CURRENT");
@@ -146,7 +144,7 @@ describe("v5.5 unified tinymemory: handoff, archive-on-supersede, CJK search & S
 			git(repo, "add", ".");
 			git(repo, "commit", "-qm", "c2");
 			const h2 = git(repo, "rev-parse", "--short", "HEAD");
-			const ho2 = readTinyHandoff(mems, repo);
+			const ho2 = readHandoffMemory(mems, repo);
 			assert.equal(ho2.repoFreshness, "MOVED");
 			assert.equal(ho2.currentGitHead, h2);
 		} finally {
@@ -164,9 +162,9 @@ describe("v5.5 unified tinymemory: handoff, archive-on-supersede, CJK search & S
 			writeFileSync(join(repo, "cache.ts"), "export function purgeCache() { return true; }\n");
 			const provAuth = computeFileProvenance(repo, "auth.ts#verifyToken");
 			const provCache = computeFileProvenance(repo, "cache.ts#purgeCache");
-			const slug = resolveTinySlug(repo, tmHome)!;
+			const slug = resolveProjectSlug(repo, tmHome)!;
 
-			saveTinyMemory({
+			saveMemory({
 				id: "",
 				type: "fact",
 				title: "Auth token verification invariant",
@@ -177,7 +175,7 @@ describe("v5.5 unified tinymemory: handoff, archive-on-supersede, CJK search & S
 				body: "Always validate JWT signature in auth.ts before dispatch.",
 			}, slug.slug, { home: tmHome });
 
-			saveTinyMemory({
+			saveMemory({
 				id: "",
 				type: "fact",
 				title: "缓存失效策略 cache purge policy",
@@ -190,30 +188,30 @@ describe("v5.5 unified tinymemory: handoff, archive-on-supersede, CJK search & S
 
 			// Mutate auth.ts to break verifyToken -> STALE
 			writeFileSync(join(repo, "auth.ts"), "export function otherFn() { return false; }\n");
-			const mems = loadProjectAndGlobal(slug.slug, tmHome);
+			const mems = loadProjectAndGlobalMemories(slug.slug, tmHome);
 			const staleMem = mems.find((m) => m.title.includes("Auth token"))!;
-			assert.equal(verifyTinyMemory(staleMem, repo), "STALE");
+			assert.equal(verifyMemory(staleMem, repo), "STALE");
 
 			// 100% STALE suppression in search
-			const staleSearch = searchTinyMemories(mems, repo, "verifyToken JWT signature", 10);
+			const staleSearch = searchMemories(mems, repo, "verifyToken JWT signature", 10);
 			assert.equal(staleSearch.length, 0, "STALE memories must be 100% suppressed from search");
 
 			// CJK query matches Chinese memory
-			const cjkSearch = searchTinyMemories(mems, repo, "缓存 脏读", 5);
+			const cjkSearch = searchMemories(mems, repo, "缓存 脏读", 5);
 			assert.equal(cjkSearch.length, 1);
 			assert.ok(cjkSearch[0]!.mem.title.includes("缓存失效策略"));
 
 			// Fault-in suppresses STALE and returns verified path match
 			const shown = new Set<string>();
-			const faultStale = tinyMemoryFaultIn(mems, repo, ["auth.ts"], shown, 2);
+			const faultStale = memoryFaultIn(mems, repo, ["auth.ts"], shown, 2);
 			assert.equal(faultStale.length, 0);
-			const faultValid = tinyMemoryFaultIn(mems, repo, ["cache.ts"], shown, 2);
+			const faultValid = memoryFaultIn(mems, repo, ["cache.ts"], shown, 2);
 			assert.equal(faultValid.length, 1);
 			assert.ok(faultValid[0]!.includes("缓存失效策略"));
 
 			// Warm stamp cache stability
-			const s1 = computeTinyStoreStamp(slug.slug, tmHome);
-			const s2 = computeTinyStoreStamp(slug.slug, tmHome);
+			const s1 = computeMemoryStoreStamp(slug.slug, tmHome);
+			const s2 = computeMemoryStoreStamp(slug.slug, tmHome);
 			assert.equal(s1, s2);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
@@ -261,20 +259,20 @@ describe("v5.5 migration & conflict detection & lazy paging", () => {
 			});
 			store.flushIfDirty();
 
-			const slug = resolveTinySlug(repo, tmHome)!;
+			const slug = resolveProjectSlug(repo, tmHome)!;
 			// Test legacy auto-migration
-			const m1 = migrateLegacyProjectContinuity(projectDir, slug, repo, tmHome);
+			const m1 = migrateLegacyProjectContinuity(repo, projectDir, tmHome);
 			assert.equal(m1.ledgerMigrated, 1);
 			assert.equal(m1.handoffMigrated, true);
 			assert.equal(existsSync(join(projectDir, "LEDGER.migrated.md")), true);
 			assert.equal(existsSync(join(projectDir, "HANDOFF.migrated.md")), true);
 			// Second run is a 0-work no-op
-			const m2 = migrateLegacyProjectContinuity(projectDir, slug, repo, tmHome);
+			const m2 = migrateLegacyProjectContinuity(repo, projectDir, tmHome);
 			assert.equal(m2.ledgerMigrated, 0);
 			assert.equal(m2.handoffMigrated, false);
 
 			// Test session migration (including fold milestones from shard)
-			const sm = migrateSessionToTinyMemory({
+			const sm = migrateSessionToMemory({
 				sessionId: "sess-legacy",
 				agentDir,
 				cwd: repo,
@@ -284,16 +282,9 @@ describe("v5.5 migration & conflict detection & lazy paging", () => {
 			assert.ok(sm.milestonesSaved >= 1);
 
 			// Verify migrated memories are readable
-			const mems = loadProjectAndGlobal(slug.slug, tmHome);
+			const mems = loadProjectAndGlobalMemories(slug.slug, tmHome);
 			assert.ok(mems.some((m) => factToLedgerEntry(m)?.choice?.includes("Keep CORE constant")));
-			assert.equal(readTinyHandoff(mems, repo).found, true);
-
-			// Conflict detection for stock tinymemory.ts extension
-			assert.equal(detectStockTinyMemoryExtension(agentDir), null);
-			const extDir = join(agentDir, "extensions");
-			mkdirSync(extDir, { recursive: true });
-			writeFileSync(join(extDir, "tinymemory.ts"), "// stock extension\n");
-			assert.equal(detectStockTinyMemoryExtension(agentDir), join(extDir, "tinymemory.ts"));
+			assert.equal(readHandoffMemory(mems, repo).found, true);
 			if (prevAgentEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentEnv;
 		} finally {

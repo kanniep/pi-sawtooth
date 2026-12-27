@@ -1,36 +1,36 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { describe, it } from "node:test";
 import {
 	canonicalLedgerKey,
-	canonicalTinyMemoryKey,
-	computeTinyStoreStamp,
+	canonicalMemoryKey,
+	computeMemoryStoreStamp,
 	extractTouchedPathsFromToolCall,
 	factToLedgerEntry,
 	fnv8,
-	isTinyMemoryAvailable,
+	isMemoryStoreEnabled,
 	ledgerEntryToFact,
-	loadProjectAndGlobal,
-	loadTinySlug,
-	parseTinyMemory,
-	resolveTinySlug,
+	loadProjectAndGlobalMemories,
+	loadSlugMemories,
+	memoryFaultIn,
+	memoryStoreHome,
+	parseMemory,
+	resolveProjectSlug,
 	sanitizeMemoryLine,
 	sanitizeMemorySnippet,
-	saveTinyMemory,
-	serializeTinyMemory,
+	saveMemory,
+	serializeMemory,
 	strictAnchorHarvest,
-	tinyMemoryFaultIn,
-	tinyMemoryHome,
-	verifyTinyMemory,
-} from "../extensions/memory-bridge.ts";
+	verifyMemory,
+} from "../extensions/memory-store.ts";
 import {
-	getTinyMemorySyncStatus,
-	initTinyMemoryGitSync,
-	syncTinyMemoryNow,
+	getMemorySyncStatus,
+	initMemoryGitSync,
+	syncMemoryNow,
 } from "../extensions/memory-sync.ts";
 import { computeFileProvenance, type LedgerEntry } from "../extensions/project-ledger.ts";
 import { resolveProjectStorageDir } from "../extensions/project-record.ts";
@@ -48,13 +48,13 @@ function makeRepo(): { root: string; home: string } {
 	writeFileSync(join(root, "a.ts"), "export const A = 1;\nexport function computeGate(x: number) { return x + A; }\n");
 	git(root, "add", ".");
 	git(root, "commit", "-qm", "init");
-	process.env.TINYMEMORY_HOME = home;
+	process.env.PI_SAWTOOTH_MEMORY_DIR = home;
 	return { root, home };
 }
 
 function cleanup(root: string, home: string): void {
-	delete process.env.TINYMEMORY_HOME;
-	delete process.env.PI_SAWTOOTH_FORCE_NO_TINYMEMORY_BIN;
+	delete process.env.PI_SAWTOOTH_MEMORY_DIR;
+	delete process.env.PI_SAWTOOTH_MEMORY_DISABLE;
 	rmSync(root, { recursive: true, force: true });
 	rmSync(home, { recursive: true, force: true });
 }
@@ -64,7 +64,7 @@ function provOf(root: string, spec: string): string {
 	return p.symbol ? `${p.path}#${p.symbol}@${p.sha256_12}:${p.size}` : p.prov;
 }
 
-function memFixture(overrides: Partial<Parameters<typeof saveTinyMemory>[0]> = {}): Parameters<typeof saveTinyMemory>[0] {
+function memFixture(overrides: Partial<Parameters<typeof saveMemory>[0]> = {}): Parameters<typeof saveMemory>[0] {
 	return {
 		id: "",
 		type: "fact",
@@ -78,11 +78,11 @@ function memFixture(overrides: Partial<Parameters<typeof saveTinyMemory>[0]> = {
 }
 
 describe("memory-bridge: slug resolution & binary parity", () => {
-	it("resolves the git root-commit slug matching tinymemory's scheme", () => {
+	it("resolves the git root-commit slug deterministically", () => {
 		const { root, home } = makeRepo();
 		try {
 			const sha8 = git(root, "rev-list", "--max-parents=0", "--all").slice(0, 8);
-			const s = resolveTinySlug(root);
+			const s = resolveProjectSlug(root);
 			assert.ok(s);
 			assert.equal(s.how, "git root-commit");
 			assert.ok(s.slug.endsWith("-" + sha8), `slug=${s.slug}`);
@@ -92,27 +92,18 @@ describe("memory-bridge: slug resolution & binary parity", () => {
 		}
 	});
 
-	it("matches the tinymemory binary fnv8 slug byte-for-byte on ASCII + Unicode non-git dirs", () => {
-		const base = mkdtempSync(join(tmpdir(), "tm-fnv-"));
-		const home = mkdtempSync(join(tmpdir(), "tm-fnv-home-"));
-		process.env.TINYMEMORY_HOME = home;
+	it("computes deterministic fnv8 slug on ASCII + Unicode non-git dirs without external binaries", () => {
+		const base = mkdtempSync(join(tmpdir(), "mem-fnv-"));
+		const home = mkdtempSync(join(tmpdir(), "mem-fnv-home-"));
+		process.env.PI_SAWTOOTH_MEMORY_DIR = home;
 		try {
-			const probe = spawnSync("tinymemory", ["--version"], { encoding: "utf8" });
-			if (probe.status !== 0) return; // binary optional in minimal CI containers
 			for (const sub of ["plain-dir", "日本語-プロジェクト"]) {
 				const dir = join(base, sub);
 				mkdirSync(dir, { recursive: true });
-				const resolved = resolveTinySlug(dir)!;
+				const resolved = resolveProjectSlug(dir)!;
 				assert.equal(resolved.how, "path hash (not a git repo)");
-				const saveRes = spawnSync("tinymemory", ["save", "--type", "fact", "--title", "probe"], {
-					cwd: dir,
-					input: "body\n",
-					encoding: "utf8",
-					env: { ...process.env, TINYMEMORY_HOME: home },
-				});
-				assert.equal(saveRes.status, 0, saveRes.stderr);
-				const createdDirs = readdirSync(join(home, "memories"));
-				assert.ok(createdDirs.includes(resolved.slug), `expected ${resolved.slug} in [${createdDirs.join(", ")}]`);
+				assert.match(resolved.slug, /-[a-f0-9]{8}$/);
+				assert.equal(fnv8(realpathSync(dir)), resolved.slug.slice(-8));
 			}
 		} finally {
 			cleanup(base, home);
@@ -125,29 +116,27 @@ describe("memory-bridge: slug resolution & binary parity", () => {
 			const sha8 = git(root, "rev-list", "--max-parents=0", "--all").slice(0, 8);
 			const slugA = `alpha-clone-${sha8}`;
 			const slugB = `zeta-clone-${sha8}`;
-			saveTinyMemory(memFixture({ title: "DECISION: from machine A", body: "choice: A\nwhy: a\n" }), slugA);
-			saveTinyMemory(memFixture({ title: "DECISION: from machine B", body: "choice: B\nwhy: b\n" }), slugB);
-			const s = resolveTinySlug(root);
+			saveMemory(memFixture({ title: "DECISION: from machine A", body: "choice: A\nwhy: a\n" }), slugA);
+			saveMemory(memFixture({ title: "DECISION: from machine B", body: "choice: B\nwhy: b\n" }), slugB);
+			const s = resolveProjectSlug(root);
 			assert.equal(s?.slug, slugA); // deterministic lexicographic winner
-			const merged = loadTinySlug(s!.slug);
+			const merged = loadSlugMemories(s!.slug);
 			assert.equal(merged.length, 2, "must union memories across split *-sha8 directories");
 		} finally {
 			cleanup(root, home);
 		}
 	});
 
-	it("fixes fresh-install bootstrap deadlock (available when binary or TINYMEMORY_HOME exists before first save)", () => {
-		const missingHome = join(tmpdir(), `tm-nonexistent-${Date.now()}`);
-		const prev = process.env.TINYMEMORY_HOME;
+	it("is enabled by default with zero external binary requirement and respects PI_SAWTOOTH_MEMORY_DISABLE=1", () => {
+		const prev = process.env.PI_SAWTOOTH_MEMORY_DISABLE;
 		try {
-			process.env.TINYMEMORY_HOME = missingHome;
-			assert.equal(isTinyMemoryAvailable(missingHome), true);
-			process.env.PI_SAWTOOTH_FORCE_NO_TINYMEMORY_BIN = "1";
-			assert.equal(isTinyMemoryAvailable(missingHome), false);
+			delete process.env.PI_SAWTOOTH_MEMORY_DISABLE;
+			assert.equal(isMemoryStoreEnabled(), true);
+			process.env.PI_SAWTOOTH_MEMORY_DISABLE = "1";
+			assert.equal(isMemoryStoreEnabled(), false);
 		} finally {
-			delete process.env.PI_SAWTOOTH_FORCE_NO_TINYMEMORY_BIN;
-			if (prev === undefined) delete process.env.TINYMEMORY_HOME;
-			else process.env.TINYMEMORY_HOME = prev;
+			if (prev === undefined) delete process.env.PI_SAWTOOTH_MEMORY_DISABLE;
+			else process.env.PI_SAWTOOTH_MEMORY_DISABLE = prev;
 		}
 	});
 });
@@ -161,33 +150,33 @@ describe("memory-bridge: format, branch-aware recall collapse & sanitization", (
 			session: "sess-1",
 			branch: "main",
 		});
-		const text = serializeTinyMemory(mem);
-		const parsed = parseTinyMemory(text, 0);
+		const text = serializeMemory(mem);
+		const parsed = parseMemory(text, 0);
 		assert.ok(parsed);
 		assert.equal(parsed.title, mem.title);
 		assert.deepEqual(parsed.prov, ["src/a.ts#computeGate@0123456789ab:42"]);
 		assert.equal(parsed.session, "sess-1");
 		const bom = "\uFEFF" + text.replace("created:", "x-custom: 1\ncreated:");
-		assert.ok(parseTinyMemory(bom, 0));
+		assert.ok(parseMemory(bom, 0));
 	});
 
 	it("saves via O_EXCL, dedupes identical bodies, supersedes same-slot titles, and preserves distinct session branches", () => {
 		const { root, home } = makeRepo();
 		try {
-			const s = resolveTinySlug(root)!;
-			const r1 = saveTinyMemory(memFixture(), s.slug);
+			const s = resolveProjectSlug(root)!;
+			const r1 = saveMemory(memFixture(), s.slug);
 			assert.equal(r1.outcome, "saved");
-			const r2 = saveTinyMemory(memFixture(), s.slug);
+			const r2 = saveMemory(memFixture(), s.slug);
 			assert.equal(r2.outcome, "duplicate");
-			const r3 = saveTinyMemory(memFixture({ body: "choice: spaces\n" }), s.slug);
+			const r3 = saveMemory(memFixture({ body: "choice: spaces\n" }), s.slug);
 			assert.equal(r3.outcome, "saved");
 			assert.deepEqual(r3.superseded, [r1.id]);
 
 			// Parallel worktree session memories with identical title on different branches MUST both survive.
-			saveTinyMemory(memFixture({ type: "session", title: "worktree progress", branch: "feat/auth", body: "auth work\n" }), s.slug);
-			saveTinyMemory(memFixture({ type: "session", title: "worktree progress", branch: "feat/billing", body: "billing work\n" }), s.slug);
+			saveMemory(memFixture({ type: "session", title: "worktree progress", branch: "feat/auth", body: "auth work\n" }), s.slug);
+			saveMemory(memFixture({ type: "session", title: "worktree progress", branch: "feat/billing", body: "billing work\n" }), s.slug);
 
-			const mems = loadTinySlug(s.slug);
+			const mems = loadSlugMemories(s.slug);
 			assert.equal(mems.filter((m) => m.type === "fact").length, 1);
 			assert.equal(mems.filter((m) => m.type === "session").length, 2);
 		} finally {
@@ -195,16 +184,16 @@ describe("memory-bridge: format, branch-aware recall collapse & sanitization", (
 		}
 	});
 
-	it("loadProjectAndGlobal merges _global and computeTinyStoreStamp detects writes", () => {
+	it("loadProjectAndGlobalMemories merges _global and computeMemoryStoreStamp detects writes", () => {
 		const { root, home } = makeRepo();
 		try {
-			const s = resolveTinySlug(root)!;
-			const stamp0 = computeTinyStoreStamp(s.slug);
-			saveTinyMemory(memFixture({ title: "project fact" }), s.slug);
-			saveTinyMemory(memFixture({ title: "global fact" }), "_global");
-			const stamp1 = computeTinyStoreStamp(s.slug);
+			const s = resolveProjectSlug(root)!;
+			const stamp0 = computeMemoryStoreStamp(s.slug);
+			saveMemory(memFixture({ title: "project fact" }), s.slug);
+			saveMemory(memFixture({ title: "global fact" }), "_global");
+			const stamp1 = computeMemoryStoreStamp(s.slug);
 			assert.notEqual(stamp0, stamp1);
-			assert.equal(loadProjectAndGlobal(s.slug).length, 2);
+			assert.equal(loadProjectAndGlobalMemories(s.slug).length, 2);
 		} finally {
 			cleanup(root, home);
 		}
@@ -228,15 +217,15 @@ describe("memory-bridge: 3-tier staleness firewall, CRLF portability & fault-in"
 		try {
 			const prov = provOf(root, "a.ts");
 			const mem = memFixture({ prov: [prov] });
-			assert.equal(verifyTinyMemory(mem, root), "VERIFIED-CURRENT");
+			assert.equal(verifyMemory(mem, root), "VERIFIED-CURRENT");
 			// Windows CRLF checkout of identical content stays VERIFIED-CURRENT.
 			const lfText = readFileSync(join(root, "a.ts"), "utf8");
 			writeFileSync(join(root, "a.ts"), lfText.replace(/\n/g, "\r\n"));
-			assert.equal(verifyTinyMemory(mem, root), "VERIFIED-CURRENT");
+			assert.equal(verifyMemory(mem, root), "VERIFIED-CURRENT");
 			// Real semantic mutation -> STALE.
 			writeFileSync(join(root, "a.ts"), "export const A = 2;\n");
-			assert.equal(verifyTinyMemory(mem, root), "STALE");
-			assert.equal(verifyTinyMemory(memFixture(), root), "UNVERIFIED");
+			assert.equal(verifyMemory(mem, root), "STALE");
+			assert.equal(verifyMemory(memFixture(), root), "UNVERIFIED");
 		} finally {
 			cleanup(root, home);
 		}
@@ -247,17 +236,17 @@ describe("memory-bridge: 3-tier staleness firewall, CRLF portability & fault-in"
 		try {
 			const prov = provOf(root, "a.ts#computeGate");
 			const mem = memFixture({ id: "sym1", title: "DECISION: keep computeGate pure", prov: [prov] });
-			assert.equal(verifyTinyMemory(mem, root), "VERIFIED-CURRENT");
+			assert.equal(verifyMemory(mem, root), "VERIFIED-CURRENT");
 			// Edit other lines in a.ts while keeping computeGate.
 			writeFileSync(join(root, "a.ts"), "// header comment\nexport const A = 99;\nexport function computeGate(x: number) { return x + A; }\n");
-			assert.equal(verifyTinyMemory(mem, root), "MODIFIED-SYMBOL-PRESENT");
-			const notes = tinyMemoryFaultIn([mem], root, [join(root, "a.ts")], new Set());
+			assert.equal(verifyMemory(mem, root), "MODIFIED-SYMBOL-PRESENT");
+			const notes = memoryFaultIn([mem], root, [join(root, "a.ts")], new Set());
 			assert.equal(notes.length, 1);
-			assert.match(notes[0]!, /^\[tm ~sym\] DECISION: keep computeGate pure/);
+			assert.match(notes[0]!, /^\[mem ~sym\] DECISION: keep computeGate pure/);
 			// Rename symbol away -> STALE -> 0 fault-in.
 			writeFileSync(join(root, "a.ts"), "export function otherFn() { return 0; }\n");
-			assert.equal(verifyTinyMemory(mem, root), "STALE");
-			assert.deepEqual(tinyMemoryFaultIn([mem], root, ["a.ts"], new Set()), []);
+			assert.equal(verifyMemory(mem, root), "STALE");
+			assert.deepEqual(memoryFaultIn([mem], root, ["a.ts"], new Set()), []);
 		} finally {
 			cleanup(root, home);
 		}
@@ -292,10 +281,10 @@ describe("memory-bridge: 3-tier staleness firewall, CRLF portability & fault-in"
 			});
 			const shown = new Set<string>();
 			// Absolute path + >4 batch paths + cross-harness unverified note.
-			const notes = tinyMemoryFaultIn([verifiedMem, claudeMem], root, [...extracted, join(root, "a.ts")], shown, 2);
+			const notes = memoryFaultIn([verifiedMem, claudeMem], root, [...extracted, join(root, "a.ts")], shown, 2);
 			assert.equal(notes.length, 2);
-			assert.match(notes[0]!, /^\[tm\] DECISION: B invariant/);
-			assert.match(notes[1]!, /^\[tm unverified\] Claude note on a\.ts/);
+			assert.match(notes[0]!, /^\[mem\] DECISION: B invariant/);
+			assert.match(notes[1]!, /^\[mem unverified\] Claude note on a\.ts/);
 		} finally {
 			cleanup(root, home);
 		}
@@ -317,7 +306,7 @@ describe("memory-bridge: MUST title, ledger round-trip & strict harvest", () => 
 		assert.ok(back);
 		assert.equal(back.kind, "MUST");
 		assert.equal(back.quote, mustEntry.quote);
-		assert.equal(canonicalLedgerKey(mustEntry), canonicalTinyMemoryKey(mustFact));
+		assert.equal(canonicalLedgerKey(mustEntry), canonicalMemoryKey(mustFact));
 
 		const decEntry: LedgerEntry = {
 			kind: "DECISION",
@@ -352,22 +341,26 @@ describe("memory-bridge: MUST title, ledger round-trip & strict harvest", () => 
 		assert.equal(inputs[2]!.quote, "never spend live API budget");
 	});
 
-	it("isolates tinyMemoryHome() automatically under PI_SAWTOOTH_PROJECT_DIR or custom PI_CODING_AGENT_DIR", () => {
+	it("isolates memoryStoreHome() automatically under PI_SAWTOOTH_PROJECT_DIR or custom PI_CODING_AGENT_DIR", () => {
+		const prevMem = process.env.PI_SAWTOOTH_MEMORY_DIR;
 		const prevTiny = process.env.TINYMEMORY_HOME;
 		const prevProj = process.env.PI_SAWTOOTH_PROJECT_DIR;
 		const prevAgent = process.env.PI_CODING_AGENT_DIR;
 		try {
+			delete process.env.PI_SAWTOOTH_MEMORY_DIR;
 			delete process.env.TINYMEMORY_HOME;
 			process.env.PI_SAWTOOTH_PROJECT_DIR = "/tmp/sawtooth-isolated-proj";
-			assert.equal(tinyMemoryHome(), "/tmp/sawtooth-isolated-proj/_tinymemory");
+			assert.equal(memoryStoreHome(), "/tmp/sawtooth-isolated-proj/_memory");
 
 			delete process.env.PI_SAWTOOTH_PROJECT_DIR;
 			process.env.PI_CODING_AGENT_DIR = "/tmp/sawtooth-isolated-agent";
-			assert.equal(tinyMemoryHome(), "/tmp/sawtooth-isolated-agent/_tinymemory");
+			assert.equal(memoryStoreHome(), "/tmp/sawtooth-isolated-agent/memory");
 
-			process.env.TINYMEMORY_HOME = "/tmp/explicit-tm";
-			assert.equal(tinyMemoryHome(), "/tmp/explicit-tm");
+			process.env.PI_SAWTOOTH_MEMORY_DIR = "/tmp/explicit-mem";
+			assert.equal(memoryStoreHome(), "/tmp/explicit-mem");
 		} finally {
+			if (prevMem === undefined) delete process.env.PI_SAWTOOTH_MEMORY_DIR;
+			else process.env.PI_SAWTOOTH_MEMORY_DIR = prevMem;
 			if (prevTiny === undefined) delete process.env.TINYMEMORY_HOME;
 			else process.env.TINYMEMORY_HOME = prevTiny;
 			if (prevProj === undefined) delete process.env.PI_SAWTOOTH_PROJECT_DIR;
@@ -381,7 +374,7 @@ describe("memory-bridge: MUST title, ledger round-trip & strict harvest", () => 
 describe("memory-sync: multi-machine git sync", () => {
 	it("syncs memories across two machines with different checkout paths, excludes state/, and merges pre-existing offline stores", () => {
 		const root = mkdtempSync(join(tmpdir(), "tm-multisync-"));
-		const prevHome = process.env.TINYMEMORY_HOME;
+		const prevHome = process.env.PI_SAWTOOTH_MEMORY_DIR;
 		try {
 			// Shared bare remote for ~/.tinymemory + a shared project repo cloned at two different paths.
 			const memBare = join(root, "tinymemory-origin.git");
@@ -409,29 +402,29 @@ describe("memory-sync: multi-machine git sync", () => {
 			const homeB = join(root, "home-b-tm");
 
 			// Both machines record offline memories BEFORE git sync is configured, plus machine-local state/.
-			process.env.TINYMEMORY_HOME = homeA;
-			const slugA = resolveTinySlug(cloneA)!;
+			process.env.PI_SAWTOOTH_MEMORY_DIR = homeA;
+			const slugA = resolveProjectSlug(cloneA)!;
 			const provA = computeFileProvenance(cloneA, join(cloneA, "gate.ts")).prov; // pass absolute path -> stored repo-relative!
 			assert.ok(provA.startsWith("gate.ts@"), `prov must be repo-relative: ${provA}`);
-			saveTinyMemory(memFixture({ title: "DECISION: gate=15 from A", prov: [provA], body: "choice: gate=15\nwhy: machine A\n" }), slugA.slug);
+			saveMemory(memFixture({ title: "DECISION: gate=15 from A", prov: [provA], body: "choice: gate=15\nwhy: machine A\n" }), slugA.slug);
 			mkdirSync(join(homeA, "state", "sessions"), { recursive: true });
 			writeFileSync(join(homeA, "state", "sessions", "local-only.json"), '{"host":"A"}');
 
-			process.env.TINYMEMORY_HOME = homeB;
-			const slugB = resolveTinySlug(cloneB)!;
-			saveTinyMemory(memFixture({ title: "DECISION: offline note from B", prov: [provA], body: "choice: from B\nwhy: machine B\n" }), slugB.slug);
+			process.env.PI_SAWTOOTH_MEMORY_DIR = homeB;
+			const slugB = resolveProjectSlug(cloneB)!;
+			saveMemory(memFixture({ title: "DECISION: offline note from B", prov: [provA], body: "choice: from B\nwhy: machine B\n" }), slugB.slug);
 
 			// Machine A initializes sync to memBare; Machine B joins memBare with its pre-existing offline store.
-			const initA = initTinyMemoryGitSync(memBare, homeA);
+			const initA = initMemoryGitSync(memBare, homeA);
 			assert.equal(initA.ok, true, initA.message);
 			assert.equal(initA.pushed, true, initA.message);
 
-			const initB = initTinyMemoryGitSync(memBare, homeB);
+			const initB = initMemoryGitSync(memBare, homeB);
 			assert.equal(initB.ok, true, initB.message);
 			assert.equal(initB.pushed, true, initB.message);
 
 			// Machine A pulls Machine B's merged push.
-			const pullA = syncTinyMemoryNow(homeA);
+			const pullA = syncMemoryNow(homeA);
 			assert.equal(pullA.ok, true, pullA.message);
 
 			// Machine-local state/ from A must NOT exist on B.
@@ -439,22 +432,22 @@ describe("memory-sync: multi-machine git sync", () => {
 
 			// Both machines must see BOTH memories (even though A named dir workstation-sawtooth-sha8 and B named laptop-saw-sha8),
 			// and Machine A's prov anchor verifies as VERIFIED-CURRENT on Machine B's checkout!
-			process.env.TINYMEMORY_HOME = homeB;
-			const resolvedOnB = resolveTinySlug(cloneB)!;
-			const memsOnB = loadProjectAndGlobal(resolvedOnB.slug);
+			process.env.PI_SAWTOOTH_MEMORY_DIR = homeB;
+			const resolvedOnB = resolveProjectSlug(cloneB)!;
+			const memsOnB = loadProjectAndGlobalMemories(resolvedOnB.slug);
 			assert.equal(memsOnB.length, 2, `B saw: ${memsOnB.map((m) => m.title).join(", ")}`);
 			for (const m of memsOnB) {
-				assert.equal(verifyTinyMemory(m, cloneB), "VERIFIED-CURRENT");
+				assert.equal(verifyMemory(m, cloneB), "VERIFIED-CURRENT");
 			}
 
-			const stB = getTinyMemorySyncStatus(homeB);
+			const stB = getMemorySyncStatus(homeB);
 			assert.equal(stB.gitInitialized, true);
 			assert.equal(stB.dirtyCount, 0);
 			assert.equal(stB.ahead, 0);
 			assert.equal(stB.behind, 0);
 		} finally {
-			if (prevHome === undefined) delete process.env.TINYMEMORY_HOME;
-			else process.env.TINYMEMORY_HOME = prevHome;
+			if (prevHome === undefined) delete process.env.PI_SAWTOOTH_MEMORY_DIR;
+			else process.env.PI_SAWTOOTH_MEMORY_DIR = prevHome;
 			rmSync(root, { recursive: true, force: true });
 		}
 	});

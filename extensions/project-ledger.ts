@@ -1,7 +1,7 @@
 /**
  * pi-sawtooth Continuity Types, Validation, /handoff Packet & U-Curve Reset Advisor (v5.5).
  *
- * Writable durable facts and handoffs live in `tinymemory` (`extensions/memory-bridge.ts`);
+ * Writable durable facts and handoffs live in the native memory store (`extensions/memory-store.ts`);
  * this module provides:
  *  - Typed LedgerEntry schema + Markdown parse/serialize (for team `.pi/sawtooth-ledger.md` & legacy migration)
  *  - Verbatim MUST guard + <=10-line / <=600-char entry validation (`validateAndNormalizeLedgerEntries`)
@@ -430,7 +430,7 @@ export interface HandoffReadResult {
 	gitBranch?: string;
 	repoFreshness?: "CURRENT" | "MOVED";
 	currentGitHead?: string;
-	source?: "tinymemory" | "file";
+	source?: "memory" | "file";
 	memoryId?: string;
 }
 

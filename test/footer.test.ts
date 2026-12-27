@@ -133,7 +133,7 @@ describe("Sawtooth two-row footer", () => {
 		assert.ok(visibleWidth(alerted[0]!) <= 120);
 	});
 
-	it("renders colored tinymemory sync suffixes alongside M<n>[!<stale>]", () => {
+	it("renders colored memory sync suffixes alongside M<n>[!<stale>]", () => {
 		const painted: Array<{ kind: FooterPaintKind; text: string }> = [];
 		const paint = (kind: FooterPaintKind, text: string) => {
 			painted.push({ kind, text });

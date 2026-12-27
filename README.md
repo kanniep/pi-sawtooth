@@ -60,7 +60,7 @@ Standard compaction on long sessions usually falls into one of three traps:
 - **Image paging & scoped exploration (`v5.2`)** — large image tool results are archived and folded with a recall handle; `read_ref` returns the image block on demand. `/frame open|return|status|cancel` scopes an exploration span and folds it on return with **zero** tool-schema bloat. F2 plan-anchor extraction and unverified-symbol fold warnings guard summary fidelity.
 - **Modular economics & planner (`v5.2`)** — cache pricing/budget policy (`extensions/economics.ts`) and the two-regime curation planner (`extensions/planner.ts`) are extracted from `index.ts` as pure, independently testable modules.
 - **Headless automation (`v5.3`)** — on a detected topic shift the governor auto-folds the cold exploration span behind the last condensed summary (`planAutoFrameFold`, cutoff-guarded, 8-turn cooldown, `2×` min-batch floor) at `agent_end`, and `session_shutdown` compiles a lossless `/handoff` baton for the next session. Both reuse `compact_context`/`read_ref` with **zero** new tool schemas and **zero** startup prompt bloat; the deterministic paging gate is unchanged.
-- **Unified `tinymemory` continuity & hot-path I/O overhaul (`v5.5`)** — consolidates all durable facts (`MUST` / `DECISION` / `DEAD_END`, `type: fact`) and `/handoff` batons (`type: session`) onto the shared [tinymemory](https://github.com/arkrtm/tinymemory) store (shared with Claude Code & Codex) with archive-on-supersede (**0** `tinymemory dream` debt, **0** dual-writes/lockfiles) and automatic one-time migration of legacy `LEDGER.md` / `HANDOFF.md`. Shares a single-spawn workspace identity core (`extensions/repo-identity.ts`) with persisted `state/repo-roots.json`, zero-spawn `.git/HEAD` freshness checks, nanosecond stat-cached provenance verification, CJK + upstream-weighted search, and deferred `v4-paging` checkpoints/refs (**0** mid-turn disk writes). Benchmarks (`$0` API spend): **1.55 ms** warm `session_start`, **0.23 ms** `tool_result` p50, **0.85 ms** in-process load+verify (**29.2×** faster than CLI), **99.77%–99.96%** token-rent reduction vs stock per-turn recall blocks, **100%** stale suppression, **0** prefix-cache breaks.
+- **Native zero-dependency memory engine (`v6.0`)** — self-contained markdown+YAML memory store (`~/.pi/agent/memory`, `extensions/memory-store.ts` + `extensions/memory-sync.ts`, plus standalone `sawtooth-memory` CLI for Claude Code / Codex hooks) with **0** external binaries. Combines a 12-rule fail-closed secret scanner + `<private>...</private>` redaction firewall (**24.5 µs/call**), bi-temporal `supersedes:` lineage & symbol-contradiction radar with reversible `archive/` + `restore`, human-first `/memory save|show|archive|restore|prune`, L2 on-demand drill-down (`read_ref({id:"mem:<id>"})`), zero-LLM deterministic `/memory prune`, IDF-weighted BM25 + CJK + `state/usage.json` utility boost, 3-tier SHA-256/`#symbol` staleness verification (**100%** stale suppression), single-spawn workspace identity (`extensions/repo-identity.ts`), zero-spawn `.git/HEAD` freshness checks, and deferred `v4-paging` checkpoints/refs (**0** mid-turn disk writes). Benchmarks (`$0` API spend): **−24 chars (−6 tok)** startup prompt vs `v5.3`, **99.55%–99.96%** token-rent reduction vs eager per-turn recall, **0** prefix-cache breaks, **0** external binaries spawned.
 - **`[m]` budget meter** — shows context fill and suggests when to curate; includes a 3-turn grace window and a hard ceiling guard.
 
 ---
@@ -89,21 +89,33 @@ pi update --extensions
 Inside Pi:
 
 - `/transcript` — inspect turn count, context budget, active span, and fold count.
-- `/handoff [next step]` — compile a `<=40`-line repo-verified `type: session` handoff baton in `~/.tinymemory` (superseding prior same-branch handoffs into `archive/`).
-- `/ledger` — check repo-verified durable memory status across `~/.tinymemory` facts and optional read-only team `.pi/LEDGER.md`.
-- `/memory [status | list | handoff [next] | migrate [sessionId] | init <git-remote-url> | sync]` — inspect/list memories, write a handoff, migrate a legacy session into `~/.tinymemory`, or initialize/run multi-machine git sync (`memories/` tracked, machine-local `state/` excluded).
+- `/handoff [next step]` — compile a `<=40`-line repo-verified `type: session` handoff baton in `~/.pi/agent/memory` (superseding prior same-branch handoffs into `archive/`).
+- `/ledger` — check repo-verified durable memory status across `~/.pi/agent/memory` facts and optional read-only team `.pi/LEDGER.md`.
+- `/memory [status | doctor | list [--stale|--global|--archive] | show <id> | save [--global] [--file <p>] [--tags a,b] <text> | archive <id> | restore <id> | prune [--apply] | handoff [next] | migrate [sessionId] | init <git-remote-url> | sync | ui <off|events|all>]` — full native memory management, zero-LLM staleness pruning, and multi-machine git sync (`memories/` tracked, machine-local `state/` excluded).
 - `/footer` — toggle the sawtooth footer (off restores the stock Pi footer).
+
+### Standalone CLI & Cross-Harness Hooks
+
+`scripts/sawtooth-memory.ts` (exposed as the `sawtooth-memory` bin) provides zero-dependency CLI access to the same `~/.pi/agent/memory` store for terminal workflows or external agent harnesses (Claude Code / Codex `hook session-start` / `hook user-prompt`):
+
+```bash
+sawtooth-memory status
+sawtooth-memory save --file src/auth.ts#verifyToken "Keep constant-time HMAC check"
+sawtooth-memory search "HMAC"
+sawtooth-memory prune --apply
+sawtooth-memory migrate-store    # one-time move from a legacy store directory into ~/.pi/agent/memory
+```
 
 ### Multi-machine sync & dotfiles managers
 
-`~/.tinymemory` is its own standalone git repository (one private repo, e.g. `kanniep/tinymemory-private`), **not** a submodule or nested repo inside a dotfiles manager such as `yadm`:
+`~/.pi/agent/memory` is its own standalone git repository (one private repo), **not** a submodule or nested repo inside a dotfiles manager such as `yadm`:
 
 - `git` cannot track files inside a nested `.git` directory (adding it to `yadm` would record a broken gitlink), and every memory write would dirty the dotfiles submodule pointer.
-- Keeping it standalone preserves Pi's detached `0 ms` background auto-sync on `session_start` / `LEDGER` writes / `session_shutdown`.
-- On a new machine, run `/memory init <private-git-remote-url>` once (or `git clone <url> ~/.tinymemory`).
+- Keeping it standalone preserves Pi's detached `0 ms` background auto-sync on `session_start` / durable writes / `session_shutdown`.
+- On a new machine, run `/memory init <private-git-remote-url>` once (or `git clone <url> ~/.pi/agent/memory`).
 - If you use `yadm`, exclude it so `yadm status` stays clean:
   ```bash
-  echo '.tinymemory' >> ~/.local/share/yadm/repo.git/info/exclude
+  echo '.pi/agent/memory' >> ~/.local/share/yadm/repo.git/info/exclude
   ```
 
 From a checkout:
@@ -112,7 +124,7 @@ From a checkout:
 npm install && npm run check      # typecheck + test suite
 npm run bench:hotpath             # per-turn paging CPU & checkpoint I/O microbenchmark
 npm run bench:lifecycle           # end-to-end extension hook latency & mid-turn disk I/O profiler
-npm run bench:memory              # tinymemory rent/staleness/dream-debt/CJK/latency benchmark
+npm run bench:memory              # native memory rent/staleness/secret-scan/prune/CJK/latency benchmark
 npm run bench:holdout             # bounded shipped-code replay vs v5.0 (--full for full corpus)
 npm run report                    # cross-session cost, cache-hit%, and fold KPIs
 npm run bench                     # counterfactual replay benchmark
@@ -130,7 +142,7 @@ npm run sim -- --fast             # calibrated prefix-cache simulation
 
 - **`🪚 ⟲2 M6`** — slim activity & memory indicators (zero counters are hidden):
   - **⟲ folds** — times old conversation was compressed into a summary.
-  - **`M6` / `M6!1`** — active repo-verified durable memory count in `~/.tinymemory`; `!<n>` (yellow) marks stale file/symbol anchors.
+  - **`M6` / `M6!1`** — active repo-verified durable memory count in `~/.pi/agent/memory`; `!<n>` (yellow) marks stale file/symbol anchors.
 - **`22%/150k-bud`** — working-memory fill against the active budget (15% floor, EOQ-adjusted); yellow at 60%, red at 100%; `!` = fold now, `!!` = hard gate active.
 - **`(main* ↑2 ↓1)`** — git status: `*` dirty, `↑n ↓n` ahead/behind, `✗n` conflicts.
 - **`LL!`** — Stage-2 compaction livelock breaker active (stalled fold epochs without new payload/write progress).

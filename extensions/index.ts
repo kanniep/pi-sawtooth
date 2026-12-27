@@ -16,7 +16,7 @@
  *   multi-scale summary consolidation and byte-identical prompt prefixes.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -117,40 +117,48 @@ import {
 	VirtualPagingEngine,
 } from "./v4-paging.ts";
 import {
+	archiveMemoryById,
+	auditAndPruneMemories,
 	canonicalLedgerKey,
-	canonicalTinyMemoryKey,
-	computeTinyStoreStamp,
-	detectStockTinyMemoryExtension,
+	canonicalMemoryKey,
+	computeMemoryStoreStamp,
 	extractTouchedPathsFromToolCall,
 	factToLedgerEntry,
-	isTinyMemoryAvailable,
+	findMemoryById,
+	formatMemoryDetail,
+	isMemoryStoreEnabled,
 	ledgerEntryToFact,
-	loadProjectAndGlobal,
+	loadProjectAndGlobalMemories,
+	memoryFaultIn,
+	memoryStoreHome,
 	migrateLegacyProjectContinuity,
-	migrateSessionToTinyMemory,
-	readTinyHandoff,
-	resolveTinySlug,
+	migrateSessionToMemory,
+	readHandoffMemory,
+	recordMemoryUsage,
+	resolveProjectSlug,
+	restoreMemoryById,
 	sanitizeMemoryLine,
 	sanitizeMemorySnippet,
-	saveTinyHandoff,
-	saveTinyMemory,
-	searchTinyMemories,
+	saveHandoffMemory,
+	saveHumanMemory,
+	saveMemory,
+	searchMemories,
 	strictAnchorHarvest,
-	tinyMemoryFaultIn,
-	tinyMemoryHome,
-	verifyTinyMemory,
-	type TinyMemory,
-	type TinySlug,
-} from "./memory-bridge.ts";
+	verifyMemory,
+	type MemoryEntry,
+	type ProjectSlug,
+} from "./memory-store.ts";
 import {
-	getTinyMemorySyncStatus,
-	initTinyMemoryGitSync,
-	readTinySyncStamp,
-	syncTinyMemoryNow,
-	triggerBackgroundTinyMemorySync,
+	getMemorySyncStatus,
+	initMemoryGitSync,
+	readMemorySyncStamp,
+	syncMemoryNow,
+	triggerBackgroundMemorySync,
 } from "./memory-sync.ts";
 import {
 	MEM_UI_ENTRY_TYPE,
+	formatLedgerSummary,
+	formatSearchSummary,
 	renderMemoryUiLines,
 	shouldEmitMemoryUiEvent,
 	singleLine,
@@ -200,9 +208,9 @@ export {
 	STRUCTURAL_OUTLIER_CHARS,
 	STRUCTURAL_STUB_MIN_CHARS,
 	tokenizeCodeQuery,
-	getTinyMemorySyncStatus,
-	initTinyMemoryGitSync,
-	syncTinyMemoryNow,
+	getMemorySyncStatus,
+	initMemoryGitSync,
+	syncMemoryNow,
 	verifyLedgerEntry,
 	VirtualPagingEngine,
 	writeHandoffPacket,
@@ -506,7 +514,7 @@ const CompactContextParams = Type.Object({
 	summary: Type.Optional(
 		Type.String({
 			description:
-				"4-anchor handoff summary (optional '- LEDGER DECISION: <choice> | why: <why> | files: a.ts', DEAD_END, or MUST lines auto-persist to LEDGER.md + tinymemory); omit to drop.",
+				"4-anchor handoff summary (optional '- LEDGER DECISION: <choice> | why: <why> | files: a.ts', DEAD_END, or MUST lines auto-persist to memory store); omit to drop.",
 		}),
 	),
 	edits: Type.Optional(
@@ -586,6 +594,31 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let memorySyncCountCache = 0;
 	let lastSeenSyncStampMtimeMs = -1;
 	let lastSeenSyncStampTs = -1;
+	let syncStampWatcher: FSWatcher | null = null;
+	let syncWatchCtx: ExtensionContext | null = null;
+	function stopSyncStampWatcher(): void {
+		if (syncStampWatcher) {
+			try { syncStampWatcher.close(); } catch { /* ignore */ }
+			syncStampWatcher = null;
+		}
+		syncWatchCtx = null;
+	}
+	function startSyncStampWatcher(ctx: ExtensionContext, memHome: string): void {
+		stopSyncStampWatcher();
+		if (!ctx.hasUI || !existsSync(memHome)) return;
+		syncWatchCtx = ctx;
+		try {
+			const watcher = watch(memHome, { persistent: false }, (_ev, filename) => {
+				if (!filename || String(filename) === ".sync.stamp") {
+					if (syncWatchCtx) pollMemorySyncStampUi(syncWatchCtx, memHome, true);
+				}
+			});
+			watcher.on("error", () => {});
+			syncStampWatcher = watcher;
+		} catch {
+			/* fallback to poll on tool_call/agent_end */
+		}
+	}
 	function emitMemoryUi(ctx: ExtensionContext, event: Omit<MemoryUiEvent, "ts"> & { ts?: number }): void {
 		if (!ctx.hasUI) return;
 		const full: MemoryUiEvent = { ...event, ts: event.ts ?? Date.now() };
@@ -596,13 +629,13 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			/* display-only hook must never fail a turn */
 		}
 	}
-	function pollTinySyncStampUi(ctx: ExtensionContext, tmHome = tinyMemoryHome(), emitChanges = true): void {
-		if (!tinyBridge) {
+	function pollMemorySyncStampUi(ctx: ExtensionContext, memHome = memoryStoreHome(), emitChanges = true): void {
+		if (!memStore) {
 			memorySyncStateCache = "off";
 			memorySyncCountCache = 0;
 			return;
 		}
-		const stampPath = join(tmHome, ".sync.stamp");
+		const stampPath = join(memHome, ".sync.stamp");
 		let mtimeMs = -1;
 		try {
 			mtimeMs = statSync(stampPath).mtimeMs;
@@ -611,7 +644,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		}
 		if (mtimeMs === lastSeenSyncStampMtimeMs) return;
 		lastSeenSyncStampMtimeMs = mtimeMs;
-		const stamp = readTinySyncStamp(tmHome);
+		const stamp = readMemorySyncStamp(memHome);
 		if (!stamp) return;
 		const isNew = lastSeenSyncStampTs >= 0 && stamp.ts > lastSeenSyncStampTs;
 		lastSeenSyncStampTs = stamp.ts;
@@ -621,7 +654,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			if (emitChanges && isNew) {
 				emitMemoryUi(ctx, {
 					kind: "sync_error",
-					label: "✗ sync failed",
+					label: "✗ sync",
 					summary: stamp.error ? singleLine(stamp.error, 110) : "background git sync failed",
 					details: {
 						mode: stamp.mode ?? "bg",
@@ -635,22 +668,34 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		memorySyncStateCache = "ok";
 		memorySyncCountCache = 0;
 		if (emitChanges && isNew) {
-			const parts: string[] = [];
-			if ((stamp.committed ?? 0) > 0) parts.push(`committed ${stamp.committed}`);
-			if (stamp.pulled) parts.push("pulled updates");
-			if (stamp.pushed) parts.push("pushed → origin");
-			if (parts.length > 0) {
+			const n = stamp.committed ?? 0;
+			const fileWord = `${n} ${n === 1 ? "file" : "files"}`;
+			if (stamp.pushed) {
 				emitMemoryUi(ctx, {
 					kind: "sync",
-					label: "sync",
-					summary: parts.join(", "),
+					label: "↻ pushed",
+					summary: n > 0 ? `${fileWord} → origin` : "up to date → origin",
+					details: { mode: stamp.mode ?? "bg", ...(stamp.pulled ? { pulled: "yes" } : {}) },
+				});
+			} else if (stamp.pulled) {
+				emitMemoryUi(ctx, {
+					kind: "sync",
+					label: "↻ pulled",
+					summary: n > 0 ? `updates (+${fileWord} local)` : "updates ← origin",
+					details: { mode: stamp.mode ?? "bg" },
+				});
+			} else if (n > 0) {
+				emitMemoryUi(ctx, {
+					kind: "sync",
+					label: "↻ sync",
+					summary: `saved ${fileWord} locally`,
 					details: { mode: stamp.mode ?? "bg" },
 				});
 			} else if (stamp.mode === "pull") {
 				emitMemoryUi(ctx, {
 					kind: "sync",
-					label: "sync",
-					summary: "pull ok (no remote changes)",
+					label: "↻ pull",
+					summary: "up to date",
 					verboseOnly: true,
 				});
 			}
@@ -675,22 +720,22 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let ledgerCountCache = 0;
 	let ledgerStaleCountCache = 0;
 	let handoffPending = false;
-	// v5.4 tinymemory bridge (required): shared cross-harness & multi-machine store, in-process reads.
-	let tinyBridge: {
-		slug: TinySlug;
-		mems: TinyMemory[];
+	// v6.0 native memory store: zero external binaries, in-process reads + optional git sync.
+	let memStore: {
+		slug: ProjectSlug;
+		mems: MemoryEntry[];
 		stamp: string;
 		shownIds: Set<string>;
 		notesSent: number;
 	} | null = null;
 
 	/** Sub-10us mtime-gated live reload so mid-session writes & synced remote updates appear immediately. */
-	function refreshTinyBridgeIfChanged(force = false): void {
-		if (!tinyBridge) return;
-		const nextStamp = computeTinyStoreStamp(tinyBridge.slug.slug);
-		if (force || nextStamp !== tinyBridge.stamp) {
-			tinyBridge.mems = loadProjectAndGlobal(tinyBridge.slug.slug);
-			tinyBridge.stamp = computeTinyStoreStamp(tinyBridge.slug.slug);
+	function refreshMemStoreIfChanged(force = false): void {
+		if (!memStore) return;
+		const nextStamp = computeMemoryStoreStamp(memStore.slug.slug);
+		if (force || nextStamp !== memStore.stamp) {
+			memStore.mems = loadProjectAndGlobalMemories(memStore.slug.slug);
+			memStore.stamp = computeMemoryStoreStamp(memStore.slug.slug);
 		}
 	}
 
@@ -707,16 +752,16 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		return transcriptPathExists ? m.transcriptPath : undefined;
 	}
 
-	/** Load durable facts from unified tinymemory (+ optional read-only team .pi/sawtooth-ledger.md, or legacy LEDGER.md fallback). */
+	/** Load durable facts from native memory store (+ optional read-only team .pi/sawtooth-ledger.md, or legacy LEDGER.md fallback). */
 	function loadMergedLedgerEntries(cwd: string, projectDir: string): LedgerEntry[] {
 		const teamPath = resolveTeamLedgerPath(cwd);
-		const localPath = teamPath ?? (!tinyBridge ? resolveLedgerPath(cwd, projectDir) : null);
+		const localPath = teamPath ?? (!memStore ? resolveLedgerPath(cwd, projectDir) : null);
 		const local = localPath && existsSync(localPath) ? parseLedger(readFileSync(localPath, "utf8")) : [];
-		refreshTinyBridgeIfChanged();
-		if (!tinyBridge || tinyBridge.mems.length === 0) return local;
+		refreshMemStoreIfChanged();
+		if (!memStore || memStore.mems.length === 0) return local;
 		const seen = new Set(local.map((e) => canonicalLedgerKey(e)));
 		const merged = [...local];
-		for (const mem of tinyBridge.mems) {
+		for (const mem of memStore.mems) {
 			const entry = factToLedgerEntry(mem);
 			if (!entry) continue;
 			const key = canonicalLedgerKey(entry);
@@ -727,31 +772,44 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		return merged;
 	}
 
-	/** Write validated ledger entries to unified tinymemory (single store, archive-on-supersede, 0 dream debt), falling back to LEDGER.md only if tinymemory is disabled. */
+	/** Write validated ledger entries to native memory store (fail-closed secret scanner, archive-on-supersede), falling back to LEDGER.md only if memory store is disabled. */
 	function commitUnifiedLedgerEntries(
 		ctx: ExtensionContext,
 		projectDir: string,
 		sessionId: string,
 		inputs: LedgerEntryInput[],
 	): { entries: LedgerEntry[]; written: number; archived: number; target: string } {
-		if (tinyBridge) {
+		if (memStore) {
 			const normalized = validateAndNormalizeLedgerEntries(ctx.cwd, inputs);
 			let archived = 0;
 			let savedCount = 0;
+			const keptEntries: LedgerEntry[] = [];
+			const blockedRules: string[] = [];
 			for (const entry of normalized) {
-				const fact = ledgerEntryToFact(entry, { project: tinyBridge.slug.name, session: sessionId });
-				const r = saveTinyMemory(fact, tinyBridge.slug.slug, { archiveSuperseded: true });
+				const fact = ledgerEntryToFact(entry, { project: memStore.slug.name, session: sessionId });
+				const r = saveMemory(fact, memStore.slug.slug, { archiveSuperseded: true });
+				if (r.outcome === "blocked_secret") {
+					blockedRules.push(...(r.secretRules ?? ["secret"]));
+					emitMemoryUi(ctx, {
+						kind: "skip",
+						label: "⚠ blocked",
+						summary: `secret scanner blocked ${entry.kind} (${(r.secretRules ?? []).join(", ")})`,
+						badge: "SECRET",
+					});
+					continue;
+				}
+				keptEntries.push(entry);
 				if (r.outcome === "saved") savedCount++;
 				archived += r.archived.length;
 				const head = entry.kind === "DECISION" ? entry.choice : entry.kind === "DEAD_END" ? entry.tried : entry.quote;
 				emitMemoryUi(ctx, {
 					kind: r.outcome === "saved" ? "save" : "dup",
-					label: r.outcome === "saved" ? "+1 saved" : "dup",
-					summary: `${entry.kind} ${entry.id} → TM · "${singleLine(head ?? "", 72)}"`,
+					label: r.outcome === "saved" ? "↑ saved" : "= dup",
+					summary: `${entry.kind} · "${singleLine(head ?? "", 72)}"`,
 					details: {
 						kind: entry.kind,
 						id: r.id,
-						slug: tinyBridge.slug.slug,
+						slug: memStore.slug.slug,
 						...(entry.why ? { why: entry.why } : {}),
 						...(entry.failedBecause ? { failed: entry.failedBecause } : {}),
 						...(entry.files?.length ? { files: entry.files.join(", ") } : {}),
@@ -760,15 +818,18 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					},
 				});
 			}
-			refreshTinyBridgeIfChanged(true);
+			if (keptEntries.length === 0 && blockedRules.length > 0) {
+				throw new Error(`SECRET_DETECTED: refused to persist secret material (${Array.from(new Set(blockedRules)).join(", ")})`);
+			}
+			refreshMemStoreIfChanged(true);
 			refreshLedgerFooterCache(ctx.cwd, projectDir);
 			if (savedCount > 0 || archived > 0) memorySyncStateCache = "dirty";
-			triggerBackgroundTinyMemorySync("push");
+			triggerBackgroundMemorySync("push");
 			return {
-				entries: normalized,
-				written: Math.max(savedCount, normalized.length),
+				entries: keptEntries,
+				written: Math.max(savedCount, keptEntries.length),
 				archived,
-				target: `tinymemory:${tinyBridge.slug.slug}`,
+				target: `memory:${memStore.slug.slug}`,
 			};
 		}
 		const res = appendLedgerEntries(ctx.cwd, projectDir, inputs);
@@ -823,14 +884,14 @@ let lastAutoFrameTurn: number | undefined = undefined;
 	}
 
 	function refreshLedgerFooterCache(cwd: string, projectDir: string): { total: number; stale: number } {
-		if (tinyBridge) {
-			refreshTinyBridgeIfChanged();
+		if (memStore) {
+			refreshMemStoreIfChanged();
 			let total = 0;
 			let stale = 0;
-			for (const mem of tinyBridge.mems) {
+			for (const mem of memStore.mems) {
 				if (mem.type === "session" && mem.tags.includes("handoff")) continue;
 				total += 1;
-				if (verifyTinyMemory(mem, cwd) === "STALE") stale += 1;
+				if (verifyMemory(mem, cwd) === "STALE") stale += 1;
 			}
 			const teamPath = resolveTeamLedgerPath(cwd);
 			if (teamPath && existsSync(teamPath)) {
@@ -1598,8 +1659,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						: "";
 				let responseText = `Staged compaction ${rangeDesc}: ${staged.entriesBefore}->${staged.entriesAfter} entries${deltaPct}; applies next turn.`;
 				// v5.4: strict-anchor harvest — fold summaries may carry deterministic
-				// "- LEDGER DECISION/DEAD_END/MUST: ..." lines; persist them (LEDGER.md +
-				// tinymemory). Anything else is a no-op — never best-effort prose extraction.
+				// "- LEDGER DECISION/DEAD_END/MUST: ..." lines; persist them to the native
+				// memory store. Anything else is a no-op — never best-effort prose extraction.
 				const harvested = enrichedInputs.flatMap((inp) => strictAnchorHarvest(inp.summary ?? ""));
 				if (harvested.length > 0) {
 					const { projectDir: pd, sessionId } = ensureRecordStore(ctx);
@@ -1626,8 +1687,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						m.queueNote(`[m] ledger anchor harvest skipped ${rejectedMsgs.length} invalid entry: ${rejectedMsgs[0]}`);
 						emitMemoryUi(ctx, {
 							kind: "skip",
-							label: `⚠ skipped ${rejectedMsgs.length} anchor${rejectedMsgs.length === 1 ? "" : "s"}`,
-							summary: rejectedMsgs[0] ?? "invalid ledger anchor",
+							label: "⚠ skipped",
+							summary: `${rejectedMsgs.length} anchor${rejectedMsgs.length === 1 ? "" : "s"} · ${rejectedMsgs[0] ?? "invalid"}`,
 							details: { errors: rejectedMsgs.join(" | ") },
 						});
 					}
@@ -1719,22 +1780,71 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			const targetSessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
 			const limit = Math.max(1, Math.min(15, Math.floor(params.limit ?? 5)));
 
-			// 1) Repo-verified Project Ledger read (unified tinymemory store + optional team .pi/sawtooth-ledger.md)
+			// 0) L2 full memory detail drill-down (read_ref({id:"mem:<id>"}))
+			if (/^mem:/i.test(rawId) && !targetSessionId) {
+				refreshMemStoreIfChanged();
+				const allMems = memStore ? loadProjectAndGlobalMemories(memStore.slug.slug, undefined, true) : [];
+				const found = findMemoryById(allMems, rawId);
+				if (found.ambiguous) {
+					return {
+						content: [{ type: "text", text: `Ambiguous memory id "${rawId}": ${found.ambiguous.join(", ")}` }],
+						details: { found: false, ambiguous: found.ambiguous },
+						isError: true,
+					};
+				}
+				if (!found.mem) {
+					return {
+						content: [{ type: "text", text: `Memory "${rawId}" not found.` }],
+						details: { found: false },
+						isError: true,
+					};
+				}
+				recordMemoryUsage([found.mem.id]);
+				const detail = formatMemoryDetail(found.mem, ctx.cwd);
+				const status = verifyMemory(found.mem, ctx.cwd);
+				emitMemoryUi(ctx, {
+					kind: "recall",
+					label: "↓ mem",
+					summary: `${found.mem.id} · ${singleLine(found.mem.title, 70)}`,
+					badge: status,
+					details: { id: found.mem.id, type: found.mem.type, ...(found.mem.supersedes ? { supersedes: found.mem.supersedes } : {}) },
+				});
+				return {
+					content: [{ type: "text", text: detail }],
+					details: { found: true, id: found.mem.id, status, archived: Boolean(found.mem.archived) },
+				};
+			}
+
+			// 1) Repo-verified Project Ledger read (native memory store + optional team .pi/sawtooth-ledger.md)
 			if (rawId === "ledger" && !targetSessionId) {
 				const { projectDir } = ensureRecordStore(ctx);
-				const sourceLabel = tinyBridge ? `tinymemory:${tinyBridge.slug.slug}` : resolveLedgerPath(ctx.cwd, projectDir);
+				const sourceLabel = memStore ? `memory:${memStore.slug.slug}` : resolveLedgerPath(ctx.cwd, projectDir);
 				const entries = loadMergedLedgerEntries(ctx.cwd, projectDir);
 				if (entries.length === 0) {
 					refreshLedgerFooterCache(ctx.cwd, projectDir);
+					emitMemoryUi(ctx, {
+						kind: "recall",
+						label: "↓ ledger",
+						summary: formatLedgerSummary(0, 0),
+						details: { source: sourceLabel },
+					});
 					return {
 						content: [{ type: "text", text: `[Project Ledger | 0 entries | ${sourceLabel}]` }],
 						details: { found: true, entries: 0, path: sourceLabel },
 					};
 				}
 				let staleCount = 0;
+				const staleDetails: Record<string, string> = {};
 				const blocks = entries.map((e) => {
 					const v = verifyLedgerEntry(e, ctx.cwd);
-					if (v.status === "STALE") staleCount += 1;
+					if (v.status === "STALE") {
+						staleCount += 1;
+						if (staleCount <= 4) {
+							const title = singleLine(e.choice ?? e.tried ?? e.quote ?? e.id, 60);
+							const why = v.reason ? ` (${v.reason})` : "";
+							staleDetails[`stale ${staleCount}`] = `${e.id}: ${title}${why}`;
+						}
+					}
 					return entryToBlock(e).replace(
 						/^### \[([A-Z_]+)\]/,
 						`### [$1] [${v.status}]`,
@@ -1748,10 +1858,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const body = allLines.slice(s - 1, e).join("\n");
 				emitMemoryUi(ctx, {
 					kind: "recall",
-					label: "recall",
-					summary: `ledger · ${entries.length} entries (${entries.length - staleCount} current, ${staleCount} stale)`,
+					label: "↓ ledger",
+					summary: formatLedgerSummary(entries.length, staleCount),
 					badge: staleCount > 0 ? "STALE" : "VERIFIED-CURRENT",
-					details: { source: sourceLabel, lines: `${s}-${e}/${total}` },
+					details: { source: sourceLabel, ...staleDetails, lines: `${s}-${e}/${total}` },
 				});
 				return {
 					content: [
@@ -1764,14 +1874,19 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				};
 			}
 
-			// 2) Explicit /handoff baton read (from in-memory tinymemory session record, 0 extra disk reads)
+			// 2) Explicit /handoff baton read (from in-memory native session record, 0 extra disk reads)
 			if (rawId === "handoff" && !targetSessionId) {
 				const { projectDir } = ensureRecordStore(ctx);
-				refreshTinyBridgeIfChanged();
-				let handoff = tinyBridge ? readTinyHandoff(tinyBridge.mems, ctx.cwd) : readHandoffPacket(projectDir, ctx.cwd);
-				if (!handoff.found && tinyBridge) handoff = readHandoffPacket(projectDir, ctx.cwd);
+				refreshMemStoreIfChanged();
+				let handoff = memStore ? readHandoffMemory(memStore.mems, ctx.cwd) : readHandoffPacket(projectDir, ctx.cwd);
+				if (!handoff.found && memStore) handoff = readHandoffPacket(projectDir, ctx.cwd);
 				handoffPending = false;
 				if (!handoff.found) {
+					emitMemoryUi(ctx, {
+						kind: "recall",
+						label: "↓ handoff",
+						summary: "none",
+					});
 					return {
 						content: [{ type: "text", text: "[HANDOFF | none]" }],
 						details: { found: false },
@@ -1785,8 +1900,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 							: "";
 				emitMemoryUi(ctx, {
 					kind: "recall",
-					label: "recall",
-					summary: `handoff (${(handoff.previousSessionId ?? "unknown").slice(0, 8)})`,
+					label: "↓ handoff",
+					summary: `from ${(handoff.previousSessionId ?? "unknown").slice(0, 8)}`,
 					badge: handoff.repoFreshness === "CURRENT" || handoff.repoFreshness === "MOVED" ? handoff.repoFreshness : undefined,
 					details: {
 						previous: handoff.previousSessionId ?? "unknown",
@@ -1814,12 +1929,12 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				let sessionHitCount = 0;
 
 				const seenLedgerKeys = new Set<string>();
-				let tmHitCount = 0;
+				let memHitCount = 0;
 				if (scope === "all" || scope === "ledger") {
 					const teamPath = resolveTeamLedgerPath(ctx.cwd);
 					const localLedgerEntries = teamPath && existsSync(teamPath)
 						? parseLedger(readFileSync(teamPath, "utf8"))
-						: !tinyBridge
+						: !memStore
 							? (() => {
 									const lp = resolveLedgerPath(ctx.cwd, projectDir);
 									return existsSync(lp) ? parseLedger(readFileSync(lp, "utf8")) : [];
@@ -1837,11 +1952,11 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						);
 					}
 				}
-				if (tinyBridge && (scope === "all" || scope === "ledger")) {
-					refreshTinyBridgeIfChanged();
-					const tmHits = searchTinyMemories(tinyBridge.mems, ctx.cwd, rawQuery, limit * 2);
-					for (const h of tmHits) {
-						const cKey = canonicalTinyMemoryKey(h.mem);
+				if (memStore && (scope === "all" || scope === "ledger")) {
+					refreshMemStoreIfChanged();
+					const memHits = searchMemories(memStore.mems, ctx.cwd, rawQuery, limit * 2, { trackUsage: true });
+					for (const h of memHits) {
+						const cKey = canonicalMemoryKey(h.mem);
 						if (cKey && seenLedgerKeys.has(cKey)) continue;
 						const asLedger = factToLedgerEntry(h.mem);
 						if (asLedger) {
@@ -1856,11 +1971,11 @@ let lastAutoFrameTurn: number | undefined = undefined;
 							);
 							continue;
 						}
-						if (tmHitCount >= limit) continue;
-						tmHitCount++;
+						if (memHitCount >= limit) continue;
+						memHitCount++;
 						const bodyLines = sanitizeMemorySnippet(h.mem.body, 4);
 						sections.push(
-							`[TM:${sanitizeMemoryLine(h.mem.id, 40)} | ${h.mem.type} | ${h.status} | score=${h.score.toFixed(2)}] ${sanitizeMemoryLine(h.mem.title, 120)}\n${bodyLines}`,
+							`[MEM:${sanitizeMemoryLine(h.mem.id, 40)} | ${h.mem.type} | ${h.status} | score=${h.score.toFixed(2)}] ${sanitizeMemoryLine(h.mem.title, 120)}\n${bodyLines}`,
 						);
 					}
 				}
@@ -1882,7 +1997,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					}
 				}
 
-				const header = `[Project Continuity Search | query=${JSON.stringify(rawQuery)} | scope=${scope} | ledger=${ledgerHitCount} | tm=${tmHitCount} | sessions=${sessionHitCount}]`;
+				const header = `[Project Continuity Search | query=${JSON.stringify(rawQuery)} | scope=${scope} | ledger=${ledgerHitCount} | mem=${memHitCount} | sessions=${sessionHitCount}]`;
 				const body =
 					sections.length > 0
 						? sections.join("\n\n")
@@ -1893,17 +2008,21 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					scope,
 					ledgerHitCount,
 					sessionHitCount,
-					tmHitCount,
+					memHitCount,
 				});
 				emitMemoryUi(ctx, {
 					kind: "recall",
-					label: "recall",
-					summary: `"${singleLine(rawQuery, 48)}" → ledger=${ledgerHitCount} tm=${tmHitCount} shards=${sessionHitCount}`,
+					label: "↓ search",
+					summary: formatSearchSummary(rawQuery, {
+						ledger: ledgerHitCount,
+						mem: memHitCount,
+						sessions: sessionHitCount,
+					}),
 					details: { query: rawQuery, scope },
 				});
 				return {
 					content: [{ type: "text", text: `${header}\n${body}` }],
-					details: { found: true, query: rawQuery, scope, ledgerHitCount, tmHitCount, sessionHitCount },
+					details: { found: true, query: rawQuery, scope, ledgerHitCount, memHitCount, sessionHitCount },
 				};
 			}
 
@@ -1916,6 +2035,15 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					startLine: params.startLine,
 					endLine: params.endLine,
 					agentDir: getAgentDir(),
+				});
+				emitMemoryUi(ctx, {
+					kind: prior.found ? "recall" : "skip",
+					label: "↓ session",
+					summary: `${targetSessionId.slice(0, 8)}${rawId ? ` #${rawId}` : ""}${prior.found ? "" : " (not found)"}`,
+					details: {
+						session: targetSessionId,
+						...(params.startLine ? { lines: `${params.startLine}-${params.endLine ?? ""}` } : {}),
+					},
 				});
 				return {
 					content: [{ type: "text", text: prior.text }],
@@ -1942,6 +2070,16 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				pinned: res.pinned,
 				faultRecorded: res.faultRecorded,
 				artifactKey: res.artifactKey ?? null,
+			});
+			const rangePart = params.startLine ? ` L${params.startLine}-${params.endLine ?? ""}` : "";
+			emitMemoryUi(ctx, {
+				kind: res.found ? "recall" : "skip",
+				label: "↓ page",
+				summary: `${rawId === "manifest" ? "manifest" : "#" + res.refId}${rangePart}${res.found ? "" : " (not found)"}`,
+				details: {
+					...(res.pinned ? { pinned: "yes" } : {}),
+					...(res.artifactKey ? { artifact: res.artifactKey } : {}),
+				},
 			});
 			return {
 				content: [{ type: "text", text: res.text }, ...(res.imageBlock ? [res.imageBlock] : [])],
@@ -2089,30 +2227,30 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		if ((event as { parentToolCallId?: string }).parentToolCallId) return;
 
 		const m = ensureManager(ctx);
-		// v5.4: 0-turn memory fault-in — verified tinymemory notes whose prov anchors
+		// v6.0: 0-turn native memory fault-in — verified memory notes whose prov anchors
 		// match the file being read/edited surface once per session as a tail note
 		// (0 extra turns, prefix-cache-safe, capped at 4 notes/session).
-		if (tinyBridge && tinyBridge.notesSent < 4) {
+		if (memStore && memStore.notesSent < 4) {
 			const paths = extractTouchedPathsFromToolCall(event.toolName, event.input);
 			if (paths.length > 0) {
-				refreshTinyBridgeIfChanged();
-				if (tinyBridge.mems.length > 0) {
-					const budgetLeft = Math.min(2, 4 - tinyBridge.notesSent);
-					const notes = tinyMemoryFaultIn(tinyBridge.mems, ctx.cwd, paths, tinyBridge.shownIds, budgetLeft);
+				refreshMemStoreIfChanged();
+				if (memStore.mems.length > 0) {
+					const budgetLeft = Math.min(2, 4 - memStore.notesSent);
+					const notes = memoryFaultIn(memStore.mems, ctx.cwd, paths, memStore.shownIds, budgetLeft, { trackUsage: true });
 					if (notes.length > 0) {
-						tinyBridge.notesSent += notes.length;
+						memStore.notesSent += notes.length;
 						m.queueNote(notes.join("\n"));
 						const firstNote = notes[0] ?? "";
-						const badge = firstNote.startsWith("[tm ~sym]")
+						const badge = firstNote.startsWith("[mem ~sym]")
 							? "MODIFIED-SYMBOL-PRESENT"
-							: firstNote.startsWith("[tm unverified]")
+							: firstNote.startsWith("[mem unverified]")
 								? "UNVERIFIED"
 								: "VERIFIED-CURRENT";
-						const displayNote = firstNote.replace(/^\[tm(?:\s+(?:~sym|unverified))?\]\s*/, "");
+						const displayNote = firstNote.replace(/^\[mem(?:\s+(?:~sym|unverified))?\]\s*/, "");
 						emitMemoryUi(ctx, {
 							kind: "fault_in",
-							label: "fault-in",
-							summary: `${notes.length} note${notes.length === 1 ? "" : "s"} · ${paths.slice(0, 2).join(", ")}`,
+							label: "⚡ hint",
+							summary: `${paths.slice(0, 2).join(", ")} (${notes.length} ${notes.length === 1 ? "note" : "notes"})`,
 							badge,
 							details: {
 								paths: paths.join(", "),
@@ -2123,14 +2261,15 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					} else {
 						emitMemoryUi(ctx, {
 							kind: "fault_in",
-							label: "fault-in",
-							summary: `0 hits · ${paths.slice(0, 2).join(", ")}`,
+							label: "⚡ hint",
+							summary: `${paths.slice(0, 2).join(", ")} (0 hits)`,
 							verboseOnly: true,
 						});
 					}
 				}
 			}
 		}
+		pollMemorySyncStampUi(ctx);
 		const ratio = getContextFillRatio(m.meta);
 		const activeForGate = m.getActiveEntries(ctx.model);
 		const bud = computeEffectiveBudget(m.meta, activeForGate, ctx.model);
@@ -2295,44 +2434,43 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		lastAutoFrameTurn = undefined;
 		transcriptPathChecked = null;
 		transcriptPathExists = false;
-		// v5.5 unified tinymemory store: resolve workspace once (single git spawn + persisted root cache),
+		// v6.0 native memory store: zero external binaries, single git spawn + persisted root cache,
 		// auto-migrate any legacy LEDGER.md / HANDOFF.md once, and load memories in-process.
-		tinyBridge = null;
-		const tmHome = tinyMemoryHome();
+		memStore = null;
+		const memHome = memoryStoreHome();
 		lastSeenSyncStampMtimeMs = -1;
 		lastSeenSyncStampTs = -1;
-		if (!isTinyMemoryAvailable(tmHome)) {
+		if (!isMemoryStoreEnabled()) {
+			stopSyncStampWatcher();
 			memorySyncStateCache = "off";
 			memorySyncCountCache = 0;
-			const notice = `[m] tinymemory not found (checked ${tmHome} and PATH) — memory bridge disabled (install via 'mise use -g github:arkrtm/tinymemory', GitHub Releases, or 'cargo install --git https://github.com/arkrtm/tinymemory')`;
-			m.queueNote(notice);
 			emitMemoryUi(ctx, {
 				kind: "disabled",
-				label: "disabled",
-				summary: `tinymemory not found (checked ${tmHome}, PATH)`,
+				label: "○ off",
+				summary: "memory store disabled via PI_SAWTOOTH_MEMORY_DISABLE=1",
 			});
 		} else {
-			const slug = resolveTinySlug(ctx.cwd, tmHome);
+			const slug = resolveProjectSlug(ctx.cwd, memHome);
 			if (slug) {
-				const mig = migrateLegacyProjectContinuity(projectDir, slug, ctx.cwd, tmHome);
-				tinyBridge = {
+				const mig = migrateLegacyProjectContinuity(ctx.cwd, projectDir, memHome);
+				memStore = {
 					slug,
-					mems: loadProjectAndGlobal(slug.slug, tmHome),
-					stamp: computeTinyStoreStamp(slug.slug, tmHome),
+					mems: loadProjectAndGlobalMemories(slug.slug, memHome),
+					stamp: computeMemoryStoreStamp(slug.slug, memHome),
 					shownIds: new Set(),
 					notesSent: 0,
 				};
-				const stamp = readTinySyncStamp(tmHome);
+				const stamp = readMemorySyncStamp(memHome);
 				memorySyncStateCache = stamp ? (stamp.ok ? "ok" : "error") : undefined;
 				memorySyncCountCache = 0;
-				pollTinySyncStampUi(ctx, tmHome, false);
+				pollMemorySyncStampUi(ctx, memHome, false);
 				const syncLabel = memorySyncStateCache === "error" ? "sync error" : memorySyncStateCache === "ok" ? "sync ok" : "local";
 				emitMemoryUi(ctx, {
 					kind: memorySyncStateCache === "error" ? "sync_error" : "startup",
-					label: memorySyncStateCache === "error" ? "✗ sync error" : "ready",
-					summary: `${slug.slug} · ${tinyBridge.mems.length} mems · ${syncLabel}`,
+					label: memorySyncStateCache === "error" ? "✗ sync" : "● ready",
+					summary: `${slug.slug} · ${memStore.mems.length} ${memStore.mems.length === 1 ? "memory" : "memories"} · ${syncLabel}`,
 					details: {
-						home: tmHome,
+						home: memHome,
 						identity: slug.how,
 						...(stamp?.error ? { stderr: stamp.error } : {}),
 						...(mig.ledgerMigrated > 0 || mig.handoffMigrated
@@ -2340,15 +2478,16 @@ let lastAutoFrameTurn: number | undefined = undefined;
 							: {}),
 					},
 				});
+				startSyncStampWatcher(ctx, memHome);
 				if (mig.ledgerMigrated > 0 || mig.handoffMigrated) {
-					triggerBackgroundTinyMemorySync("push", tmHome);
+					triggerBackgroundMemorySync("push", memHome);
 				} else {
-					triggerBackgroundTinyMemorySync("pull", tmHome);
+					triggerBackgroundMemorySync("pull", memHome);
 				}
 			}
 		}
 		refreshLedgerFooterCache(ctx.cwd, projectDir);
-		const handoff = tinyBridge ? readTinyHandoff(tinyBridge.mems, ctx.cwd) : readHandoffPacket(projectDir, ctx.cwd);
+		const handoff = memStore ? readHandoffMemory(memStore.mems, ctx.cwd) : readHandoffPacket(projectDir, ctx.cwd);
 		if (
 			handoff.found &&
 			(handoff.ageMs ?? Number.POSITIVE_INFINITY) < 24 * 3600 * 1000 &&
@@ -2384,13 +2523,14 @@ let lastAutoFrameTurn: number | undefined = undefined;
 	pi.on("agent_end", (_event, ctx) => {
 		pagingEngine?.flushCheckpointIfDirty();
 		recordStore?.flushIfDirty();
-		pollTinySyncStampUi(ctx);
+		pollMemorySyncStampUi(ctx);
 		if (manager) {
 			try { attemptAutoFrameFold(ctx, manager); } catch { /* automation must never break a turn */ }
 		}
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
+		stopSyncStampWatcher();
 		if (ctx.hasUI && typeof ctx.ui.setFooter === "function") ctx.ui.setFooter(undefined);
 		if (manager && !isNativeBridge(manager)) manager.saveState();
 		if (pagingEngine) pagingEngine.saveCheckpoint();
@@ -2398,10 +2538,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		if (manager && manager.meta.turn >= 2) {
 			try { compileHandoffBaton(ctx, manager); } catch { /* shutdown must never throw */ }
 		}
-		if (tinyBridge) {
-			try { triggerBackgroundTinyMemorySync("push"); } catch { /* shutdown must never throw */ }
+		if (memStore) {
+			try { triggerBackgroundMemorySync("push"); } catch { /* shutdown must never throw */ }
 		}
-		tinyBridge = null;
+		memStore = null;
 		manager = null;
 		pagingEngine = null;
 		pagingSessionDir = null;
@@ -2857,23 +2997,23 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			deadEnds,
 			nextStep,
 		};
-		if (tinyBridge) {
-			const saved = saveTinyHandoff(tinyBridge.slug.slug, tinyBridge.slug.name, packetInput, ctx.cwd);
-			refreshTinyBridgeIfChanged(true);
+		if (memStore) {
+			const saved = saveHandoffMemory(memStore.slug.slug, memStore.slug.name, packetInput, ctx.cwd);
+			refreshMemStoreIfChanged(true);
 			memorySyncStateCache = "dirty";
-			triggerBackgroundTinyMemorySync("push");
+			triggerBackgroundMemorySync("push");
 			emitMemoryUi(ctx, {
 				kind: "handoff",
-				label: saved.outcome === "saved" ? "handoff" : "dup",
-				summary: `session baton ${saved.id} → TM`,
-				details: { path: saved.path, ...(saved.archived.length > 0 ? { archived: saved.archived.join(", ") } : {}) },
+				label: saved.outcome === "saved" ? "↑ handoff" : "= dup",
+				summary: "saved session baton",
+				details: { ...(saved.path ? { path: saved.path } : {}), ...(saved.archived.length > 0 ? { archived: saved.archived.join(", ") } : {}) },
 			});
-			return saved.path;
+			return saved.path ?? `memory:${memStore.slug.slug}/${saved.id}`;
 		}
 		return writeHandoffPacket(projectDir, packetInput);
 	}
 	pi.registerCommand("handoff", {
-		description: "Compile <=40-line repo-verified handoff baton into tinymemory (also written automatically on shutdown)",
+		description: "Compile <=40-line repo-verified handoff baton into memory store (also written automatically on shutdown)",
 		handler: async (args, ctx) => {
 			const m = ensureManager(ctx);
 			const handoffPath = compileHandoffBaton(ctx, m, args.trim() || undefined);
@@ -2885,7 +3025,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		description: "Inspect or search repo-verified project facts (status|search <query>)",
 		handler: async (args, ctx) => {
 			const { projectDir } = ensureRecordStore(ctx);
-			const sourceLabel = tinyBridge ? `tinymemory:${tinyBridge.slug.slug}` : resolveLedgerPath(ctx.cwd, projectDir);
+			const sourceLabel = memStore ? `memory:${memStore.slug.slug}` : resolveLedgerPath(ctx.cwd, projectDir);
 			const trimmed = args.trim();
 			const merged = loadMergedLedgerEntries(ctx.cwd, projectDir);
 			if (trimmed.toLowerCase().startsWith("search ")) {
@@ -2912,7 +3052,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		},
 	});
 	pi.registerCommand("memory", {
-		description: "Unified tinymemory continuity (/memory status | list | handoff [next] | migrate [sessionId] | init [remote] | sync | ui off|events|all)",
+		description:
+			"Native memory store (/memory status|doctor | list [--stale|--global|--archive] | show <id> | save [--global] [--file p#sym] [--tags a,b] <text> | archive|restore <id> | prune [--apply] | handoff [next] | migrate [sid] | init [remote] | sync | ui off|events|all)",
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
 			const notify = (msg: string, level: "info" | "warning" = "info"): void => {
@@ -2930,33 +3071,33 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			}
 			if (/^init(?:\s|$)/i.test(trimmed)) {
 				const remoteUrl = trimmed.slice(4).trim() || undefined;
-				const res = initTinyMemoryGitSync(remoteUrl);
-				refreshTinyBridgeIfChanged(true);
+				const res = initMemoryGitSync(remoteUrl);
+				refreshMemStoreIfChanged(true);
 				memorySyncStateCache = res.ok ? "ok" : "error";
 				memorySyncCountCache = 0;
-				pollTinySyncStampUi(ctx, tinyMemoryHome(), false);
+				pollMemorySyncStampUi(ctx, memoryStoreHome(), false);
 				emitMemoryUi(ctx, {
 					kind: res.ok ? "sync" : "sync_error",
-					label: res.ok ? "sync" : "✗ sync failed",
+					label: res.ok ? "↻ init" : "✗ sync",
 					summary: res.message,
 					...(res.remote ? { details: { remote: res.remote } } : {}),
 				});
-				notify(`tinymemory git init: ${res.message}`, res.ok ? "info" : "warning");
+				notify(`memory git init: ${res.message}`, res.ok ? "info" : "warning");
 				return;
 			}
 			if (/^sync(?:\s|$)/i.test(trimmed)) {
-				const res = syncTinyMemoryNow();
-				refreshTinyBridgeIfChanged(true);
+				const res = syncMemoryNow();
+				refreshMemStoreIfChanged(true);
 				memorySyncStateCache = res.ok ? "ok" : "error";
 				memorySyncCountCache = 0;
-				pollTinySyncStampUi(ctx, tinyMemoryHome(), false);
+				pollMemorySyncStampUi(ctx, memoryStoreHome(), false);
 				emitMemoryUi(ctx, {
 					kind: res.ok ? "sync" : "sync_error",
-					label: res.ok ? "sync" : "✗ sync failed",
+					label: res.ok ? "↻ sync" : "✗ sync",
 					summary: res.message,
 					...(res.remote ? { details: { remote: res.remote } } : {}),
 				});
-				notify(`tinymemory sync: ${res.message}`, res.ok ? "info" : "warning");
+				notify(`memory sync: ${res.message}`, res.ok ? "info" : "warning");
 				return;
 			}
 			if (/^handoff(?:\s|$)/i.test(trimmed)) {
@@ -2966,58 +3107,192 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`);
 				return;
 			}
+			if (/^save(?:\s|$)/i.test(trimmed)) {
+				const rest = trimmed.slice(4).trim();
+				const tokens = rest.split(/\s+/);
+				let isGlobal = false;
+				const files: string[] = [];
+				const tags: string[] = [];
+				const textParts: string[] = [];
+				for (let i = 0; i < tokens.length; i++) {
+					const tok = tokens[i]!;
+					if (tok === "--global" || tok === "-g") isGlobal = true;
+					else if ((tok === "--file" || tok === "-f") && i + 1 < tokens.length) files.push(tokens[++i]!);
+					else if ((tok === "--tags" || tok === "-t") && i + 1 < tokens.length) tags.push(...tokens[++i]!.split(","));
+					else textParts.push(tok);
+				}
+				const text = textParts.join(" ").trim();
+				if (!text) {
+					notify("Usage: /memory save [--global] [--file path#sym] [--tags a,b] <text>", "warning");
+					return;
+				}
+				const res = saveHumanMemory({
+					text,
+					files,
+					tags,
+					global: isGlobal,
+					cwd: ctx.cwd,
+					session: ctx.sessionManager.getSessionId() || undefined,
+				});
+				if (res.outcome === "blocked_secret") {
+					notify(`Blocked save — secret scanner matched: ${(res.secretRules ?? []).join(", ")}`, "warning");
+					return;
+				}
+				if (res.outcome === "error") {
+					notify(`Failed to save memory: ${res.error ?? "unknown error"}`, "warning");
+					return;
+				}
+				refreshMemStoreIfChanged(true);
+				const { projectDir } = ensureRecordStore(ctx);
+				refreshLedgerFooterCache(ctx.cwd, projectDir);
+				if (res.outcome === "saved") {
+					memorySyncStateCache = "dirty";
+					triggerBackgroundMemorySync("push");
+				}
+				emitMemoryUi(ctx, {
+					kind: res.outcome === "saved" ? "save" : "dup",
+					label: res.outcome === "saved" ? "↑ saved" : "= dup",
+					summary: `${isGlobal ? "GLOBAL" : "NOTE"} · "${singleLine(text, 72)}"`,
+					details: { id: res.id, slug: res.slug, ...(files.length ? { files: files.join(", ") } : {}) },
+				});
+				notify(`Memory ${res.outcome}: ${res.id} (${res.slug})`);
+				return;
+			}
+			if (/^show(?:\s|$)/i.test(trimmed)) {
+				const needle = trimmed.slice(4).trim();
+				if (!needle) {
+					notify("Usage: /memory show <id-or-prefix>", "warning");
+					return;
+				}
+				const allMems = memStore ? loadProjectAndGlobalMemories(memStore.slug.slug, undefined, true) : [];
+				const found = findMemoryById(allMems, needle);
+				if (found.ambiguous) {
+					notify(`Ambiguous ID "${needle}": ${found.ambiguous.join(", ")}`, "warning");
+					return;
+				}
+				if (!found.mem) {
+					notify(`Memory "${needle}" not found.`, "warning");
+					return;
+				}
+				notify(formatMemoryDetail(found.mem, ctx.cwd));
+				return;
+			}
+			if (/^archive(?:\s|$)/i.test(trimmed)) {
+				const needle = trimmed.slice(7).trim();
+				if (!needle || !memStore) {
+					notify("Usage: /memory archive <id-or-prefix>", "warning");
+					return;
+				}
+				const res = archiveMemoryById(needle, memStore.slug.slug);
+				refreshMemStoreIfChanged(true);
+				const { projectDir } = ensureRecordStore(ctx);
+				refreshLedgerFooterCache(ctx.cwd, projectDir);
+				if (res.ok) {
+					memorySyncStateCache = "dirty";
+					triggerBackgroundMemorySync("push");
+				}
+				notify(res.message, res.ok ? "info" : "warning");
+				return;
+			}
+			if (/^restore(?:\s|$)/i.test(trimmed)) {
+				const needle = trimmed.slice(7).trim();
+				if (!needle || !memStore) {
+					notify("Usage: /memory restore <id-or-prefix>", "warning");
+					return;
+				}
+				const res = restoreMemoryById(needle, memStore.slug.slug);
+				refreshMemStoreIfChanged(true);
+				const { projectDir } = ensureRecordStore(ctx);
+				refreshLedgerFooterCache(ctx.cwd, projectDir);
+				if (res.ok) {
+					memorySyncStateCache = "dirty";
+					triggerBackgroundMemorySync("push");
+				}
+				notify(res.message, res.ok ? "info" : "warning");
+				return;
+			}
+			if (/^prune(?:\s|$)/i.test(trimmed)) {
+				if (!memStore) {
+					notify("Memory store is disabled.", "warning");
+					return;
+				}
+				const apply = /--apply\b/i.test(trimmed);
+				const rep = auditAndPruneMemories(memStore.slug.slug, ctx.cwd, { apply });
+				if (apply && rep.archivedIds.length > 0) {
+					refreshMemStoreIfChanged(true);
+					const { projectDir } = ensureRecordStore(ctx);
+					refreshLedgerFooterCache(ctx.cwd, projectDir);
+					memorySyncStateCache = "dirty";
+					triggerBackgroundMemorySync("push");
+				}
+				const summary = `Prune (${apply ? "APPLIED" : "dry-run"}) | scanned=${rep.scanned} (verified=${rep.verifiedCurrent}, sym=${rep.modifiedSymbolPresent}, unverified=${rep.unverified}) | candidates=${rep.candidates.length} (stale=${rep.staleFacts}, dup=${rep.supersededDuplicates}, aging=${rep.agingSessions})${apply ? ` | archived=${rep.archivedIds.length}` : " — pass --apply to archive (reversible)"}`;
+				const candLines = rep.candidates.slice(0, 8).map((c) => `  - [${c.reason}] ${c.id}: ${sanitizeMemoryLine(c.title, 72)}`);
+				notify([summary, ...candLines].join("\n"));
+				return;
+			}
 			if (/^migrate(?:\s|$)/i.test(trimmed)) {
 				const targetSid = trimmed.slice(7).trim() || ctx.sessionManager.getSessionId() || "";
 				if (!targetSid) {
 					notify("Usage: /memory migrate <sessionId>", "warning");
 					return;
 				}
-				const res = migrateSessionToTinyMemory({
+				const res = migrateSessionToMemory({
 					sessionId: targetSid,
 					agentDir: getAgentDir(),
 					cwd: targetSid === ctx.sessionManager.getSessionId() ? ctx.cwd : undefined,
 				});
-				refreshTinyBridgeIfChanged(true);
+				refreshMemStoreIfChanged(true);
 				const { projectDir } = ensureRecordStore(ctx);
 				refreshLedgerFooterCache(ctx.cwd, projectDir);
 				if (res.ok && (res.handoffSaved > 0 || res.factsSaved > 0 || res.milestonesSaved > 0)) {
-					triggerBackgroundTinyMemorySync("push");
+					triggerBackgroundMemorySync("push");
 				}
 				notify(res.message, res.ok ? "info" : "warning");
 				return;
 			}
 			if (/^list(?:\s|$)/i.test(trimmed)) {
-				refreshTinyBridgeIfChanged();
-				const mems = tinyBridge?.mems ?? [];
+				refreshMemStoreIfChanged();
+				const showArchive = /--archive\b/i.test(trimmed);
+				const onlyStale = /--stale\b/i.test(trimmed);
+				const onlyGlobal = /--global\b/i.test(trimmed);
+				let mems = memStore
+					? showArchive
+						? loadProjectAndGlobalMemories(memStore.slug.slug, undefined, true).filter((m) => m.archived)
+						: memStore.mems
+					: [];
+				if (onlyGlobal) mems = mems.filter((m) => m.slugDir === "_global");
+				if (onlyStale) mems = mems.filter((m) => verifyMemory(m, ctx.cwd) === "STALE");
 				if (mems.length === 0) {
-					notify("tinymemory: 0 loaded memories for this workspace.");
+					notify("memory: 0 matching memories for this workspace.");
 					return;
 				}
 				const lines = mems.slice(0, 15).map((mem) => {
-					const v = verifyTinyMemory(mem, ctx.cwd);
-					return `[${mem.type}] [${v}] ${sanitizeMemoryLine(mem.title, 90)} (${mem.id})`;
+					const v = verifyMemory(mem, ctx.cwd);
+					const scopeTag = mem.slugDir === "_global" ? "[global] " : "";
+					const archTag = mem.archived ? "[archived] " : "";
+					return `${archTag}${scopeTag}[${mem.type}] [${v}] ${sanitizeMemoryLine(mem.title, 84)} (${mem.id})`;
 				});
 				if (mems.length > 15) lines.push(`… (+${mems.length - 15} more)`);
 				notify(lines.join("\n"));
 				return;
 			}
-			refreshTinyBridgeIfChanged();
-			const st = getTinyMemorySyncStatus();
-			const slugLabel = tinyBridge ? `${tinyBridge.slug.slug} (${tinyBridge.slug.how})` : "disabled";
+			refreshMemStoreIfChanged();
+			const st = getMemorySyncStatus();
+			const slugLabel = memStore ? `${memStore.slug.slug} (${memStore.slug.how})` : "disabled";
 			let verified = 0;
 			let symbolMod = 0;
 			let unverified = 0;
 			let stale = 0;
 			let sessions = 0;
-			for (const mem of tinyBridge?.mems ?? []) {
+			for (const mem of memStore?.mems ?? []) {
 				if (mem.type === "session") sessions++;
-				const v = verifyTinyMemory(mem, ctx.cwd);
+				const v = verifyMemory(mem, ctx.cwd);
 				if (v === "VERIFIED-CURRENT") verified++;
 				else if (v === "MODIFIED-SYMBOL-PRESENT") symbolMod++;
 				else if (v === "UNVERIFIED") unverified++;
 				else stale++;
 			}
-			if (!tinyBridge) {
+			if (!memStore) {
 				memorySyncStateCache = "off";
 				memorySyncCountCache = 0;
 			} else if (st.lastSyncOk === false) {
@@ -3040,12 +3315,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			const syncDesc = !st.gitInitialized
 				? "git-sync: off (run /memory init <git-remote-url> for multi-machine sync)"
 				: `git-sync: ${st.remote ?? "local-only"} (branch=${st.branch ?? "?"}, dirty=${st.dirtyCount}, ahead=${st.ahead}, behind=${st.behind}${errPart})`;
-			const conflict = detectStockTinyMemoryExtension(getAgentDir());
-			const conflictWarn = conflict ? ` | WARN: stock extension detected at ${conflict} (remove to avoid system-prompt injection)` : "";
 			const sessPart = sessions > 0 ? `, sessions=${sessions}` : "";
 			notify(
-				`tinymemory (${st.home}) | slug=${slugLabel} | loaded=${tinyBridge?.mems.length ?? 0} (verified=${verified}, sym=${symbolMod}, unverified=${unverified}, stale=${stale}${sessPart}) | ${syncDesc}${conflictWarn}`,
-				conflict ? "warning" : "info",
+				`memory (${st.home}) | slug=${slugLabel} | loaded=${memStore?.mems.length ?? 0} (verified=${verified}, sym=${symbolMod}, unverified=${unverified}, stale=${stale}${sessPart}) | ${syncDesc}`,
+				"info",
 			);
 		},
 	});

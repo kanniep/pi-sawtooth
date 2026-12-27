@@ -1,9 +1,9 @@
 /**
  * Unified workspace git identity & nanosecond-stat-cached MemTrace provenance core (v5.5).
  *
- * Replaces duplicate git spawns across project-record.ts, memory-bridge.ts, and project-ledger.ts:
+ * Replaces duplicate git spawns across project-record.ts, memory-store.ts, and project-ledger.ts:
  *  - Single `git rev-parse` spawn per workspace + persisted immutable `commonGitDir -> rootSha8s`
- *    cache under `<tinyHome>/state/repo-roots.json` (gitignored via `/state/`).
+ *    cache under `<memoryHome>/state/repo-roots.json` (gitignored via `/state/`).
  *  - Zero-spawn `.git/HEAD` + loose/packed ref reader for handoff derivation currency (`CURRENT` vs `MOVED`).
  *  - Shared LF-normalized POSIX-path SHA-256 provenance + `(mtimeNs, ctimeNs, size, ino)`-cached
  *    3-tier staleness verifier (`VERIFIED-CURRENT` / `MODIFIED-SYMBOL-PRESENT` / `STALE` / `UNVERIFIED`).
@@ -28,7 +28,7 @@ export interface FileProvenance {
 export interface WorkspaceIdentity {
 	cwd: string;
 	isGit: boolean;
-	/** Superproject working tree root (mirrors tinymemory project.rs). */
+	/** Superproject working tree root (worktree- & submodule-safe). */
 	toplevel?: string;
 	/** Canonical realpath of --git-common-dir (shared across linked worktrees). */
 	commonGitDir?: string;
@@ -66,9 +66,9 @@ export function runGitSync(cwd: string, args: string[], timeout = 4000): string 
 let rootCacheFileLoaded: string | null = null;
 let rootCacheMap: Record<string, string[]> = {};
 
-function loadRootCache(tinyHome?: string): Record<string, string[]> {
-	if (!tinyHome) return rootCacheMap;
-	const cachePath = join(tinyHome, "state", "repo-roots.json");
+function loadRootCache(memoryHome?: string): Record<string, string[]> {
+	if (!memoryHome) return rootCacheMap;
+	const cachePath = join(memoryHome, "state", "repo-roots.json");
 	if (rootCacheFileLoaded === cachePath) return rootCacheMap;
 	rootCacheFileLoaded = cachePath;
 	rootCacheMap = {};
@@ -89,12 +89,12 @@ function loadRootCache(tinyHome?: string): Record<string, string[]> {
 	return rootCacheMap;
 }
 
-function saveRootCache(tinyHome: string, commonGitDir: string, roots: string[]): void {
+function saveRootCache(memoryHome: string, commonGitDir: string, roots: string[]): void {
 	if (roots.length === 0) return;
-	const map = loadRootCache(tinyHome);
+	const map = loadRootCache(memoryHome);
 	map[commonGitDir] = roots;
 	try {
-		const stateDir = join(tinyHome, "state");
+		const stateDir = join(memoryHome, "state");
 		mkdirSync(stateDir, { recursive: true });
 		const cachePath = join(stateDir, "repo-roots.json");
 		const tmp = `${cachePath}.tmp.${process.pid}.${Date.now()}`;
@@ -109,9 +109,9 @@ const workspaceIdentityCache = new Map<string, WorkspaceIdentity>();
 
 /**
  * Resolve workspace git identity with at most 1 `git rev-parse` spawn (and 0 `rev-list`
- * spawns once cached under `<tinyHome>/state/repo-roots.json`).
+ * spawns once cached under `<memoryHome>/state/repo-roots.json`).
  */
-export function resolveWorkspaceIdentity(cwd: string, tinyHome?: string): WorkspaceIdentity {
+export function resolveWorkspaceIdentity(cwd: string, memoryHome?: string): WorkspaceIdentity {
 	const cached = workspaceIdentityCache.get(cwd);
 	if (cached) return cached;
 
@@ -150,14 +150,14 @@ export function resolveWorkspaceIdentity(cwd: string, tinyHome?: string): Worksp
 	}
 
 	const rootKey = superTree ? realpathOrSelf(toplevel) : commonGitDir;
-	const diskCache = loadRootCache(tinyHome);
+	const diskCache = loadRootCache(memoryHome);
 	let rootSha8s = diskCache[rootKey];
 	if (!rootSha8s || rootSha8s.length === 0) {
 		const out = runGitSync(toplevel, ["rev-list", "--max-parents=0", "--all"]);
 		rootSha8s = out
 			? [...new Set(out.split("\n").map((l) => l.trim().slice(0, 8)).filter(Boolean))].sort()
 			: [];
-		if (tinyHome && rootSha8s.length > 0) saveRootCache(tinyHome, rootKey, rootSha8s);
+		if (memoryHome && rootSha8s.length > 0) saveRootCache(memoryHome, rootKey, rootSha8s);
 	}
 
 	const res: WorkspaceIdentity = {
@@ -178,8 +178,8 @@ export function resolveWorkspaceIdentity(cwd: string, tinyHome?: string): Worksp
  * Zero-spawn HEAD branch + 7-char OID reader via `.git/HEAD` + loose/packed refs,
  * falling back to `git rev-parse` only if ref files are unreadable.
  */
-export function readGitHeadFast(cwd: string, tinyHome?: string): { head?: string; branch?: string } {
-	const id = resolveWorkspaceIdentity(cwd, tinyHome);
+export function readGitHeadFast(cwd: string, memoryHome?: string): { head?: string; branch?: string } {
+	const id = resolveWorkspaceIdentity(cwd, memoryHome);
 	if (!id.isGit || !id.gitDir || !id.commonGitDir) return {};
 	try {
 		const headTxt = readFileSync(join(id.gitDir, "HEAD"), "utf8").trim();

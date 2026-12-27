@@ -26,7 +26,7 @@ function makeFixture(stale: boolean): string {
 	const prov = `a.ts@${createHash("sha256").update(buf).digest("hex").slice(0, 12)}:${buf.length}`;
 	if (stale) writeFileSync(join(ws, "a.ts"), "export const A = 2; // mutated\n");
 	const sha8 = git(ws, "rev-list", "--max-parents=0", "--all").slice(0, 8);
-	const memDir = join(root, "tinymemory", "memories", `workspace-${sha8}`);
+	const memDir = join(root, "memory", "memories", `workspace-${sha8}`);
 	mkdirSync(memDir, { recursive: true });
 	writeFileSync(
 		join(memDir, "20261226-000000-aaaa.md"),
@@ -107,7 +107,7 @@ function createHarness(cwd: string, sessionId: string) {
 	};
 }
 
-describe("v5.4 tinymemory bridge (sim & extension end-to-end)", () => {
+describe("native memory engine (sim & extension end-to-end)", () => {
 	it("faults a verified memory in as a 0-turn tail note on file touch (0 prompt mutation)", async () => {
 		const root = makeFixture(false);
 		try {
@@ -120,8 +120,8 @@ describe("v5.4 tinymemory bridge (sim & extension end-to-end)", () => {
 				keepFiles: true,
 			});
 			const wire = readFileSync(res.sessionFile, "utf8");
-			assert.ok(wire.includes("[tm] DECISION: keep A=1"), "fault-in note must appear in the session wire");
-			assert.equal((wire.match(/\[tm\] DECISION: keep A=1/g) ?? []).length, 1, "note fires exactly once per session");
+			assert.ok(wire.includes("[mem] DECISION: keep A=1"), "fault-in note must appear in the session wire");
+			assert.equal((wire.match(/\[mem\] DECISION: keep A=1/g) ?? []).length, 1, "note fires exactly once per session");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -139,7 +139,7 @@ describe("v5.4 tinymemory bridge (sim & extension end-to-end)", () => {
 				keepFiles: true,
 			});
 			const wire = readFileSync(res.sessionFile, "utf8");
-			assert.ok(!wire.includes("[tm]"), "stale memory must never fault in");
+			assert.ok(!wire.includes("[mem]"), "stale memory must never fault in");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -148,7 +148,7 @@ describe("v5.4 tinymemory bridge (sim & extension end-to-end)", () => {
 	it("bootstraps missing store on first write, live-reloads mid-session, dedupes read_ref, fault-isolates fold harvest, and syncs across Machine A -> Machine B via /memory", async () => {
 		const root = mkdtempSync(join(tmpdir(), "tm-e2e-"));
 		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-		const prevTinyHome = process.env.TINYMEMORY_HOME;
+		const prevMemDir = process.env.PI_SAWTOOTH_MEMORY_DIR;
 		const prevDisableBg = process.env.PI_SAWTOOTH_DISABLE_BG_SYNC;
 		process.env.PI_SAWTOOTH_DISABLE_BG_SYNC = "1";
 		try {
@@ -174,7 +174,7 @@ describe("v5.4 tinymemory bridge (sim & extension end-to-end)", () => {
 			const homeA = join(root, "fresh-tm-a");
 			assert.equal(existsSync(homeA), false);
 			process.env.PI_CODING_AGENT_DIR = join(root, "agent-a");
-			process.env.TINYMEMORY_HOME = homeA;
+			process.env.PI_SAWTOOTH_MEMORY_DIR = homeA;
 
 			const hA = createHarness(wsA, "sess-a");
 			await hA.emit("session_start", { type: "session_start", reason: "startup" });
@@ -204,7 +204,7 @@ describe("v5.4 tinymemory bridge (sim & extension end-to-end)", () => {
 			const readRefTool = hA.tools.get("read_ref")!;
 			const qRes = await readRefTool.execute("r1", { query: "monotonic", scope: "ledger" }, undefined, undefined, hA.ctx);
 			assert.equal(qRes.details.ledgerHitCount, 1);
-			assert.equal(qRes.details.tmHitCount, 0);
+			assert.equal(qRes.details.memHitCount, 0);
 
 			// 3) Fault-isolated fold harvest: 1 valid DECISION + 1 oversized (>600 chars) DECISION -> valid one still commits!
 			const longFiles = ["d1/" + "f".repeat(60) + ".ts", "d2/" + "g".repeat(60) + ".ts", "d3/" + "h".repeat(60) + ".ts", "d4/" + "k".repeat(60) + ".ts"].join(", ");
@@ -245,7 +245,7 @@ describe("v5.4 tinymemory bridge (sim & extension end-to-end)", () => {
 			await hA.emit("turn_end", { type: "turn_end", message: aTurn, toolResults: [trTurn] });
 			const ctxNext = await hA.emit("context", { type: "context", messages: hA.branchMessages });
 			const wireNext = JSON.stringify(ctxNext.messages);
-			assert.ok(wireNext.includes("[tm] DECISION: keep A monotonic"), `fault-in missing: ${wireNext.slice(-600)}`);
+			assert.ok(wireNext.includes("[mem] DECISION: keep A monotonic"), `fault-in missing: ${wireNext.slice(-600)}`);
 			assert.ok(!wireNext.includes("memory bridge disabled"), wireNext);
 
 			// 5) Machine A runs /memory init <bareOrigin> -> pushes memories to remote.
@@ -255,7 +255,7 @@ describe("v5.4 tinymemory bridge (sim & extension end-to-end)", () => {
 			// ---- Machine B: completely separate PI_CODING_AGENT_DIR (no local LEDGER.md!) + separate TINYMEMORY_HOME ----
 			const homeB = join(root, "fresh-tm-b");
 			process.env.PI_CODING_AGENT_DIR = join(root, "agent-b");
-			process.env.TINYMEMORY_HOME = homeB;
+			process.env.PI_SAWTOOTH_MEMORY_DIR = homeB;
 
 			const hB = createHarness(wsB, "sess-b");
 			await hB.emit("session_start", { type: "session_start", reason: "startup" });
@@ -275,8 +275,8 @@ describe("v5.4 tinymemory bridge (sim & extension end-to-end)", () => {
 		} finally {
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
-			if (prevTinyHome === undefined) delete process.env.TINYMEMORY_HOME;
-			else process.env.TINYMEMORY_HOME = prevTinyHome;
+			if (prevMemDir === undefined) delete process.env.PI_SAWTOOTH_MEMORY_DIR;
+			else process.env.PI_SAWTOOTH_MEMORY_DIR = prevMemDir;
 			if (prevDisableBg === undefined) delete process.env.PI_SAWTOOTH_DISABLE_BG_SYNC;
 			else process.env.PI_SAWTOOTH_DISABLE_BG_SYNC = prevDisableBg;
 			rmSync(root, { recursive: true, force: true });
