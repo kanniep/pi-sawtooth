@@ -1272,3 +1272,56 @@ describe("v6.2 memory lifecycle: 4 categories, MemHouse stale-on-touch/rename, G
 		}
 	});
 });
+
+describe("v6.4 usage GC & struggle-cue precision gate", () => {
+	it("drops AMIE usage keys on archive, slot supersede and prune --apply", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			const a = saveHumanMemory({ title: "DECISION: alpha", text: "alpha rule", category: "project", slot: "gc-a", cwd: repo, home });
+			assert.equal(a.outcome, "saved");
+			recordMemoryUsage([a.id!], home);
+			recordMemoryImpression([a.id!], home);
+			assert.ok(loadMemoryUsage(home)[a.id!]);
+			const arch = archiveMemoryById(a.id!, slug.slug, home);
+			assert.ok(arch.ok);
+			assert.equal(loadMemoryUsage(home)[a.id!], undefined);
+
+			const b1 = saveHumanMemory({ title: "DECISION: beta v1", text: "beta one", category: "project", slot: "gc-b", cwd: repo, home });
+			assert.equal(b1.outcome, "saved");
+			recordMemoryUsage([b1.id!], home);
+			const b2 = saveHumanMemory({ title: "DECISION: beta v2", text: "beta two", category: "project", slot: "gc-b", cwd: repo, home });
+			assert.equal(b2.outcome, "saved");
+			recordMemoryUsage([b2.id!], home);
+			assert.equal(loadMemoryUsage(home)[b1.id!], undefined);
+			assert.ok(loadMemoryUsage(home)[b2.id!]);
+
+			const c = saveHumanMemory({ title: "DECISION: gamma", text: "gamma rule", files: ["cache.ts#cacheKey"], category: "project", slot: "gc-c", cwd: repo, home });
+			assert.equal(c.outcome, "saved");
+			recordMemoryUsage([c.id!], home);
+			writeFileSync(join(repo, "cache.ts"), "export const unrelated = 1;\n");
+			git(repo, "add", ".");
+			git(repo, "commit", "-qm", "remove symbol");
+			const rep = auditAndPruneMemories(slug.slug, repo, { apply: true, home });
+			assert.ok(rep.archivedIds.includes(c.id!));
+			assert.equal(loadMemoryUsage(home)[c.id!], undefined);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("struggle gate suppresses weak incidental matches but keeps DEAD_END lessons", () => {
+		const { root, repo, home } = makeWorkspace();
+		try {
+			const slug = resolveProjectSlug(repo, home)!;
+			saveHumanMemory({ title: "Reference: memory sync repo", text: "The memory sync remote keeps lock notes for agents.", category: "reference", slot: "weak-ref", cwd: repo, home });
+			saveHumanMemory({ title: "DEAD_END: mutex lock ordering", text: "Taking the mutex before the queue lock deadlocks under concurrency.", category: "project", slot: "dead-lock", cwd: repo, home });
+			const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
+			const notes = struggleRecall(mems, repo, ["queue.ts"], "mutex lock ordering deadlock", new Set(), 2, { home });
+			assert.ok(notes.some((n) => n.includes("DEAD_END")));
+			assert.ok(!notes.some((n) => n.includes("Reference:")));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});

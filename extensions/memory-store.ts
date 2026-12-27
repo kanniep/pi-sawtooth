@@ -819,6 +819,20 @@ export function recordMemoryImpression(ids: readonly string[], home = memoryStor
 	persistUsageMap(home, map);
 }
 
+/** v6.4: GC AMIE usage keys for ids that left the active set (archive/supersede/prune). */
+export function dropMemoryUsage(ids: readonly string[], home = memoryStoreHome()): void {
+	if (ids.length === 0) return;
+	const map = { ...loadMemoryUsage(home) };
+	let changed = false;
+	for (const id of ids) {
+		if (id && map[id]) {
+			delete map[id];
+			changed = true;
+		}
+	}
+	if (changed) persistUsageMap(home, map);
+}
+
 /**
  * AMIE-inspired utility multiplier:
  *  - Rewards explicitly opened/recalled facts: 1 + 0.35 * ln(1 + opened)
@@ -912,6 +926,13 @@ export function archiveMemoryFile(memPath: string): boolean {
 		const dest = join(archiveDir, basename(memPath));
 		if (existsSync(dest)) return false;
 		renameSync(memPath, dest);
+		// v6.4: every archive path (supersede, /memory archive, prune --apply) funnels here;
+		// drop the id's AMIE usage key so state/usage.json never accumulates dead entries.
+		try {
+			dropMemoryUsage([basename(memPath, ".md")], dirname(dirname(dirname(memPath))));
+		} catch {
+			// best effort — usage GC must never fail an archive
+		}
 		return true;
 	} catch {
 		return false;
@@ -2879,6 +2900,11 @@ export function saveMilestoneMemory(
 	return res;
 }
 
+/** v6.4: minimum BM25 score for ordinary facts to surface as struggle cues (same gate as hook user-prompt). */
+const STRUGGLE_MIN_SCORE = 4;
+/** v6.4: lower floor for DEAD_END/milestone lessons so distinctive single-term failure recall survives. */
+const STRUGGLE_MIN_SCORE_PRIORITY = 2;
+
 /**
  * REM + PROJECTMEM in-loop struggle gate: called ONLY after consecutive tool errors (>=2).
  * Prioritizes DEAD_ENDs, milestone records, and verified facts relevant to the failing file/error.
@@ -2905,10 +2931,17 @@ export function struggleRecall(
 	const pool = mems.filter((m) => !shownIds.has(m.id) && !(m.type === "session" && m.tags.includes("handoff")));
 	if (pool.length === 0) return [];
 	const hits = searchMemories(pool, cwd, query, maxNotes * 3, { home: opts?.home, trackUsage: false, diversityPenalty: 0.45 });
-	if (hits.length === 0) return [];
+	// v6.4 precision gate: weak incidental matches (e.g. a reference fact sharing one common token
+	// with the error text) must not surface as struggle cues; DEAD_END/milestone lessons keep a
+	// lower floor so single-distinctive-term failure lessons still recall.
+	const gated = hits.filter((h) => {
+		const priority = h.mem.title.startsWith("DEAD_END:") || h.mem.tags.includes("milestone");
+		return h.score >= (priority ? STRUGGLE_MIN_SCORE_PRIORITY : STRUGGLE_MIN_SCORE);
+	});
+	if (gated.length === 0) return [];
 
 	// Boost DEAD_END & milestone memories during struggle so prior failure lessons surface first.
-	const reranked = hits
+	const reranked = gated
 		.map((h) => ({
 			...h,
 			score:
