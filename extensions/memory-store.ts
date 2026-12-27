@@ -50,6 +50,9 @@ import {
 	type LedgerKind,
 } from "./project-ledger.ts";
 import { ProjectRecordStore, resolveProjectStorageDir } from "./project-record.ts";
+import { redactSecrets, scanForSecrets } from "./secret-scan.ts";
+
+export { redactSecrets, scanForSecrets, redactSecretsSameLength, type SecretScanResult } from "./secret-scan.ts";
 import {
 	computeFileProvenance,
 	normalizeRepoRelPath,
@@ -130,62 +133,7 @@ export function migrateLegacyStoreDir(
 	return { ok: true, fromDir, toDir, moved: true, message: "Moved memory store " + fromDir + " -> " + toDir };
 }
 
-// ---- Fail-Closed Privacy & Secret Scanner (MemDock + claude-mem inspired) ---- //
-
-interface SecretRule {
-	id: string;
-	pattern: RegExp;
-}
-
-const SECRET_RULES: readonly SecretRule[] = [
-	{ id: "private_key_pem", pattern: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g },
-	{ id: "aws_access_key", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
-	{ id: "github_token", pattern: /\b(?:gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{22,})\b/g },
-	{ id: "anthropic_key", pattern: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g },
-	{ id: "openai_key", pattern: /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b/g },
-	{ id: "google_api_key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g },
-	{ id: "stripe_key", pattern: /\b[sr]k_(?:live|test)_[0-9A-Za-z]{20,}\b/g },
-	{ id: "slack_token", pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g },
-	{ id: "jwt_token", pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g },
-	{ id: "bearer_token", pattern: /\bBearer\s+[A-Za-z0-9._~+\/=-]{24,}\b/g },
-	{ id: "database_url_creds", pattern: /\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^:\s\/]+:[^@\s]{4,}@/gi },
-	{
-		id: "generic_secret_assign",
-		pattern: /\b(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|DB_PASSWORD|CLIENT_SECRET)\s*[:=]\s*["']?[A-Za-z0-9\/+=._-]{16,}["']?/gi,
-	},
-];
-
-export interface SecretScanResult {
-	clean: boolean;
-	rules: string[];
-}
-
-/** Pure-stdlib 12-rule fail-closed secret scanner. Returns rule IDs only — NEVER echoes secret material. */
-export function scanForSecrets(text: string): SecretScanResult {
-	if (!text) return { clean: true, rules: [] };
-	const rules: string[] = [];
-	for (const rule of SECRET_RULES) {
-		rule.pattern.lastIndex = 0;
-		if (rule.pattern.test(text)) rules.push(rule.id);
-	}
-	return { clean: rules.length === 0, rules };
-}
-
-/** Redact matched secrets in-place (used for auto-generated handoffs/summaries). */
-export function redactSecrets(text: string): { text: string; redactedRules: string[] } {
-	if (!text) return { text, redactedRules: [] };
-	let out = text;
-	const redactedRules: string[] = [];
-	for (const rule of SECRET_RULES) {
-		rule.pattern.lastIndex = 0;
-		if (rule.pattern.test(out)) {
-			redactedRules.push(rule.id);
-			rule.pattern.lastIndex = 0;
-			out = out.replace(rule.pattern, "[REDACTED:" + rule.id + "]");
-		}
-	}
-	return { text: out, redactedRules };
-}
+// ---- Fail-Closed Privacy & Secret Scanner (shared module: secret-scan.ts, v6.6) ---- //
 
 /** Strip <private>...</private> blocks before saving to persistent memory or BM25 shards. */
 export function stripPrivateTags(text: string): { text: string; redactedCount: number } {

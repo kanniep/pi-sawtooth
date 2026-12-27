@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { redactSecrets } from "./secret-scan.ts";
 import type { ActiveEntry } from "./transcript.ts";
 
 // ---- 1. Window-Independent EOQ / Ski-Rental Trigger + w-Aware Cold-Cache Rule ---- //
@@ -496,7 +497,7 @@ export function reduceBulkyShellOutput(
 			const dir = join(opts.archiveDir, "epr");
 			mkdirSync(dir, { recursive: true });
 			archivePath = join(dir, `${toolName}-${sha8}.log`);
-			writeFileSync(archivePath, rawText, "utf8");
+			writeFileSync(archivePath, redactSecrets(rawText).text, "utf8");
 		} catch {
 			archivePath = null;
 		}
@@ -533,7 +534,7 @@ export function reduceBulkyShellOutput(
 		if (prev >= 0 && idx > prev + 1) {
 			bodyLines.push(`... [${idx - prev - 1} lines omitted] ...`);
 		}
-		bodyLines.push(lines[idx]!.slice(0, 320));
+		bodyLines.push(redactSecrets(lines[idx]!.slice(0, 320)).text);
 		prev = idx;
 	}
 

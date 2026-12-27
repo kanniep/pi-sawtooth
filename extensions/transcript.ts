@@ -472,6 +472,13 @@ export function resolveSnappedSpan(
 
 export function validateToolPairing(entries: ActiveEntry[]): string | null {
 	const pending = new Map<string, number>();
+	// v6.6: a toolCall followed by a non-toolResult message (or end of transcript) with no
+	// matching result anywhere is an aborted/interrupted call (e.g. user sent a message mid-tool).
+	// It is valid history and must not block compaction; a call whose result exists elsewhere is a split.
+	const allResults = new Set<string>();
+	for (const entry of entries) {
+		if (entry.message.role === "toolResult") allResults.add((entry.message as ToolResultMessage).toolCallId);
+	}
 	for (const entry of entries) {
 		const msg = entry.message;
 		if (msg.role === "toolResult") {
@@ -481,8 +488,13 @@ export function validateToolPairing(entries: ActiveEntry[]): string | null {
 			continue;
 		}
 		if (pending.size > 0) {
-			const [callId, ownerId] = pending.entries().next().value as [string, number];
-			return `unpaired toolCall ${callId} in id ${ownerId}`;
+			for (const [callId] of [...pending]) {
+				if (!allResults.has(callId)) pending.delete(callId);
+			}
+			if (pending.size > 0) {
+				const [callId, ownerId] = pending.entries().next().value as [string, number];
+				return `unpaired toolCall ${callId} in id ${ownerId}`;
+			}
 		}
 		if (msg.role === "assistant") {
 			for (const block of (msg as AssistantMessage).content) {

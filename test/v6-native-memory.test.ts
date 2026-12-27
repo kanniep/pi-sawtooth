@@ -54,6 +54,9 @@ import {
 import { syncMemoryNow } from "../extensions/memory-sync.ts";
 import { computeFileProvenance } from "../extensions/repo-identity.ts";
 import { sanitizeForIndex } from "../extensions/project-record.ts";
+import { redactSecretsSameLength } from "../extensions/secret-scan.ts";
+import { scrubAgentArtifacts } from "../extensions/secret-scrub.ts";
+import { validateToolPairing, type ActiveEntry } from "../extensions/transcript.ts";
 
 function git(cwd: string, ...args: string[]): string {
 	return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -1368,6 +1371,75 @@ describe("v6.4 rewrite-safe multi-machine sync", () => {
 			const originObjs = g(origin, "rev-list", "--objects", "--all");
 			assert.ok(!originObjs.includes("repo-junk"));
 			assert.ok(g(origin, "ls-tree", "-r", "--name-only", "main").includes("memories/proj-1/b.md"));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v6.6 aborted-tool pairing + recall-artifact secret redaction", () => {
+	const mkEntry = (id: number, message: unknown): ActiveEntry =>
+		({ id, record: { id, role: (message as { role: string }).role, content: [] }, message }) as unknown as ActiveEntry;
+	const assistantCall = (id: number, callId: string): ActiveEntry =>
+		mkEntry(id, { role: "assistant", content: [{ type: "toolCall", id: callId, name: "codemode", arguments: {} }] });
+	const toolResult = (id: number, callId: string): ActiveEntry =>
+		mkEntry(id, { role: "toolResult", toolCallId: callId, toolName: "codemode", content: [{ type: "text", text: "ok" }] });
+	const userMsg = (id: number, text: string): ActiveEntry =>
+		mkEntry(id, { role: "user", content: [{ type: "text", text }] });
+
+	it("tolerates user-interrupted (aborted) tool calls but still flags split/orphaned pairs", () => {
+		// Interrupted call: assistant toolCall followed by a user message, no result anywhere.
+		const aborted = [assistantCall(1, "call_abort"), userMsg(2, "resume"), assistantCall(3, "call_ok"), toolResult(4, "call_ok")];
+		assert.equal(validateToolPairing(aborted), null);
+		// Split pair: the result exists later in the transcript -> must still be rejected.
+		const split = [assistantCall(1, "call_split"), userMsg(2, "interleaved"), toolResult(3, "call_split")];
+		assert.match(validateToolPairing(split) ?? "", /unpaired toolCall call_split/);
+		// Orphaned result with no call.
+		assert.match(validateToolPairing([toolResult(1, "call_ghost")]) ?? "", /orphaned toolResult call_ghost/);
+		// A call left at the tail without a result is a split pair and must still be rejected.
+		assert.match(validateToolPairing([assistantCall(1, "call_tail")]) ?? "", /unpaired toolCall call_tail/);
+	});
+
+	it("redacts inline password assignments without touching type annotations", () => {
+		const secret = "pass: Synth" + "98765";
+		const r = redactSecrets("user: alice, " + secret + ", ok");
+		assert.ok(!r.text.includes("Synth98765"));
+		assert.ok(r.text.includes("[REDACTED:password_assign]"));
+		assert.ok(r.redactedRules.includes("password_assign"));
+		assert.equal(redactSecrets("interface X { password: string; pwd = config.pwd }").redactedRules.includes("password_assign"), false);
+		// same-length mode preserves byte offsets (safe for live session JSONL)
+		const raw = JSON.stringify({ line: secret });
+		const same = redactSecretsSameLength(raw);
+		assert.equal(same.text.length, raw.length);
+		assert.ok(!same.text.includes("Synth98765"));
+		assert.equal(JSON.parse(same.text).line.includes("*"), true);
+		// shard firewall redacts before indexing
+		const indexed = sanitizeForIndex("cmd " + secret, "failed_command");
+		assert.ok(!indexed.includes("Synth98765"));
+	});
+
+	it("scrubs existing recall artifacts and session JSONLs (dry-run then apply)", () => {
+		const root = mkdtempSync(join(tmpdir(), "saw-scrub-"));
+		try {
+			const refFile = join(root, "pi-sawtooth", "sessions", "s1", "refs", "obs_001.txt");
+			const ckptFile = join(root, "pi-sawtooth", "sessions", "s1", "v4-paging.json");
+			const sessFile = join(root, "sessions", "proj", "sess.jsonl");
+			mkdirSync(join(root, "pi-sawtooth", "sessions", "s1", "refs"), { recursive: true });
+			mkdirSync(join(root, "sessions", "proj"), { recursive: true });
+			const secret = "pass: Synth" + "98765";
+			writeFileSync(refFile, "output\n" + secret + "\n", "utf8");
+			writeFileSync(ckptFile, JSON.stringify({ refs: { r: { preview: secret } } }), "utf8");
+			writeFileSync(sessFile, JSON.stringify({ role: "user", text: secret }) + "\n", "utf8");
+			const dry = scrubAgentArtifacts(root, { apply: false, sessions: true });
+			assert.equal(dry.filesWithSecrets, 3);
+			assert.equal(dry.filesScrubbed, 0);
+			assert.ok(existsSync(refFile) && readFileSync(refFile, "utf8").includes("Synth98765"));
+			const applied = scrubAgentArtifacts(root, { apply: true, sessions: true });
+			assert.equal(applied.filesScrubbed, 3);
+			assert.ok(!readFileSync(refFile, "utf8").includes("Synth98765"));
+			assert.ok(!readFileSync(ckptFile, "utf8").includes("Synth98765"));
+			assert.ok(!readFileSync(sessFile, "utf8").includes("Synth98765"));
+			assert.equal(scrubAgentArtifacts(root, { apply: false, sessions: true }).filesWithSecrets, 0);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

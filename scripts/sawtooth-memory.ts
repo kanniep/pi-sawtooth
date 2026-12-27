@@ -54,6 +54,7 @@ import {
 	type MemoryCategory,
 } from "../extensions/memory-store.ts";
 import { getMemorySyncStatus, initMemoryGitSync, syncMemoryNow } from "../extensions/memory-sync.ts";
+import { scrubAgentArtifacts } from "../extensions/secret-scrub.ts";
 
 function parseFlags(argv: string[]): { flags: Map<string, string[]>; positionals: string[] } {
 	const flags = new Map<string, string[]>();
@@ -128,6 +129,7 @@ function main(): void {
 				"  migrate-store [--from <dir>] [--to <dir>]         Move legacy ~/.tinymemory -> ~/.pi/agent/memory",
 				"  hook session-start [--budget 3000]                Emit session-start recall for external hooks",
 				"  hook user-prompt [prompt] [--budget 1200]         Emit relevant verified recall for a prompt (arg or stdin)",
+				"  scrub [--apply] [--sessions] [--json]             Redact secrets from recall artifacts (shards/refs/paging/EPR; --sessions adds Pi session logs, same-length)",
 			].join("\n"),
 		);
 		return;
@@ -148,6 +150,17 @@ function main(): void {
 		if (asJson) console.log(JSON.stringify(res, null, 2));
 		else console.log(res.message);
 		if (!res.ok) process.exitCode = 1;
+		return;
+	}
+
+	if (cmd === "scrub") {
+		const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+		const res = scrubAgentArtifacts(agentDir, { apply: hasFlag(flags, "--apply"), sessions: hasFlag(flags, "--sessions") });
+		if (asJson) console.log(JSON.stringify(res, null, 2));
+		else
+			console.log(
+				`scrub: scanned ${res.scanned} file(s), ${res.filesWithSecrets} with secrets${Object.keys(res.rules).length > 0 ? " (" + Object.entries(res.rules).map(([k, v]) => `${k}=${v}`).join(", ") + ")" : ""}, ${res.filesScrubbed} scrubbed${hasFlag(flags, "--apply") ? "" : " (dry-run; pass --apply)"}`,
+			);
 		return;
 	}
 

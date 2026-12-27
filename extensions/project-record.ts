@@ -23,6 +23,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { resolveWorkspaceIdentity } from "./repo-identity.ts";
+import { redactSecrets } from "./secret-scan.ts";
 
 // ---- 2.1 Worktree-Aware Project Key Resolution ---- //
 
@@ -135,12 +136,12 @@ export function sanitizeForIndex(text: string, kind: RecordDocKind): string {
 		.split("\n")
 		.filter((ln) => !(ln.length > 200 && /^\s*[\[{]/.test(ln)))
 		.map((ln) => ln.replace(BASE64_RE, " "));
-	if (kind === "failed_command") return sanitizeFailedCommand(lines);
+	if (kind === "failed_command") return redactSecrets(sanitizeFailedCommand(lines)).text;
 	const kept = lines
 		.map((l) => l.replace(/\s+$/g, ""))
 		.filter((l) => l.trim().length > 0)
 		.slice(0, 10);
-	let out = kept.join("\n");
+	let out = redactSecrets(kept.join("\n")).text;
 	if (out.length > 600) out = out.slice(0, 600);
 	return out;
 }

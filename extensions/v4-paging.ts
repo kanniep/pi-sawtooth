@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isMutatingShellCommand } from "./livelock.ts";
+import { redactSecrets } from "./secret-scan.ts";
 
 // ---- Message / Content Contracts (Pi-agnostic) ---- //
 
@@ -965,7 +966,7 @@ export class VirtualPagingEngine {
 		};
 		try {
 			this.ensureRefsDir();
-			atomicWriteText(this.checkpointPath, JSON.stringify(cp));
+			atomicWriteText(this.checkpointPath, redactSecrets(JSON.stringify(cp)).text);
 		} catch {
 			// best-effort persistence
 		}
@@ -1207,6 +1208,8 @@ export class VirtualPagingEngine {
 		}
 
 		const { text: rawText, hasNonText } = extractTextAndMedia(effectiveContent);
+		// v6.6: persisted recall artifacts never carry secrets (prompt content is untouched).
+		const safeRawText = redactSecrets(rawText).text;
 		const imageInfo = extractImageInfo(effectiveContent);
 		const info = extractArtifactInfo(input.toolName, input.input, input.toolCallId, this.cwd);
 		const { artifactKey, summaryTarget } = info;
@@ -1324,13 +1327,13 @@ export class VirtualPagingEngine {
 
 		if (foldable) {
 			if (input.deferCheckpoint) {
-				this.pendingRefWrites.set(refId, { filePath, content: rawText });
+				this.pendingRefWrites.set(refId, { filePath, content: safeRawText });
 			} else {
 				try {
 					this.ensureRefsDir();
-					atomicWriteText(filePath, rawText);
+					atomicWriteText(filePath, safeRawText);
 				} catch {
-					this.pendingRefWrites.set(refId, { filePath, content: rawText });
+					this.pendingRefWrites.set(refId, { filePath, content: safeRawText });
 				}
 			}
 		} else {
@@ -1339,7 +1342,7 @@ export class VirtualPagingEngine {
 				const oldest = this.inMemoryRefText.keys().next().value;
 				if (oldest !== undefined) this.inMemoryRefText.delete(oldest);
 			}
-			this.inMemoryRefText.set(refId, rawText);
+			this.inMemoryRefText.set(refId, safeRawText);
 		}
 
 		const timestamp = new Date().toISOString();
