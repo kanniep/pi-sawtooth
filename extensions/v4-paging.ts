@@ -204,10 +204,21 @@ export interface PageInResult {
 	imageBlock?: { type: "image"; data: string; mimeType: string };
 }
 
+export type FoldedCallArgField = "code" | "content" | "edits" | "edit_flat";
+
+export interface FoldedCallArgEntry {
+	refId: string;
+	toolName: string;
+	handle: string;
+	field: FoldedCallArgField;
+}
+
 export interface PagingCheckpoint {
 	version: 1;
 	nextRefSeq: number;
 	foldedMap: Record<string, string>;
+	/** Monotonic map of folded cold toolCall arguments (toolCallId -> lossless #call_NNN stub). */
+	foldedCallArgsMap?: Record<string, FoldedCallArgEntry>;
 	pinnedArtifacts: string[];
 	refs: Record<string, RefRecord>;
 	toolCallToRef: Record<string, string>;
@@ -215,8 +226,10 @@ export interface PagingCheckpoint {
 	flushCount: number;
 	faultCount: number;
 	tokensSavedTotal: number;
-	/** Accumulated LazySweep rent p_i (input-token-equivalent) per unswept toolCallId. */
+	/** Accumulated LazySweep rent p_i (input-token-equivalent) per unswept toolCallId (toolResults). */
 	paidRent?: Record<string, number>;
+	/** Accumulated LazySweep rent p_i per unswept cold toolCall argument (toolCallId). */
+	paidCallArgRent?: Record<string, number>;
 	/** Last mutation sequence number per canonical workspace path. */
 	lastMutationSeq?: Record<string, number>;
 	/** Monotonic workspace mutation epoch (bumped on successful edit/write). */
@@ -227,6 +240,9 @@ export interface PagingCheckpoint {
 
 const MESSAGE_FRAMING_TOKENS = 4;
 const IMAGE_ESTIMATED_TOKENS = 1_200;
+const MIN_FOLDABLE_CALL_ARG_CHARS = 1_200;
+const MAX_MANIFEST_ENTRIES = 250;
+const MAX_RESIDENT_REFS = 300;
 const SHELL_ERROR_RE = /\b(?:command exited with code|exit code:)\s+[1-9]\d*\b/i;
 const SHELL_TOOLS = new Set(["bash", "powershell", "exec", "shell"]);
 const HSA_TARGET_TOOLS = new Set(["grep", "find", "ls", "glob", "search", "read", "bash", "powershell"]);
@@ -702,7 +718,7 @@ function extractArtifactInfo(
 		}
 		if (typeof input.command === "string") {
 			const fullCmd = input.command.trim();
-			const firstLine = fullCmd.split("\n")[0]!.slice(0, 64);
+			const firstLine = redactSecrets(fullCmd.split("\n")[0]!).text.slice(0, 64);
 			return {
 				artifactKey: `cmd:${shortStableHash(fullCmd)}`,
 				summaryTarget: firstLine,
@@ -732,7 +748,7 @@ function extractArtifactInfo(
 			const normCode = input.code.trim();
 			return {
 				artifactKey: `${t}:${shortStableHash(normCode)}`,
-				summaryTarget: extractCodeSummaryTarget(normCode),
+				summaryTarget: extractCodeSummaryTarget(redactSecrets(normCode).text),
 				readPaths: [],
 				writePaths: [],
 				isFullFileRead: false,
@@ -773,8 +789,17 @@ function extractArtifactInfo(
 	};
 }
 
+/** Generic fallback artifact keys (tool:<name>) must never be pinned globally. */
+export function isGenericFallbackArtifactKey(artifactKey: string): boolean {
+	return artifactKey.startsWith("tool:");
+}
+
 function formatRefId(seq: number): string {
 	return `obs_${String(seq).padStart(3, "0")}`;
+}
+
+function formatCallRefId(seq: number): string {
+	return `call_${String(seq).padStart(3, "0")}`;
 }
 
 function formatPagedOutHandle(
@@ -792,6 +817,77 @@ function formatPagedOutHandle(
 	return `[Paged out #${refId}${tag} | ${toolName} ${target} | ${lines} lines, ${kb}KB${img} | read_ref({id:"${refId}"})]`;
 }
 
+interface FoldableCallArgInfo {
+	toolCallId: string;
+	toolName: string;
+	field: FoldedCallArgField;
+	rawText: string;
+	summaryTarget: string;
+	lines: number;
+	bytes: number;
+}
+
+function extractFoldableCallArg(block: Record<string, unknown>, cwd?: string): FoldableCallArgInfo | null {
+	if (block.type !== "toolCall") return null;
+	const toolCallId = typeof block.id === "string" && block.id.length > 0 ? block.id : "";
+	const toolName = typeof block.name === "string" ? block.name.trim().toLowerCase() : "";
+	const args = block.arguments && typeof block.arguments === "object" ? (block.arguments as Record<string, unknown>) : null;
+	if (!toolCallId || !toolName || !args) return null;
+
+	let field: FoldedCallArgField | null = null;
+	let rawText = "";
+	let summaryTarget = toolName;
+
+	if (toolName === "codemode" && typeof args.code === "string" && args.code.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
+		field = "code";
+		rawText = args.code;
+		summaryTarget = extractCodeSummaryTarget(redactSecrets(args.code).text);
+	} else if (toolName === "write" && typeof args.content === "string" && args.content.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
+		field = "content";
+		rawText = args.content;
+		const p = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : "file";
+		summaryTarget = normalizeRepoPath(p, cwd) || "file";
+	} else if (toolName === "edit") {
+		const p = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : "file";
+		summaryTarget = normalizeRepoPath(p, cwd) || "file";
+		if (Array.isArray(args.edits)) {
+			const serialized = JSON.stringify(args.edits, null, 2);
+			if (serialized.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
+				field = "edits";
+				rawText = serialized;
+			}
+		} else if (typeof args.oldText === "string" || typeof args.newText === "string") {
+			const serialized = JSON.stringify({ oldText: args.oldText, newText: args.newText }, null, 2);
+			if (serialized.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
+				field = "edit_flat";
+				rawText = serialized;
+			}
+		}
+	}
+	if (!field || !rawText) return null;
+	const lines = rawText.split("\n").length;
+	const bytes = Buffer.byteLength(rawText, "utf8");
+	return { toolCallId, toolName, field, rawText, summaryTarget, lines, bytes };
+}
+
+function applyFoldedCallArgToBlock(block: Record<string, unknown>, entry: FoldedCallArgEntry): Record<string, unknown> {
+	const args = block.arguments && typeof block.arguments === "object" ? (block.arguments as Record<string, unknown>) : {};
+	let nextArgs: Record<string, unknown>;
+	if (entry.field === "code") {
+		nextArgs = { ...args, code: `// ${entry.handle}` };
+	} else if (entry.field === "content") {
+		nextArgs = { ...args, content: entry.handle };
+	} else if (entry.field === "edits") {
+		nextArgs = { ...args, edits: [{ oldText: `[Paged out #${entry.refId}]`, newText: entry.handle }] };
+	} else {
+		nextArgs = { ...args, oldText: `[Paged out #${entry.refId}]`, newText: entry.handle };
+	}
+	// Strip thoughtSignature when folding cold toolCall args so Gemini 3/4 uses Pi-AI's
+	// skip_thought_signature_validator sentinel and drops multi-KB stale signature blobs.
+	const { thoughtSignature: _droppedSig, ...rest } = block;
+	return { ...rest, arguments: nextArgs };
+}
+
 function atomicWriteText(filePath: string, content: string): void {
 	const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
 	writeFileSync(tmp, content, "utf8");
@@ -801,9 +897,13 @@ function atomicWriteText(filePath: string, content: string): void {
 // ---- VirtualPagingEngine (L3 Store + L2 Manifest + Monotonic foldedMap) ---- //
 
 interface ColdCandidate {
+	kind: "toolResult" | "toolCall";
 	index: number;
 	toolCallId: string;
-	ref: RefRecord;
+	/** Unique key in paidRent ("<toolCallId>" for toolResult, "call:<toolCallId>" for toolCall). */
+	rentKey: string;
+	ref?: RefRecord;
+	callArg?: FoldableCallArgInfo;
 	savingsTokens: number;
 	retainedAfterTokens: number;
 }
@@ -814,6 +914,7 @@ export class VirtualPagingEngine {
 	public readonly checkpointPath: string;
 	private nextRefSeq = 1;
 	private foldedMap: Record<string, string> = {};
+	private foldedCallArgsMap: Record<string, FoldedCallArgEntry> = {};
 	private pinnedArtifacts = new Set<string>();
 	private refs: Record<string, RefRecord> = {};
 	private toolCallToRef: Record<string, string> = {};
@@ -822,6 +923,7 @@ export class VirtualPagingEngine {
 	private faultCount = 0;
 	private tokensSavedTotal = 0;
 	private paidRent: Record<string, number> = {};
+	private paidCallArgRent: Record<string, number> = {};
 	private lastMutationSeq: Record<string, number> = {};
 	private workspaceEpoch = 0;
 	private cwd?: string;
@@ -836,6 +938,10 @@ export class VirtualPagingEngine {
 	private foldedProjectionCache = new WeakMap<
 		object,
 		{ role: string; toolCallId: string; contentRef: unknown; handle: string; projected: PagingMessageLike }
+	>();
+	private foldedAssistantProjectionCache = new WeakMap<
+		object,
+		{ contentRef: unknown; foldedSig: string; projected: PagingMessageLike }
 	>();
 
 	public constructor(sessionDir: string, configInput: Partial<PagingConfig> = {}) {
@@ -914,6 +1020,7 @@ export class VirtualPagingEngine {
 			faultCount: this.faultCount,
 			tokensSavedTotal: this.tokensSavedTotal,
 			foldedCount: Object.keys(this.foldedMap).length,
+			foldedCallArgsCount: Object.keys(this.foldedCallArgsMap).length,
 			pinnedCount: this.pinnedArtifacts.size,
 			manifestCount: this.manifest.length,
 		};
@@ -928,7 +1035,12 @@ export class VirtualPagingEngine {
 			}
 			this.nextRefSeq = typeof raw.nextRefSeq === "number" ? raw.nextRefSeq : 1;
 			this.foldedMap = { ...raw.foldedMap };
-			this.pinnedArtifacts = new Set(Array.isArray(raw.pinnedArtifacts) ? raw.pinnedArtifacts : []);
+			this.foldedCallArgsMap =
+				raw.foldedCallArgsMap && typeof raw.foldedCallArgsMap === "object" ? { ...raw.foldedCallArgsMap } : {};
+			const rawPinned = Array.isArray(raw.pinnedArtifacts) ? raw.pinnedArtifacts : [];
+			const filteredPinned = rawPinned.filter((k) => typeof k === "string" && !isGenericFallbackArtifactKey(k));
+			const purgedGenericPins = filteredPinned.length !== rawPinned.length;
+			this.pinnedArtifacts = new Set(filteredPinned);
 			this.refs = { ...raw.refs };
 			this.toolCallToRef = { ...raw.toolCallToRef };
 			this.manifest = [...raw.manifest];
@@ -936,10 +1048,12 @@ export class VirtualPagingEngine {
 			this.faultCount = typeof raw.faultCount === "number" ? raw.faultCount : 0;
 			this.tokensSavedTotal = typeof raw.tokensSavedTotal === "number" ? raw.tokensSavedTotal : 0;
 			this.paidRent = raw.paidRent && typeof raw.paidRent === "object" ? { ...raw.paidRent } : {};
+			this.paidCallArgRent =
+				raw.paidCallArgRent && typeof raw.paidCallArgRent === "object" ? { ...raw.paidCallArgRent } : {};
 			this.lastMutationSeq = raw.lastMutationSeq && typeof raw.lastMutationSeq === "object" ? { ...raw.lastMutationSeq } : {};
 			this.workspaceEpoch = typeof raw.workspaceEpoch === "number" ? raw.workspaceEpoch : 0;
 			this.rebuildLookupIndices();
-			this.checkpointDirty = false;
+			this.checkpointDirty = purgedGenericPins;
 			return true;
 		} catch {
 			return false;
@@ -953,6 +1067,9 @@ export class VirtualPagingEngine {
 			version: 1,
 			nextRefSeq: this.nextRefSeq,
 			foldedMap: { ...this.foldedMap },
+			...(Object.keys(this.foldedCallArgsMap).length > 0
+				? { foldedCallArgsMap: { ...this.foldedCallArgsMap } }
+				: {}),
 			pinnedArtifacts: [...this.pinnedArtifacts],
 			refs: { ...this.refs },
 			toolCallToRef: { ...this.toolCallToRef },
@@ -961,6 +1078,7 @@ export class VirtualPagingEngine {
 			faultCount: this.faultCount,
 			tokensSavedTotal: this.tokensSavedTotal,
 			paidRent: { ...this.paidRent },
+			...(Object.keys(this.paidCallArgRent).length > 0 ? { paidCallArgRent: { ...this.paidCallArgRent } } : {}),
 			lastMutationSeq: { ...this.lastMutationSeq },
 			workspaceEpoch: this.workspaceEpoch,
 		};
@@ -1212,7 +1330,8 @@ export class VirtualPagingEngine {
 		const safeRawText = redactSecrets(rawText).text;
 		const imageInfo = extractImageInfo(effectiveContent);
 		const info = extractArtifactInfo(input.toolName, input.input, input.toolCallId, this.cwd);
-		const { artifactKey, summaryTarget } = info;
+		const artifactKey = info.artifactKey;
+		const summaryTarget = redactSecrets(info.summaryTarget).text;
 		const isErrorPayload = Boolean(input.isError) || isShellErrorOutput(input.toolName, rawText);
 
 		// Consume any buffered nested codemode provenance for this outer tool call.
@@ -1246,8 +1365,9 @@ export class VirtualPagingEngine {
 		}
 
 		// Fault detection: re-reading an already-folded non-superseded artifact pins it without mutating handles.
+		// Never fault/pin on generic fallback keys (tool:<name>) which would brick paging for the whole tool.
 		let detectedFault = false;
-		if (this.hasFoldedArtifact(artifactKey)) {
+		if (!isGenericFallbackArtifactKey(artifactKey) && this.hasFoldedArtifact(artifactKey)) {
 			detectedFault = true;
 			this.faultCount += 1;
 			this.pinnedArtifacts.add(artifactKey);
@@ -1398,6 +1518,145 @@ export class VirtualPagingEngine {
 		};
 	}
 
+	private projectAssistantMessage<T extends PagingMessageLike>(msg: T): { projected: T; changed: boolean } {
+		if (msg.role !== "assistant" || !Array.isArray(msg.content)) return { projected: msg, changed: false };
+		const foldedMap = this.foldedCallArgsMap;
+		let foldedSig = "";
+		for (const item of msg.content) {
+			if (!item || typeof item !== "object") continue;
+			const blk = item as Record<string, unknown>;
+			if (blk.type === "toolCall" && typeof blk.id === "string" && Object.prototype.hasOwnProperty.call(foldedMap, blk.id)) {
+				foldedSig += `${blk.id}:${foldedMap[blk.id]!.refId};`;
+			}
+		}
+		if (!foldedSig) return { projected: msg, changed: false };
+		const cached = this.foldedAssistantProjectionCache.get(msg as object);
+		if (cached && cached.contentRef === msg.content && cached.foldedSig === foldedSig) {
+			return { projected: cached.projected as T, changed: true };
+		}
+		const mapped = msg.content.map((item) => {
+			if (!item || typeof item !== "object") return item;
+			const blk = item as Record<string, unknown>;
+			if (blk.type === "toolCall" && typeof blk.id === "string" && Object.prototype.hasOwnProperty.call(foldedMap, blk.id)) {
+				return applyFoldedCallArgToBlock(blk, foldedMap[blk.id]!);
+			}
+			return item;
+		});
+		const projected: T = { ...msg, content: mapped };
+		this.foldedAssistantProjectionCache.set(msg as object, {
+			contentRef: msg.content,
+			foldedSig,
+			projected,
+		});
+		return { projected, changed: true };
+	}
+
+	private commitCallArgFold(info: FoldableCallArgInfo): FoldedCallArgEntry {
+		const seq = this.nextRefSeq++;
+		const refId = formatCallRefId(seq);
+		const filePath = join(this.refsDir, `${refId}.txt`);
+		const safeRawText = redactSecrets(info.rawText).text;
+		const safeSummaryTarget = redactSecrets(info.summaryTarget).text;
+		const lines = safeRawText.length === 0 ? 0 : safeRawText.split("\n").length;
+		const bytes = Buffer.byteLength(safeRawText, "utf8");
+		const handle = formatPagedOutHandle(refId, info.toolName, safeSummaryTarget, lines, bytes);
+		const timestamp = new Date().toISOString();
+		const artifactKey = `call:${info.toolName}:${info.toolCallId}`;
+
+		this.inMemoryRefText.set(refId, safeRawText);
+		this.pendingRefWrites.set(refId, { filePath, content: safeRawText });
+
+		const record: RefRecord = {
+			refId,
+			toolCallId: info.toolCallId,
+			toolName: info.toolName,
+			artifactKey,
+			summaryTarget: safeSummaryTarget,
+			filePath,
+			lines,
+			bytes,
+			estimatedTokens: estimateTextTokens(safeRawText),
+			isError: false,
+			foldable: true,
+			createdAt: timestamp,
+			handle,
+			seq,
+			epoch: this.workspaceEpoch,
+		};
+		this.refs[refId] = record;
+		this.indexRefArtifact(refId, artifactKey);
+		this.manifestIndexByRefId.set(refId, this.manifest.length);
+		this.manifest.push({
+			seq,
+			refId,
+			toolCallId: info.toolCallId,
+			toolName: info.toolName,
+			artifactKey,
+			summaryTarget: safeSummaryTarget,
+			lines,
+			bytes,
+			isError: false,
+			status: "folded",
+			timestamp,
+		});
+
+		const entry: FoldedCallArgEntry = {
+			refId,
+			toolName: info.toolName,
+			handle,
+			field: info.field,
+		};
+		this.foldedCallArgsMap[info.toolCallId] = entry;
+		return entry;
+	}
+
+	/**
+	 * Keep checkpoint metadata bounded across 1,000+ turn sessions without breaking
+	 * /tree rewind safety or lossless read_ref (refs/*.txt stay on disk forever).
+	 */
+	private pruneCheckpointState(activeToolCallIds: Set<string>): boolean {
+		let pruned = false;
+		if (this.manifest.length > MAX_MANIFEST_ENTRIES) {
+			this.manifest = this.manifest.slice(-MAX_MANIFEST_ENTRIES);
+			this.manifestIndexByRefId.clear();
+			for (let i = 0; i < this.manifest.length; i++) {
+				this.manifestIndexByRefId.set(this.manifest[i]!.refId, i);
+			}
+			pruned = true;
+		}
+		const refEntries = Object.values(this.refs);
+		if (refEntries.length > MAX_RESIDENT_REFS) {
+			// Preserve all active toolCallIds, all foldedMap/foldedCallArgsMap refs, and the newest MAX_RESIDENT_REFS.
+			const sortedBySeqDesc = [...refEntries].sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0));
+			const keepRefIds = new Set<string>();
+			for (let i = 0; i < Math.min(MAX_RESIDENT_REFS, sortedBySeqDesc.length); i++) {
+				keepRefIds.add(sortedBySeqDesc[i]!.refId);
+			}
+			for (const ref of refEntries) {
+				if (
+					activeToolCallIds.has(ref.toolCallId) ||
+					Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId) ||
+					Object.prototype.hasOwnProperty.call(this.foldedCallArgsMap, ref.toolCallId)
+				) {
+					keepRefIds.add(ref.refId);
+				}
+			}
+			if (keepRefIds.size < refEntries.length) {
+				for (const ref of refEntries) {
+					if (keepRefIds.has(ref.refId)) continue;
+					delete this.refs[ref.refId];
+					this.inMemoryRefText.delete(ref.refId);
+					if (this.toolCallToRef[ref.toolCallId] === ref.refId) {
+						delete this.toolCallToRef[ref.toolCallId];
+					}
+				}
+				this.rebuildLookupIndices();
+				pruned = true;
+			}
+		}
+		return pruned;
+	}
+
 	private analyzeColdCandidates(
 		messages: readonly PagingMessageLike[],
 		runtime: PagingRuntimeInfo,
@@ -1414,14 +1673,39 @@ export class VirtualPagingEngine {
 		const len = messages.length;
 		const projectedTokensPerMessage = new Array<number>(len);
 		const activeToolCallIds = new Set<string>();
+		const errorToolCallIds = new Set<string>();
 		let totalTokens = 0;
 		for (let i = 0; i < len; i++) {
 			const m = messages[i]!;
-			if (m.role === "toolResult" && m.toolCallId) activeToolCallIds.add(m.toolCallId);
-			const tok =
-				m.role === "toolResult" && m.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, m.toolCallId)
-					? MESSAGE_FRAMING_TOKENS + estimateTextTokens(this.foldedMap[m.toolCallId]!, cpt)
-					: estimateMessageTokens(m, cpt);
+			if (m.role === "toolResult" && m.toolCallId) {
+				activeToolCallIds.add(m.toolCallId);
+				const refId = this.toolCallToRef[m.toolCallId];
+				const ref = refId ? this.refs[refId] : undefined;
+				if (m.isError || ref?.isError) {
+					errorToolCallIds.add(m.toolCallId);
+				} else if (m.toolName && SHELL_TOOLS.has(m.toolName.trim().toLowerCase())) {
+					const { text } = extractTextAndMedia(m.content);
+					if (isShellErrorOutput(m.toolName, text)) errorToolCallIds.add(m.toolCallId);
+				}
+			} else if (m.role === "assistant" && Array.isArray(m.content)) {
+				for (const item of m.content) {
+					if (item && typeof item === "object") {
+						const blk = item as Record<string, unknown>;
+						if (blk.type === "toolCall" && typeof blk.id === "string" && blk.id) {
+							activeToolCallIds.add(blk.id);
+						}
+					}
+				}
+			}
+			let tok: number;
+			if (m.role === "toolResult" && m.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, m.toolCallId)) {
+				tok = MESSAGE_FRAMING_TOKENS + estimateTextTokens(this.foldedMap[m.toolCallId]!, cpt);
+			} else if (m.role === "assistant") {
+				const proj = this.projectAssistantMessage(m);
+				tok = estimateMessageTokens(proj.projected, cpt);
+			} else {
+				tok = estimateMessageTokens(m, cpt);
+			}
 			projectedTokensPerMessage[i] = tok;
 			totalTokens += tok;
 		}
@@ -1452,6 +1736,32 @@ export class VirtualPagingEngine {
 
 		for (let i = 0; i < scanLimit; i++) {
 			const msg = messages[i]!;
+			if (msg.role === "assistant" && i < hotStartIdx && Array.isArray(msg.content)) {
+				for (const item of msg.content) {
+					if (!item || typeof item !== "object") continue;
+					const blk = item as Record<string, unknown>;
+					if (blk.type !== "toolCall" || typeof blk.id !== "string" || !blk.id) continue;
+					if (Object.prototype.hasOwnProperty.call(this.foldedCallArgsMap, blk.id)) continue;
+					if (errorToolCallIds.has(blk.id)) continue;
+					const info = extractFoldableCallArg(blk, this.cwd);
+					if (!info) continue;
+					const previewHandle = formatPagedOutHandle("call_000", info.toolName, info.summaryTarget, info.lines, info.bytes);
+					const rawTok = estimateTextTokens(info.rawText, cpt);
+					const stubTok = estimateTextTokens(previewHandle, cpt) + 4;
+					const savingsTokens = Math.max(0, rawTok - stubTok);
+					if (savingsTokens < this.config.minFoldableTokens) continue;
+					candidates.push({
+						kind: "toolCall",
+						index: i,
+						toolCallId: info.toolCallId,
+						rentKey: `call:${info.toolCallId}`,
+						callArg: info,
+						savingsTokens,
+						retainedAfterTokens: 0,
+					});
+				}
+				continue;
+			}
 			if (msg.role !== "toolResult" || !msg.toolCallId) continue;
 			if (Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)) continue;
 			const refId = this.toolCallToRef[msg.toolCallId];
@@ -1470,7 +1780,15 @@ export class VirtualPagingEngine {
 			const savingsTokens = Math.max(0, curTok - handleTok);
 			if (savingsTokens <= 0) continue;
 
-			const cand: ColdCandidate = { index: i, toolCallId: msg.toolCallId, ref, savingsTokens, retainedAfterTokens: 0 };
+			const cand: ColdCandidate = {
+				kind: "toolResult",
+				index: i,
+				toolCallId: msg.toolCallId,
+				rentKey: msg.toolCallId,
+				ref,
+				savingsTokens,
+				retainedAfterTokens: 0,
+			};
 			// Superseded refs inside the normal hot window (early-exit band) only join a sweep
 			// when piggybacking on regular cold candidates or when their combined savings clear
 			// 2x the adaptive min-batch floor — prevents end-of-session solo micro-flushes.
@@ -1482,6 +1800,8 @@ export class VirtualPagingEngine {
 		const bandMinBatch = computeAdaptiveMinBatchTokens(runtime.contextWindow, this.config.minBatchTokens);
 		if (earlyBand.length > 0 && (candidates.length > 0 || earlySavings >= 2 * bandMinBatch)) {
 			candidates.push(...earlyBand);
+		}
+		if (candidates.length > 1) {
 			candidates.sort((a, b) => a.index - b.index);
 		}
 		let coldTokensB = 0;
@@ -1534,13 +1854,27 @@ export class VirtualPagingEngine {
 				? Math.max(0, Math.min(this.config.estimatedRemainingTurns, runtime.estimatedRemainingTurns))
 				: this.config.estimatedRemainingTurns;
 
+		const getCandidateRent = (c: ColdCandidate): number =>
+			c.kind === "toolCall" ? (this.paidCallArgRent[c.toolCallId] ?? 0) : (this.paidRent[c.toolCallId] ?? 0);
+		const addCandidateRent = (c: ColdCandidate, delta: number): void => {
+			if (c.kind === "toolCall") {
+				this.paidCallArgRent[c.toolCallId] = (this.paidCallArgRent[c.toolCallId] ?? 0) + delta;
+			} else {
+				this.paidRent[c.toolCallId] = (this.paidRent[c.toolCallId] ?? 0) + delta;
+			}
+		};
+		const clearCandidateRent = (c: ColdCandidate): void => {
+			if (c.kind === "toolCall") delete this.paidCallArgRent[c.toolCallId];
+			else delete this.paidRent[c.toolCallId];
+		};
+
 		const evaluateGate = (a: ReturnType<VirtualPagingEngine["analyzeColdCandidates"]>): BatchGateDecision => {
 			if (this.config.schedulingPolicy === "lazysweep") {
 				return evaluateLazySweepGate({
 					candidates: a.candidates.map((c) => ({
-						toolCallId: c.toolCallId,
+						toolCallId: c.rentKey,
 						savingsTokens: c.savingsTokens,
-						paidRentTokens: this.paidRent[c.toolCallId] ?? 0,
+						paidRentTokens: getCandidateRent(c),
 						retainedAfterTokens: c.retainedAfterTokens,
 					})),
 					totalTokens: a.totalTokens,
@@ -1585,13 +1919,22 @@ export class VirtualPagingEngine {
 			}
 		}
 
-		// Prune stale paidRent keys for toolCallIds removed by LLM folds or compactions.
-		let prunedStaleRent = false;
+		// Prune stale paidRent / paidCallArgRent keys for toolCallIds removed by LLM folds or compactions.
+		let prunedStaleState = false;
 		for (const tcId of Object.keys(this.paidRent)) {
 			if (!analysis.activeToolCallIds.has(tcId)) {
 				delete this.paidRent[tcId];
-				prunedStaleRent = true;
+				prunedStaleState = true;
 			}
+		}
+		for (const tcId of Object.keys(this.paidCallArgRent)) {
+			if (!analysis.activeToolCallIds.has(tcId)) {
+				delete this.paidCallArgRent[tcId];
+				prunedStaleState = true;
+			}
+		}
+		if (messages.length > 0 && this.pruneCheckpointState(analysis.activeToolCallIds)) {
+			prunedStaleState = true;
 		}
 
 		const shouldAccrueRent = runtime.turn === undefined || this.lastRentTurn !== runtime.turn;
@@ -1602,9 +1945,13 @@ export class VirtualPagingEngine {
 		if (gateDecision.shouldFlush && analysis.candidates.length > 0) {
 			const toSweep = analysis.candidates.slice(sweepStart);
 			for (const c of toSweep) {
-				this.foldedMap[c.toolCallId] = c.ref.handle;
-				this.updateManifestStatus(c.ref.refId, "folded");
-				delete this.paidRent[c.toolCallId];
+				if (c.kind === "toolCall" && c.callArg) {
+					this.commitCallArgFold(c.callArg);
+				} else if (c.ref) {
+					this.foldedMap[c.toolCallId] = c.ref.handle;
+					this.updateManifestStatus(c.ref.refId, "folded");
+				}
+				clearCandidateRent(c);
 				reclaimedTokens += c.savingsTokens;
 				foldedInBatch += 1;
 			}
@@ -1612,7 +1959,7 @@ export class VirtualPagingEngine {
 				const r = Math.max(0.005, Math.min(1, Number.isFinite(runtime.cachePriceRatio) ? runtime.cachePriceRatio : 0.05));
 				for (let i = 0; i < sweepStart; i++) {
 					const c = analysis.candidates[i]!;
-					this.paidRent[c.toolCallId] = (this.paidRent[c.toolCallId] ?? 0) + r * c.savingsTokens;
+					addCandidateRent(c, r * c.savingsTokens);
 				}
 			}
 			if (this.config.schedulingPolicy === "lazysweep" && shouldAccrueRent && runtime.turn !== undefined) {
@@ -1626,7 +1973,7 @@ export class VirtualPagingEngine {
 			if (shouldAccrueRent) {
 				const r = Math.max(0.005, Math.min(1, Number.isFinite(runtime.cachePriceRatio) ? runtime.cachePriceRatio : 0.05));
 				for (const c of analysis.candidates) {
-					this.paidRent[c.toolCallId] = (this.paidRent[c.toolCallId] ?? 0) + r * c.savingsTokens;
+					addCandidateRent(c, r * c.savingsTokens);
 				}
 				if (runtime.turn !== undefined) {
 					this.lastRentTurn = runtime.turn;
@@ -1636,11 +1983,11 @@ export class VirtualPagingEngine {
 				} else {
 					this.saveCheckpoint();
 				}
-			} else if (prunedStaleRent) {
+			} else if (prunedStaleState) {
 				if (runtime.deferRentCheckpoint === true) this.checkpointDirty = true;
 				else this.saveCheckpoint();
 			}
-		} else if (prunedStaleRent) {
+		} else if (prunedStaleState) {
 			if (runtime.deferRentCheckpoint === true) this.checkpointDirty = true;
 			else this.saveCheckpoint();
 		}
@@ -1675,6 +2022,10 @@ export class VirtualPagingEngine {
 					});
 					projected[i] = foldedMsg;
 				}
+			} else if (msg.role === "assistant") {
+				const proj = this.projectAssistantMessage(msg);
+				if (proj.changed) didModify = true;
+				projected[i] = proj.projected;
 			} else {
 				projected[i] = msg;
 			}
@@ -1700,9 +2051,14 @@ export class VirtualPagingEngine {
 		let foldedInBatch = 0;
 
 		for (const c of analysis.candidates) {
-			this.foldedMap[c.toolCallId] = c.ref.handle;
-			this.updateManifestStatus(c.ref.refId, "folded");
-			delete this.paidRent[c.toolCallId];
+			if (c.kind === "toolCall" && c.callArg) {
+				this.commitCallArgFold(c.callArg);
+				delete this.paidCallArgRent[c.toolCallId];
+			} else if (c.ref) {
+				this.foldedMap[c.toolCallId] = c.ref.handle;
+				this.updateManifestStatus(c.ref.refId, "folded");
+				delete this.paidRent[c.toolCallId];
+			}
 			reclaimedTokens += c.savingsTokens;
 			foldedInBatch += 1;
 		}
@@ -1738,7 +2094,37 @@ export class VirtualPagingEngine {
 
 		const ref = this.refs[trimmed];
 		const buffered = ref ? (this.pendingRefWrites.get(trimmed)?.content ?? this.inMemoryRefText.get(trimmed)) : undefined;
-		if (!ref || (buffered === undefined && !existsSync(ref.filePath))) {
+		if (!ref) {
+			// Fallback to on-disk archived ref file (for compacted refs pruned from v4-paging.json).
+			if (/^(?:obs|call)_\d+$/.test(trimmed)) {
+				const diskPath = join(this.refsDir, `${trimmed}.txt`);
+				if (existsSync(diskPath)) {
+					const raw = readFileSync(diskPath, "utf8");
+					const allLines = raw.split("\n");
+					const total = allLines.length;
+					const s = Math.max(1, Math.floor(startLine ?? 1));
+					const e = Math.min(total, Math.floor(endLine ?? Math.min(total, s + 249)));
+					const body = allLines.slice(s - 1, e).join("\n");
+					return {
+						found: true,
+						isManifest: false,
+						refId: trimmed,
+						text: `[Ref #${trimmed} | archived | lines ${s}-${e} of ${total}]\n${body}`,
+						pinned: false,
+						faultRecorded: false,
+					};
+				}
+			}
+			return {
+				found: false,
+				isManifest: false,
+				refId: trimmed,
+				text: `Reference "${trimmed}" not found.`,
+				pinned: false,
+				faultRecorded: false,
+			};
+		}
+		if (buffered === undefined && !existsSync(ref.filePath)) {
 			return {
 				found: false,
 				isManifest: false,
@@ -1769,9 +2155,12 @@ export class VirtualPagingEngine {
 			}
 		}
 
-		// Cache-safe fault pinning: NEVER remove ref.toolCallId from foldedMap.
-		this.pinnedArtifacts.add(ref.artifactKey);
-		const faultRecorded = Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId);
+		// Cache-safe fault pinning: NEVER remove ref.toolCallId from foldedMap or foldedCallArgsMap.
+		const canPin = !isGenericFallbackArtifactKey(ref.artifactKey);
+		if (canPin) this.pinnedArtifacts.add(ref.artifactKey);
+		const faultRecorded =
+			Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId) ||
+			Object.prototype.hasOwnProperty.call(this.foldedCallArgsMap, ref.toolCallId);
 		if (faultRecorded) this.faultCount += 1;
 		this.updateManifestStatus(ref.refId, "pinned");
 		this.saveCheckpoint();

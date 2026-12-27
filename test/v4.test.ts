@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -9,10 +9,13 @@ import {
 	computeHotStartIndex,
 	evaluateBatchPagingGate,
 	evaluateLazySweepGate,
+	isGenericFallbackArtifactKey,
 	OwnCacheLcpMeter,
 	VirtualPagingEngine,
 	type PagingMessageLike,
 } from "../extensions/v4-paging.ts";
+import { planSurgicalCuration } from "../extensions/planner.ts";
+import type { ActiveEntry } from "../extensions/transcript.ts";
 
 describe("v4 Hybrid: Batch Break-Even Gate (R * c * B > (w - c) * S)", () => {
 	it("blocks below minBatchTokens and unprofitable flushes, fires on break-even and hard ceiling", () => {
@@ -492,5 +495,245 @@ describe("v4.3 LazySweep: Parameter-Free Rent-or-Buy Scheduler (arXiv:2612.28038
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("v6.9: Cold toolCall.arguments paging, generic pin self-heal, bounded checkpoints & summary coalescing", () => {
+	it("pages cold codemode/write/edit toolCall.arguments on flush, strips thoughtSignature, preserves errors/hot tail, and recalls losslessly via read_ref", () => {
+		const dir = mkdtempSync(join(tmpdir(), "sawtooth-v69-callargs-"));
+		try {
+			const eng = new VirtualPagingEngine(dir, {
+				schedulingPolicy: "fixed_horizon",
+				minFoldableTokens: 50,
+				minBatchTokens: 200,
+				hotWindowTurns: 1,
+				minHotWindowTurns: 1,
+			});
+			const bigScript = Array.from({ length: 120 }, (_, i) => `// step ${i}: const v${i} = "${"x".repeat(30)}";`).join("\n")
+				+ "\nconst secretToken = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz';\nreturn 'ok';";
+			const bigWrite = Array.from({ length: 100 }, (_, i) => `export const line_${i} = "${"w".repeat(30)}";`).join("\n");
+			const errScript = Array.from({ length: 100 }, (_, i) => `// err ${i}: ${"e".repeat(30)}`).join("\n");
+			const hotScript = Array.from({ length: 100 }, (_, i) => `// hot ${i}: ${"h".repeat(30)}`).join("\n");
+
+			eng.recordAndWrapToolResult({
+				toolCallId: "tc_cm_ok",
+				toolName: "codemode",
+				input: { code: bigScript },
+				content: [{ type: "text", text: "ok" }],
+			});
+			eng.recordAndWrapToolResult({
+				toolCallId: "tc_write_ok",
+				toolName: "write",
+				input: { path: "src/big.ts", content: bigWrite },
+				content: [{ type: "text", text: "Wrote 100 lines" }],
+			});
+			eng.recordAndWrapToolResult({
+				toolCallId: "tc_cm_err",
+				toolName: "codemode",
+				input: { code: errScript },
+				content: [{ type: "text", text: "SyntaxError: boom" }],
+				isError: true,
+			});
+			eng.recordAndWrapToolResult({
+				toolCallId: "tc_cm_hot",
+				toolName: "codemode",
+				input: { code: hotScript },
+				content: [{ type: "text", text: "ok" }],
+			});
+
+			const msgs: PagingMessageLike[] = [
+				{ role: "user", content: "Edit files" },
+				{
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "plan" },
+						{ type: "toolCall", id: "tc_cm_ok", name: "codemode", arguments: { code: bigScript }, thoughtSignature: "SIG_COLD_BLOB_12345" },
+					],
+				},
+				{ role: "toolResult", toolCallId: "tc_cm_ok", toolName: "codemode", content: [{ type: "text", text: "ok" }] },
+				{
+					role: "assistant",
+					content: [
+						{ type: "toolCall", id: "tc_write_ok", name: "write", arguments: { path: "src/big.ts", content: bigWrite } },
+					],
+				},
+				{ role: "toolResult", toolCallId: "tc_write_ok", toolName: "write", content: [{ type: "text", text: "Wrote 100 lines" }] },
+				{
+					role: "assistant",
+					content: [
+						{ type: "toolCall", id: "tc_cm_err", name: "codemode", arguments: { code: errScript }, thoughtSignature: "SIG_ERR_KEEP" },
+					],
+				},
+				{ role: "toolResult", toolCallId: "tc_cm_err", toolName: "codemode", isError: true, content: [{ type: "text", text: "SyntaxError: boom" }] },
+				{
+					role: "assistant",
+					content: [
+						{ type: "toolCall", id: "tc_cm_hot", name: "codemode", arguments: { code: hotScript }, thoughtSignature: "SIG_HOT_KEEP" },
+					],
+				},
+				{ role: "toolResult", toolCallId: "tc_cm_hot", toolName: "codemode", content: [{ type: "text", text: "ok" }] },
+			];
+
+			const proj = eng.projectMessages(msgs, {
+				contextWindow: 200_000,
+				cachePriceRatio: 0.1,
+				cacheWriteMultiplier: 1.0,
+				headSnapshotCache: false,
+				turn: 1,
+			});
+			assert.equal(proj.didFlush, true);
+			assert.equal(proj.foldedInBatch, 2, "only cold non-error codemode + write toolCalls should fold");
+			assert.equal(eng.getStats().foldedCallArgsCount, 2);
+
+			// 1) Cold codemode folded -> valid JS comment stub, thoughtSignature stripped for Gemini safety
+			const cmBlocks = proj.messages[1]!.content as Array<Record<string, unknown>>;
+			const cmCall = cmBlocks[1]!;
+			const cmCode = (cmCall.arguments as { code: string }).code;
+			assert.ok(cmCode.startsWith("// [Paged out #call_"), cmCode);
+			assert.equal("thoughtSignature" in cmCall, false, "thoughtSignature must be stripped on folded cold toolCall");
+			assert.equal(cmBlocks[0]!.type, "thinking", "sibling thinking block untouched");
+
+			// 2) Cold write folded -> path preserved, content stubbed
+			const wCall = (proj.messages[3]!.content as Array<Record<string, unknown>>)[0]!;
+			const wArgs = wCall.arguments as { path: string; content: string };
+			assert.equal(wArgs.path, "src/big.ts");
+			assert.ok(wArgs.content.startsWith("[Paged out #call_"), wArgs.content);
+
+			// 3) Error toolCall & hot-window toolCall remain completely untouched with signatures intact
+			const errCall = (proj.messages[5]!.content as Array<Record<string, unknown>>)[0]!;
+			assert.equal((errCall.arguments as { code: string }).code, errScript);
+			assert.equal(errCall.thoughtSignature, "SIG_ERR_KEEP");
+			const hotCall = (proj.messages[7]!.content as Array<Record<string, unknown>>)[0]!;
+			assert.equal((hotCall.arguments as { code: string }).code, hotScript);
+			assert.equal(hotCall.thoughtSignature, "SIG_HOT_KEEP");
+
+			// 4) Lossless recall via read_ref + secret redaction + prefix-cache monotonicity
+			const refId = cmCode.match(/#(call_\d+)/)![1]!;
+			const recalled = eng.pageInAndPin(refId, 1, 200);
+			assert.equal(recalled.found, true);
+			assert.equal(recalled.faultRecorded, true);
+			assert.ok(recalled.text.includes("step 0:"), "recalled script must contain original content");
+			assert.ok(!recalled.text.includes("ghp_1234567890"), "persisted call ref & handle must redact secrets");
+			assert.ok(!cmCode.includes("ghp_1234567890"), "folded stub handle must never leak secrets from summaryTarget");
+
+			// Reloading checkpoint preserves foldedCallArgsMap identically (0 cache drift)
+			const reloaded = new VirtualPagingEngine(dir, {
+				schedulingPolicy: "fixed_horizon",
+				minFoldableTokens: 50,
+				minBatchTokens: 200,
+				hotWindowTurns: 1,
+				minHotWindowTurns: 1,
+			});
+			const proj2 = reloaded.projectMessages(msgs, {
+				contextWindow: 200_000,
+				cachePriceRatio: 0.1,
+				cacheWriteMultiplier: 1.0,
+				headSnapshotCache: false,
+				turn: 2,
+			});
+			assert.equal(proj2.didFlush, false, "already-folded call args must not trigger re-flush");
+			assert.deepEqual(proj2.messages[1], proj.messages[1], "projected assistant message must be byte-identical across reload");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("never pins generic tool:* fallback keys and self-heals legacy pinned tool:codemode checkpoints", () => {
+		assert.equal(isGenericFallbackArtifactKey("tool:codemode"), true);
+		assert.equal(isGenericFallbackArtifactKey("codemode:abcd1234"), false);
+		const dir = mkdtempSync(join(tmpdir(), "sawtooth-v69-pinheal-"));
+		try {
+			const eng1 = new VirtualPagingEngine(dir);
+			eng1.saveCheckpoint();
+			const cpPath = join(dir, "v4-paging.json");
+			const poisoned = JSON.parse(readFileSync(cpPath, "utf8"));
+			poisoned.pinnedArtifacts = ["tool:codemode", "file:src/keep.ts"];
+			writeFileSync(cpPath, JSON.stringify(poisoned), "utf8");
+
+			const eng2 = new VirtualPagingEngine(dir);
+			assert.equal(eng2.getStats().pinnedCount, 1, "tool:codemode must be stripped while real file pin stays");
+			assert.equal(eng2.flushCheckpointIfDirty(), true, "self-heal must persist cleaned pinnedArtifacts");
+			const healed = JSON.parse(readFileSync(cpPath, "utf8"));
+			assert.deepEqual(healed.pinnedArtifacts, ["file:src/keep.ts"]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("bounds v4-paging.json manifest/refs across long sessions while preserving disk read_ref fallback", () => {
+		const dir = mkdtempSync(join(tmpdir(), "sawtooth-v69-prune-"));
+		try {
+			const eng = new VirtualPagingEngine(dir, { hotWindowTurns: 2, minHotWindowTurns: 1 });
+			let firstRefId = "";
+			for (let i = 1; i <= 360; i++) {
+				const rec = eng.recordAndWrapToolResult({
+					toolCallId: `tc_${i}`,
+					toolName: "bash",
+					input: { command: `echo run_${i}` },
+					content: [{ type: "text", text: `unique-payload-marker-${i}\n${"z".repeat(800)}` }],
+					deferCheckpoint: true,
+				});
+				if (i === 1) firstRefId = rec.refRecord!.refId;
+			}
+			eng.saveCheckpoint();
+			assert.equal(eng.getStats().manifestCount, 360);
+
+			// Simulate post-fold active transcript with only the last 2 messages live
+			const activeMsgs: PagingMessageLike[] = [
+				{ role: "user", content: "[Folded summary]" },
+				{ role: "assistant", content: "latest" },
+				{ role: "toolResult", toolCallId: "tc_360", toolName: "bash", content: [{ type: "text", text: "ok" }] },
+			];
+			eng.projectMessages(activeMsgs, {
+				contextWindow: 200_000,
+				cachePriceRatio: 0.1,
+				cacheWriteMultiplier: 1.0,
+				headSnapshotCache: false,
+				turn: 10,
+			});
+			eng.flushCheckpointIfDirty();
+
+			const cp = JSON.parse(readFileSync(join(dir, "v4-paging.json"), "utf8"));
+			assert.ok(cp.manifest.length <= 250, `manifest must be bounded <=250, got ${cp.manifest.length}`);
+			assert.ok(Object.keys(cp.refs).length <= 305, `refs must be bounded, got ${Object.keys(cp.refs).length}`);
+
+			// Even though obs_001 was pruned from cp.refs, disk fallback keeps read_ref 100% lossless!
+			assert.equal(cp.refs[firstRefId], undefined, "old compacted non-folded ref should be pruned from JSON");
+			const recalled = eng.pageInAndPin(firstRefId, 1, 10);
+			assert.equal(recalled.found, true);
+			assert.ok(recalled.text.includes("unique-payload-marker-1"), recalled.text);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("coalesces stacked leading summaries in planSurgicalCuration when >3 summaries accumulate", () => {
+		const makeSummary = (id: number, label: string): ActiveEntry => ({
+			id,
+			record: { id, kind: "message", role: "user", content: `Summary ${label}\n[raw #${id * 10}..#${id * 10 + 9} archived — recall via compact_context]` },
+			message: { role: "user", content: `Summary ${label}\n[raw #${id * 10}..#${id * 10 + 9} archived — recall via compact_context]`, timestamp: id } as ActiveEntry["message"],
+		});
+		const makeTurn = (id: number, role: "user" | "assistant", text: string): ActiveEntry => ({
+			id,
+			record: { id, kind: "message", role, content: text },
+			message: (role === "user"
+				? { role: "user", content: text, timestamp: id }
+				: { role: "assistant", content: [{ type: "text", text }], timestamp: id }) as ActiveEntry["message"],
+		});
+		const tail: ActiveEntry[] = [];
+		for (let i = 10; i < 26; i += 2) {
+			tail.push(makeTurn(i, "user", `task ${i} ${"u".repeat(200)}`));
+			tail.push(makeTurn(i + 1, "assistant", `answer ${i} ${"a".repeat(2000)}`));
+		}
+
+		// 3 stacked summaries -> still preserved (fold starts after summaries)
+		const with3 = [makeSummary(1, "A"), makeSummary(2, "B"), makeSummary(3, "C"), ...tail];
+		const plan3 = planSurgicalCuration(with3, 20_000, { headSnapshotCache: false });
+		assert.ok(!plan3.suggestedCallArg.includes("[1,"), `3 summaries should be preserved: ${plan3.suggestedCallArg}`);
+
+		// 4 stacked summaries -> coalesces from the very first summary (#1)!
+		const with4 = [makeSummary(1, "A"), makeSummary(2, "B"), makeSummary(3, "C"), makeSummary(4, "D"), ...tail];
+		const plan4 = planSurgicalCuration(with4, 20_000, { headSnapshotCache: false });
+		assert.ok(plan4.suggestedCallArg.includes("[1,"), `4+ stacked summaries must coalesce from #1: ${plan4.suggestedCallArg}`);
 	});
 });

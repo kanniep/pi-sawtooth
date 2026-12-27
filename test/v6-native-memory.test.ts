@@ -1478,10 +1478,10 @@ describe("v6.8 auto-symbol anchoring, same-session dedup, session !stale exclusi
 			assert.ok(fact.prov?.[0]?.startsWith("db.ts#getReviewQueue@"), JSON.stringify(fact.prov));
 			saveMemory(fact, slug.slug, { home, archiveSuperseded: true });
 
-			// Unrelated edit to db.ts keeps the memory MODIFIED-SYMBOL-PRESENT (not STALE!)
+			// Unrelated edit to db.ts (distinct byte length avoids same-ms stat-cache hit) keeps memory MODIFIED-SYMBOL-PRESENT
 			writeFileSync(
 				join(repo, "db.ts"),
-				"export function getReviewQueue(limit: number) { return limit; }\nexport function unrelatedHelper() { return 2; }\n",
+				"export function getReviewQueue(limit: number) { return limit; }\nexport function unrelatedHelper() { return 222; }\n",
 			);
 			const loaded = loadProjectAndGlobalMemories(slug.slug, home, false);
 			assert.equal(verifyMemory(loaded[0]!, repo), "MODIFIED-SYMBOL-PRESENT");

@@ -18,6 +18,7 @@ import {
 const PROTECTED_TAIL_CHARS = 96_000; // ~24k tokens Hot Tail (CADOC T_hot) kept raw & untouched
 const MIN_PROTECTED_TAIL_ENTRIES = 6;
 const MAX_PRESERVED_SUMMARY_TOKENS = 18_000; // AgentFold multi-scale rollup cap for stacked summaries
+const MAX_PRESERVED_SUMMARY_COUNT = 3; // Coalesce when >3 leading summaries stack up
 const MAX_TAIL_SURGICAL_BREAKEVEN_TURNS = 15; // Yang et al. Eq. 2: R* <= 15 turns
 const MAX_TAIL_SURGICAL_REBUILD_TOKENS = 38_000; // Max S_after for tail-surgical before sawtooth fold dominates
 
@@ -257,7 +258,9 @@ export function planSurgicalCuration(
 		preservedPrefixIdx += 1;
 	}
 	const foldStartIdx =
-		headSnapshotCache || preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS
+		headSnapshotCache ||
+		preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS ||
+		preservedPrefixIdx > MAX_PRESERVED_SUMMARY_COUNT
 			? 0
 			: Math.min(preservedPrefixIdx, Math.max(0, curatable.length - 1));
 
