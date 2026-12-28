@@ -459,16 +459,18 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 	const shaveStr = formatCompactTokens(excessTok);
 	const esc = resolved.escalationNote ? "\n" + resolved.escalationNote : "";
 	if (gateActive) {
-		return `${line}\n[m] CURATE GATE (target <${SOFT_PCT_LABEL}, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) first${esc}`;
+		return `${line}\n[m] CURATE GATE (target <${SOFT_PCT_LABEL}, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) to your next codemode work call (0 extra turns; do not spend a standalone fold turn)${esc}`;
 	}
 	const softFloorTok = Math.round(meta.contextWindow * SOFT_BUDGET_RATIO);
 	const overLabel =
 		ctxTok >= budTok
-			? `OVER ${SOFT_PCT_LABEL}`
+			? ctxTok >= softFloorTok
+				? `OVER ${SOFT_PCT_LABEL}`
+				: `OVER ${((budTok / Math.max(1, meta.contextWindow)) * 100).toFixed(1)}%`
 			: ctxTok >= softFloorTok
 				? `OVER ${SOFT_PCT_LABEL} (ski-rental)`
 				: "SKI-RENTAL";
-	return `${line}\n[m] ${overLabel} (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) in next call (0 extra turns)${esc}`;
+	return `${line}\n[m] ${overLabel} (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) to your next codemode work call (0 extra turns; avoid standalone fold turns)${esc}`;
 }
 
 const SingleEditSchema = Type.Object({
@@ -1201,7 +1203,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		}
 		const hardGateTokens = Math.min(
 			Math.round(win * 0.85),
-			Math.max(softBudgetTokens + 25_000, Math.round(softBudgetTokens * (0.20 / 0.15))),
+			Math.max(softBudgetTokens + 40_000, Math.round(softBudgetTokens * 1.45)),
 		);
 		const targetPostPruneTokens = Math.min(
 			Math.round(softBudgetTokens * 0.72),
@@ -1252,6 +1254,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		lastNudgeTurn = null;
 		lastNudgeReason = "voluntary";
 		lastFoldSummaryChars = 0;
+		singleCodemodeRun = 0;
 		observedFoldCount = 0;
 		lastIndexedEntryId = -1;
 		recentCommands = [];
@@ -2310,22 +2313,25 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		// At 60% response rate → ~19.7% turn reduction. Fires every 3rd single-call turn after run >= 3.
 		if (event.toolName === "codemode" && !evAny.isError && !evAny.parentToolCallId) {
 			const codeStr = typeof evAny.input?.code === "string" ? evAny.input.code : "";
-			const awaitToolCalls = (codeStr.match(/await\s+tools\./g) || []).length;
-			const hasPromiseAll = /Promise\.all/.test(codeStr);
-			const isBatched = awaitToolCalls > 1 || hasPromiseAll;
+			const toolCallRefs = (codeStr.match(/\btools\.\w+\s*\(/g) || []).length;
+			const hasBatchConstruct = /Promise\.all(?:Settled)?\b|\b(?:for|while)\s*\([^)]*\)[\s\S]{0,160}\btools\.\w+\s*\(/.test(codeStr);
+			const isBatched = toolCallRefs > 1 || hasBatchConstruct;
 			if (isBatched) {
 				singleCodemodeRun = 0;
 			} else {
 				singleCodemodeRun++;
 				const nudgeInterval = singleCodemodeRun > 6 ? 2 : 3;
 				if (singleCodemodeRun >= 3 && singleCodemodeRun % nudgeInterval === 0) {
-					const toolMatch = codeStr.match(/await\s+tools\.(\w+)/);
+					const toolMatch = codeStr.match(/\btools\.(\w+)\s*\(/);
 					const toolHint = toolMatch ? ` (e.g. combine ${toolMatch[1]} calls)` : "";
 					const nudge = `\n[sawtooth] ${singleCodemodeRun} single-call turns in a row${toolHint} — batch independent calls via Promise.all in one codemode script to cut round-trips ~50%.`;
 					if (Array.isArray(currentContent) && currentContent.length > 0) {
 						const last = currentContent[currentContent.length - 1] as { type?: string; text?: string };
 						if (last && last.type === "text" && typeof last.text === "string") {
-							last.text += nudge;
+							const cloned = currentContent.slice();
+							cloned[cloned.length - 1] = { ...last, text: last.text + nudge };
+							replacedContent = cloned as typeof replacedContent;
+							currentContent = cloned;
 						}
 					}
 				}
@@ -2693,11 +2699,15 @@ let lastAutoFrameTurn: number | undefined = undefined;
 
 	function attemptAutoFrameFold(ctx: ExtensionContext, m: SawtoothBackend): void {
 		const entries = m.getActiveEntries(ctx.model);
+		const effBudget = computeEffectiveBudget(m.meta, entries, ctx.model);
 		const plan = planAutoFrameFold(entries, computeAdaptiveMinBatchTokens(m.meta.contextWindow ?? 0), {
 			resetAdvised,
 			stagedThisTurn,
 			turn: m.meta.turn,
 			lastAutoFrameTurn,
+			penaltyFactor: computeCachePenaltyFactor(ctx.model, observedBilledCacheWrite),
+			headSnapshotCache: useHeadSnapshotCache(ctx.model),
+			softBudgetTokens: effBudget.softBudgetTokens,
 		});
 		if (!plan) return;
 		const summary = enrichSummaryWithFolioL2("[Auto-frame] topic shift; cold exploration span folded (lossless recall via read_ref)", entries, [plan.start, plan.end]);
@@ -2863,6 +2873,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 
 		const runPagingAndLcp = (msgs: AgentMessage[]): { messages: AgentMessage[]; changed: boolean } => {
 			const win = m.meta.contextWindow ?? ctx.model?.contextWindow ?? 0;
+			const effBudget = computeEffectiveBudget(m.meta, m.getActiveEntries(ctx.model), ctx.model);
 			const pagingRuntime = {
 				contextWindow: win,
 				cachePriceRatio,
@@ -2872,6 +2883,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				turn: m.meta.turn,
 				deferRentCheckpoint: true,
 				thinkingBilledInPrompt: ctx.model?.provider !== "google",
+				softBudgetTokens: effBudget.softBudgetTokens,
+				growthPerTurn: growthEmaTokens,
 			};
 			let proj = pe.projectMessages(
 				msgs as unknown as Array<AgentMessage & { toolCallId?: string; toolName?: string }>,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { decideFrameFold, planAutoFrameFold } from "../extensions/index.ts";
+import { decideFrameFold, evaluateLazySweepGate, planAutoFrameFold } from "../extensions/index.ts";
 import type { ActiveEntry } from "../extensions/transcript.ts";
 
 function makeEntry(
@@ -75,5 +75,74 @@ describe("v5.3 headless automation: conservative auto-frame planner", () => {
 				assert.ok(plan.end < entries[entries.length - 1]!.id, "n=" + n + " must leave a hot tail");
 			}
 		}
+	});
+
+	it("blocks premature auto-frame cache busts via break-even & low-fill gates on head-snapshot models", () => {
+		// Reproduces turn-1309 bug: 29.8k ctx on Gemini (19x penalty, headSnapshotCache=true, 90k softBudget)
+		const entries: ActiveEntry[] = [makeEntry(0, "user", "[Condensed] prior")];
+		for (let i = 1; i <= 12; i++) {
+			entries.push(makeEntry(i, "assistant", [{ type: "text", text: "x".repeat(8_000) }])); // ~2k tok each -> ~24k total
+		}
+		// Low fill (<55% of 90k softBudget) -> must NOT bust cache
+		assert.equal(
+			planAutoFrameFold(entries, 1_000, {
+				...fresh,
+				penaltyFactor: 19,
+				headSnapshotCache: true,
+				softBudgetTokens: 90_000,
+			}),
+			null,
+			"must not auto-frame below 55% of soft budget",
+		);
+
+		// High fill but terrible break-even (retained 40k, folding 10k at 19x -> break-even 76 turns > 15)
+		const heavyTail: ActiveEntry[] = [makeEntry(0, "user", "[Condensed] prior")];
+		for (let i = 1; i <= 5; i++) heavyTail.push(makeEntry(i, "assistant", [{ type: "text", text: "a".repeat(8_000) }])); // 10k cold
+		for (let i = 6; i <= 12; i++) heavyTail.push(makeEntry(i, "assistant", [{ type: "text", text: "b".repeat(24_000) }])); // 42k hot tail
+		assert.equal(
+			planAutoFrameFold(heavyTail, 1_000, {
+				...fresh,
+				penaltyFactor: 19,
+				headSnapshotCache: true,
+				softBudgetTokens: 80_000,
+			}),
+			null,
+			"must block auto-frame when head-snapshot break-even exceeds 15 turns",
+		);
+	});
+
+	it("coordinates LazySweep with upcoming Sawtooth fold to prevent double cache-busts", () => {
+		const cands = [
+			{ toolCallId: "tc1", savingsTokens: 15_000, paidRentTokens: 80_000, retainedAfterTokens: 60_000 },
+		];
+		// Head-snapshot cache at 75% of 90k soft budget (68k) -> defer standalone sweep to the upcoming fold!
+		const deferred = evaluateLazySweepGate({
+			candidates: cands,
+			totalTokens: 68_000,
+			contextWindow: 1_048_576,
+			cachePriceRatio: 0.05,
+			cacheWriteMultiplier: 1.0,
+			hardCeilingRatio: 0.85,
+			softBudgetTokens: 90_000,
+			growthPerTurn: 3_000,
+			headSnapshotCache: true,
+		});
+		assert.equal(deferred.shouldFlush, false);
+		assert.equal(deferred.reason, "deferred_near_fold");
+
+		// Hard ceiling always bypasses fold deferral for safety
+		const emergency = evaluateLazySweepGate({
+			candidates: cands,
+			totalTokens: 920_000,
+			contextWindow: 1_048_576,
+			cachePriceRatio: 0.05,
+			cacheWriteMultiplier: 1.0,
+			hardCeilingRatio: 0.85,
+			softBudgetTokens: 90_000,
+			growthPerTurn: 3_000,
+			headSnapshotCache: true,
+		});
+		assert.equal(emergency.shouldFlush, true);
+		assert.equal(emergency.reason, "hard_ceiling");
 	});
 });

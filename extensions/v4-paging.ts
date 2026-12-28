@@ -122,7 +122,7 @@ export interface BatchGateInput {
 
 export interface BatchGateDecision {
 	shouldFlush: boolean;
-	reason: "no_candidates" | "below_min_batch" | "hard_ceiling" | "break_even" | "not_profitable" | "lazysweep_rent" | "rent_accruing";
+	reason: "no_candidates" | "below_min_batch" | "hard_ceiling" | "break_even" | "not_profitable" | "lazysweep_rent" | "rent_accruing" | "deferred_near_fold";
 	coldTokensB: number;
 	suffixTokensS: number;
 	totalTokens: number;
@@ -152,6 +152,12 @@ export interface LazySweepGateInput {
 	cacheWriteMultiplier: number;
 	hardCeilingRatio: number;
 	maxPaybackTurns?: number;
+	/** Optional active Sawtooth soft budget for fold-coordinated deferral (avoids double cache-bust). */
+	softBudgetTokens?: number;
+	/** Optional EMA prompt growth per turn used to estimate turns until next Sawtooth fold. */
+	growthPerTurn?: number;
+	/** True on head-snapshot cache models where standalone LazySweep pays a full prompt rebuild. */
+	headSnapshotCache?: boolean;
 }
 
 export interface PagingRuntimeInfo {
@@ -169,6 +175,10 @@ export interface PagingRuntimeInfo {
 	 * text is not sent back in subsequent prompt turns.
 	 */
 	thinkingBilledInPrompt?: boolean;
+	/** Active Sawtooth soft budget in tokens so LazySweep defers instead of double-busting right before a fold. */
+	softBudgetTokens?: number;
+	/** Observed EMA prompt growth per turn for fold-horizon payback capping. */
+	growthPerTurn?: number;
 }
 
 export interface RecordToolResultInput {
@@ -560,6 +570,32 @@ export function evaluateLazySweepGate(input: LazySweepGateInput): BatchGateDecis
 		};
 	}
 
+	// Fold-coordinated deferral: avoid paying a standalone LazySweep cache bust right before
+	// an imminent Sawtooth compact_context fold (eliminates double cache-bust on head-snapshot caches).
+	let effectiveMaxPayback = input.maxPaybackTurns;
+	if (input.softBudgetTokens != null && input.softBudgetTokens > 0) {
+		if (input.headSnapshotCache && input.totalTokens >= input.softBudgetTokens * 0.65) {
+			return {
+				shouldFlush: false,
+				reason: "deferred_near_fold",
+				coldTokensB: suffixCold[0]!,
+				suffixTokensS: Math.max(0, cands[0]!.retainedAfterTokens),
+				totalTokens: input.totalTokens,
+				contextWindow: input.contextWindow,
+				expectedSavings: suffixRent[0]!,
+				recomputePenalty: fullPenalty,
+			};
+		}
+		const headroom = Math.max(0, input.softBudgetTokens - input.totalTokens);
+		const growth = Math.max(1_000, input.growthPerTurn ?? 2_500);
+		const estTurnsToFold = headroom / growth;
+		const horizonCap = Math.max(2, Math.floor(estTurnsToFold * 0.75));
+		effectiveMaxPayback =
+			effectiveMaxPayback != null && effectiveMaxPayback > 0
+				? Math.min(effectiveMaxPayback, horizonCap)
+				: horizonCap;
+	}
+
 	for (let j = 0; j < n; j++) {
 		const R = suffixRent[j]!;
 		const B = suffixCold[j]!;
@@ -567,9 +603,9 @@ export function evaluateLazySweepGate(input: LazySweepGateInput): BatchGateDecis
 		const K = rewriteRate * A;
 		const tol = Math.max(1e-9, K * 1e-9);
 		const paybackOk =
-			input.maxPaybackTurns == null || input.maxPaybackTurns <= 0
+			effectiveMaxPayback == null || effectiveMaxPayback <= 0
 				? true
-				: r * B > 0 && K <= input.maxPaybackTurns * r * B + tol;
+				: r * B > 0 && K <= effectiveMaxPayback * r * B + tol;
 		if (R + tol >= K && paybackOk) {
 			return {
 				shouldFlush: true,
@@ -1987,6 +2023,9 @@ export class VirtualPagingEngine {
 					cacheWriteMultiplier: runtime.cacheWriteMultiplier,
 					hardCeilingRatio: this.config.hardCeilingRatio,
 					maxPaybackTurns: this.config.maxPaybackTurns,
+					softBudgetTokens: runtime.softBudgetTokens,
+					growthPerTurn: runtime.growthPerTurn,
+					headSnapshotCache: runtime.headSnapshotCache,
 				});
 			}
 			return evaluateBatchPagingGate({

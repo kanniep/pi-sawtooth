@@ -15,9 +15,9 @@ import {
 	computeBreakEvenTurns,
 } from "./economics.ts";
 
-const PROTECTED_TAIL_CHARS = 64_000; // ~16k tokens Hot Tail (v6.14: tighter for deeper savings)
+const PROTECTED_TAIL_CHARS = 32_000; // ~8k tokens Hot Tail — lowers post-fold landing floor P (~40k -> ~22-26k)
 const MIN_PROTECTED_TAIL_ENTRIES = 6;
-const MAX_PRESERVED_SUMMARY_TOKENS = 18_000; // AgentFold multi-scale rollup cap for stacked summaries
+const MAX_PRESERVED_SUMMARY_TOKENS = 10_000; // AgentFold multi-scale rollup cap for stacked summaries
 const MAX_PRESERVED_SUMMARY_COUNT = 3; // Coalesce when >3 leading summaries stack up
 const MAX_TAIL_SURGICAL_BREAKEVEN_TURNS = 15; // Yang et al. Eq. 2: R* <= 15 turns
 const MAX_TAIL_SURGICAL_REBUILD_TOKENS = 38_000; // Max S_after for tail-surgical before sawtooth fold dominates
@@ -188,6 +188,14 @@ export interface AutoFrameOptions {
 	turn: number;
 	lastAutoFrameTurn?: number;
 	cooldownTurns?: number;
+	/** Cache-miss penalty factor (1-c)/c; when provided, enforces explicit break-even gating. */
+	penaltyFactor?: number;
+	/** True on head-snapshot cache providers (e.g. Gemini) where any fold rebuilds full retained prompt. */
+	headSnapshotCache?: boolean;
+	/** Active soft budget in tokens; prevents premature auto-frame busts at low context fill. */
+	softBudgetTokens?: number;
+	/** Maximum allowable break-even turns for an automatic topic-shift fold (default 15). */
+	maxBreakEvenTurns?: number;
 }
 
 /**
@@ -214,10 +222,25 @@ export function planAutoFrameFold(
 	const endId = entries[cutoffIdx]!.id;
 	if (endId < startId) return null;
 	if (!decideFrameFold(entries, startId, endId)) return null;
-	const spanTok = entries
-		.filter((e) => e.id >= startId && e.id <= endId)
-		.reduce((s, e) => s + estimateTokensFromChars(entryTextPreview(e).chars), 0);
+	let spanTok = 0;
+	let totalTok = 0;
+	let suffixTok = 0;
+	for (const e of entries) {
+		const tok = estimateTokensFromChars(entryTextPreview(e).chars);
+		totalTok += tok;
+		if (e.id >= startId && e.id <= endId) spanTok += tok;
+		else if (e.id > endId) suffixTok += tok;
+	}
 	if (spanTok < 2 * minBatchTokens) return null;
+	if (opts.softBudgetTokens != null && opts.softBudgetTokens > 0 && totalTok < Math.round(opts.softBudgetTokens * 0.55)) {
+		return null;
+	}
+	if (opts.penaltyFactor != null && Number.isFinite(opts.penaltyFactor) && opts.penaltyFactor > 0) {
+		const retainedAfter = opts.headSnapshotCache ? Math.max(0, totalTok - spanTok) : suffixTok;
+		const breakEven = computeBreakEvenTurns(spanTok, retainedAfter, opts.penaltyFactor);
+		const maxBe = opts.maxBreakEvenTurns ?? MAX_TAIL_SURGICAL_BREAKEVEN_TURNS;
+		if (breakEven > maxBe) return null;
+	}
 	return { start: startId, end: endId };
 }
 

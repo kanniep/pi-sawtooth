@@ -25,9 +25,9 @@ function mkEntry(id: number, role: "user" | "assistant" | "toolResult", content:
 }
 
 describe("v3 Mechanism 1: EOQ / Ski-Rental Trigger + w-Aware Cold-Cache Rule", () => {
-	it("computes EOQ soft budget: enforces 15% floor on 1M (avoiding premature 110k folds) and fixes 200k premature folding", () => {
+	it("computes EOQ soft budget: tracks true model-aware EOQ on 1M (~65k GLM, ~85-95k Gemini/Qwen, ~110-130k DeepSeek) and fixes 200k premature folding", () => {
 		const landing = estimateLandingTokens({ retainedHotTailTokens: 20_000 }); // ~25k (3k static + 20k tail + 2k dossier)
-		// 1M Gemini/Qwen (h=0.05, w=1.0, g=3.2k): raw EOQ ~ 90k, floored at 15% (157,286) to avoid extra fold overhead
+		// 1M Gemini/Qwen (h=0.05, w=1.0, g=3.2k): EOQ ~ 85-95k (not clamped up to 157k)
 		const neon = computeEoqSoftBudget({
 			contextWindow: 1_048_576,
 			landingTokens: landing,
@@ -37,9 +37,29 @@ describe("v3 Mechanism 1: EOQ / Ski-Rental Trigger + w-Aware Cold-Cache Rule", (
 			hasModelPricing: true,
 		});
 		assert.ok(neon.eoqOptimumTokens >= 75_000 && neon.eoqOptimumTokens <= 110_000, `expected ~90k raw EOQ on 1M, got ${neon.eoqOptimumTokens}`);
-		assert.equal(neon.softBudgetTokens, Math.round(1_048_576 * 0.15), "1M EOQ budget must enforce 15% floor (157k)");
+		assert.equal(neon.softBudgetTokens, neon.eoqOptimumTokens, "1M EOQ budget must track economic optimum instead of clamping to 157k");
+
+		// 1M GLM (h=0.186, weak cache discount) folds earlier (~65k floor) than DeepSeek (h=0.02, strong cache discount ~125k)
+		const glm = computeEoqSoftBudget({
+			contextWindow: 1_048_576,
+			landingTokens: landing,
+			growthPerTurn: 3_200,
+			cacheDiscount: 0.186,
+			cacheWriteRatio: 1.0,
+			hasModelPricing: true,
+		});
+		const deepseek = computeEoqSoftBudget({
+			contextWindow: 1_048_576,
+			landingTokens: landing,
+			growthPerTurn: 3_200,
+			cacheDiscount: 0.02,
+			cacheWriteRatio: 1.0,
+			hasModelPricing: true,
+		});
+		assert.ok(glm.softBudgetTokens < neon.softBudgetTokens, `GLM (${glm.softBudgetTokens}) must fold earlier than Gemini (${neon.softBudgetTokens})`);
+		assert.ok(neon.softBudgetTokens < deepseek.softBudgetTokens, `Gemini (${neon.softBudgetTokens}) must fold earlier than DeepSeek (${deepseek.softBudgetTokens})`);
 		// A includes summary output + refetch + overhead (ContextPilot o*sigma_o term), not just w*s.
-		assert.ok(neon.foldRewriteCostTokens >= 30_000, `A must include summary/refetch terms, got ${neon.foldRewriteCostTokens}`);
+		assert.ok(neon.foldRewriteCostTokens >= 28_000, `A must include summary/refetch terms, got ${neon.foldRewriteCostTokens}`);
 		assert.ok(neon.breakEvenCalls >= 8 && neon.breakEvenCalls <= 14, `expected ~10-call break-even, got ${neon.breakEvenCalls}`);
 
 		// 200k Claude (h=0.05, w=1.25, g=3.2k): EOQ ~ 96k >> 30k (static 15% of 200k)
@@ -235,6 +255,40 @@ describe("v3 Mechanism 3: Pre-Insertion Verified Deterministic Log Reduction (EP
 			).join("\n");
 			assert.ok(Buffer.byteLength(prose, "utf8") > 4096 && Buffer.byteLength(prose, "utf8") < 16384);
 			assert.equal(reduceBulkyShellOutput("bash", prose, { archiveDir: dir }), null);
+
+			// Pi-Bolt "Wall time ..." envelope around JSON must NOT break JSON detection
+			const wrappedJson = `Wall time 1.2 seconds\nOutput:\n${jsonArr}`;
+			assert.equal(reduceBulkyShellOutput("bash", wrappedJson, { archiveDir: dir }), null, "Pi-Bolt Wall time prefix must not defeat JSON skip");
+
+			// ketch scrape / YAML frontmatter markdown + tables must skip EPR
+			const scrapedMd = [
+				"---",
+				"url: https://example.com/filing-2026",
+				"title: Q4 Report",
+				"words: 1200",
+				"---",
+				"# Annual Filing",
+				...Array.from({ length: 85 }, (_, i) => `| Item ${i} | ${(i * 123.45).toFixed(2)} | Category ${i % 7} | Notes for line ${i} |`),
+			].join("\n");
+			assert.ok(Buffer.byteLength(scrapedMd, "utf8") > 4096);
+			assert.equal(reduceBulkyShellOutput("bash", scrapedMd, { archiveDir: dir }), null, "scraped markdown with frontmatter/tables must skip EPR");
+
+			// Unified git diff must skip EPR
+			const gitDiff = [
+				"diff --git a/src/a.ts b/src/a.ts",
+				"@@ -1,20 +1,22 @@",
+				...Array.from({ length: 80 }, (_, i) => `+const line_${i} = computeValue(${i}, "delta payload text for diff");`),
+				"diff --git a/src/b.ts b/src/b.ts",
+				"@@ -10,5 +10,6 @@",
+				"+export const ok = true;",
+			].join("\n");
+			assert.ok(Buffer.byteLength(gitDiff, "utf8") > 4096);
+			assert.equal(reduceBulkyShellOutput("bash", gitDiff, { archiveDir: dir }), null, "git diff must skip EPR");
+
+			// UTF-8 multi-byte (Thai) short output (<3500 chars despite >6KB UTF-8 bytes) must skip EPR
+			const thaiShort = Array.from({ length: 45 }, (_, i) => `[info] บันทึกรายการที่ ${i}: ตรวจสอบข้อมูลการเงินและภาษีสำหรับรอบบัญชี`).join("\n");
+			assert.ok(Buffer.byteLength(thaiShort, "utf8") > 6000 && thaiShort.length < 3500);
+			assert.equal(reduceBulkyShellOutput("bash", thaiShort, { archiveDir: dir }), null, "short UTF-8 Thai output must skip EPR");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -261,13 +315,11 @@ describe("v3 Mechanism 3: Pre-Insertion Verified Deterministic Log Reduction (EP
 			assert.ok(archived.split("\n").length > 4, "single-line JSON must be pretty-printed in archive for line-range slicing");
 			assert.ok(archived.includes("routeHandler_419"), "archive must preserve full payload losslessly");
 
-			// Error outputs and <512B outputs are never reduced
+			// Error outputs and <16KiB outputs are never reduced (prevents codemode boomerangs)
 			assert.equal(reduceBulkyCodemodeOutput(`Script failed\nOutput:\n${"x".repeat(30_000)}`, { archiveDir: dir }), null);
 			assert.equal(reduceBulkyCodemodeOutput(raw, { archiveDir: dir, isError: true }), null);
 			assert.equal(reduceBulkyCodemodeOutput(`Script completed\nOutput:\n${"x".repeat(400)}`, { archiveDir: dir }), null);
-			// v6.14: 512B-24KB outputs now also EPR'd (lowered threshold for deeper savings)
-			const midRes = reduceBulkyCodemodeOutput(`Script completed\nOutput:\n${"x".repeat(12_000)}`, { archiveDir: dir });
-			assert.ok(midRes !== null, "12KB output must now be EPR'd at 512B threshold");
+			assert.equal(reduceBulkyCodemodeOutput(`Script completed\nOutput:\n${"x".repeat(12_000)}`, { archiveDir: dir }), null, "12KB codemode output must stay raw verbatim below 16KiB floor");
 
 			// v6.11: multi-line strings inside JSON objects expand to real unescaped sliceable lines (no single-line L5-5 bug)
 			assert.ok(archived.includes("=== [bigFile] (") || archived.includes("=== ["), "archive must render readable key section headers");

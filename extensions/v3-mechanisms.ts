@@ -67,9 +67,9 @@ export function computeEoqSoftBudget(input: EoqBudgetInput): EoqBudgetResult {
 	const outRatio = Math.max(1, Number.isFinite(input.outputInputRatio) ? input.outputInputRatio! : 4.0);
 	const refetch = Math.max(0, Math.round(input.expectedRefetchTokens ?? 0));
 	const overhead = Math.max(0, Math.round(input.foldOverheadTokens ?? FOLD_GENERATION_OVERHEAD_TOKENS));
-	// ContextPilot: A = r*S + o*sigma_o + w*sigma + (w-r)*S_r + P. Our landing s = sigma,
-	// summaryOut*outRatio = o*sigma_o, refetch models post-fold tool-result growth.
-	const A = Math.round(w * s + summaryOut * outRatio + refetch + overhead);
+	// ContextPilot: incremental cache-rebuild penalty on landing s is (w - h) * s (since
+	// h * s would have been paid as cache-read anyway), plus summary output, refetch, overhead.
+	const A = Math.round(Math.max(0, w - h) * s + summaryOut * outRatio + refetch + overhead);
 	const eoqOptimumTokens = Math.round(s + Math.sqrt((2 * g * A) / h));
 	const excessPerTurn = Math.max(1, eoqOptimumTokens - s);
 	const breakEvenCalls = Math.max(1, Math.ceil(A / Math.max(1, h * excessPerTurn)));
@@ -106,11 +106,12 @@ export function computeEoqSoftBudget(input: EoqBudgetInput): EoqBudgetResult {
 			source: "eoq",
 		};
 	}
-	// Never fold below 15% of window on any tier (avoids premature 110k folds on 1M-class models
-	// where live fold overhead ~$0.32 outweighs 5% cache-read savings). Allow EOQ to hold higher
-	// (up to 25% on >=400k ultra-cheap caches, up to 55% on <=256k windows like 200k Claude).
+	// On >=400k windows (e.g. 1M Gemini/Qwen/GLM/DeepSeek), do NOT force a 15% (157k) floor
+	// above the EOQ optimum — let EOQ drive the fold trigger (~65k GLM, ~85-95k Gemini/Qwen,
+	// ~110k DeepSeek) while guaranteeing at least +25k reclaimable headroom above landing s.
+	// On <=256k windows (e.g. 200k Claude), keep the 15% floor (30k) and allow EOQ up to 55%.
 	const upperCap = win >= 400_000 ? Math.round(win * 0.25) : Math.round(win * 0.55);
-	const lowerFloor = Math.round(win * 0.15);
+	const lowerFloor = win >= 400_000 ? Math.max(s + 25_000, 65_000) : Math.round(win * 0.15);
 	// Finite-horizon guard: if too few calls remain to amortize the fold, defer by raising the
 	// soft budget to the window-safe ceiling instead of triggering a late net-negative fold.
 	// Do not clamp the deferred budget by the normal 15% cap, otherwise the guard is a no-op on 1M.
@@ -119,7 +120,7 @@ export function computeEoqSoftBudget(input: EoqBudgetInput): EoqBudgetResult {
 		: Math.max(lowerFloor, Math.min(upperCap, eoqOptimumTokens));
 	const hardGateTokens = Math.min(
 		Math.round(win * 0.85),
-		Math.max(softBudgetTokens + 25_000, Math.round(softBudgetTokens * (0.20 / 0.15))),
+		Math.max(softBudgetTokens + 40_000, Math.round(softBudgetTokens * 1.45)),
 	);
 	const targetPostPruneTokens = Math.min(Math.round(softBudgetTokens * 0.72), Math.max(s, 28_000));
 
@@ -459,11 +460,13 @@ export function findUnverifiedSummarySymbols(
 
 // ---- 3. Pre-Insertion Verified Deterministic Log Reduction (SoL-Pi EPR-lite) ---- //
 
-export const EPR_MIN_BYTES = 512;
-export const CODEMODE_EPR_MIN_BYTES = 512;
+export const EPR_MIN_BYTES = 4_096;
+export const EPR_MIN_CHARS = 3_500; // Prevents UTF-8 non-ASCII (e.g. Thai/CJK at ~2.5-3B/char) from shredding short outputs
+export const CODEMODE_EPR_MIN_BYTES = 16_384;
 const EPR_MAX_RATIO = 0.60; // Require >= 40% reduction; otherwise return raw verbatim
-const EPR_JSON_SKIP_MAX_BYTES = 24_576;
-const EPR_PROSE_SKIP_MAX_BYTES = 16_384;
+const EPR_JSON_SKIP_MAX_BYTES = 32_768;
+const EPR_PROSE_SKIP_MAX_BYTES = 32_768;
+const EPR_PROSE_SKIP_MAX_CHARS = 24_000;
 const SIGNAL_LINE_RE = /\b(?:error|fail(?:ed|ure|s)?|exception|assert(?:ion)?|traceback|warning|warn|pass(?:ed|ing)?|exit\s*code|not\s+ok|ok\s+\d+|expected|received|diff|typeerror|syntaxerror|referenceerror|err_[a-z0-9_]+|summary|tests?\s+\d+)\b|[✗×✓]/i;
 const LOG_NOISE_LINE_RE =
 	/^\s*(?:[✔✓✗✖×]|\[?(?:info|debug|trace|warn|notice|ok|pass|fail|skip|verbose)\]?\b|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}|\d{2}:\d{2}:\d{2}|ok\s+\d+|not\s+ok\s+\d+|\+\s|npm\s|yarn\s|pnpm\s|cargo\s|gcc\s|clang\s|tsc\s|compiling\b|building\b|downloading\b|fetching\b|installing\b|unpacking\b|step\s+\d+\/\d+|#\d+\s+(?:DONE|CACHED|\d+\.\d+))/i;
@@ -473,9 +476,28 @@ const PRETTY_JSON_LINE_RE = /^\s*(?:"[^"\\]*(?:\\.[^"\\]*)*"\s*:|[\[\]{}],?$|(?:
  * Detect structured data payloads (JSON, JSONL, or non-repetitive markdown/tables/reports)
  * where stripping middle lines forces an immediate boomerang re-read of the archived file.
  */
+/** Strip Pi-Bolt / runner metadata envelope lines ("Wall time ...", "Exit code ...", "Output:") before inspecting payload shape. */
+function stripShellEnvelope(rawText: string): string {
+	const lines = rawText.split("\n");
+	let start = 0;
+	while (start < Math.min(6, lines.length)) {
+		const t = lines[start]!.trim();
+		if (!t || /^(?:Wall time\s+[\d.]+\s*(?:s|sec(?:ond)?s?)|Exit code\s*:?\s*-?\d+|Script completed|Output\s*:)$/i.test(t)) {
+			start++;
+		} else {
+			break;
+		}
+	}
+	return start > 0 ? lines.slice(start).join("\n") : rawText;
+}
+
 function isStructuredDataShellOutput(rawText: string, lines: readonly string[], rawBytes: number): boolean {
+	const body = stripShellEnvelope(rawText);
+	const bodyLines = body === rawText ? lines : body.split("\n");
+	const trimmed = body.trim();
+	const nonEmpty = bodyLines.map((l) => l.trim()).filter((l) => l.length > 0);
+
 	if (rawBytes <= EPR_JSON_SKIP_MAX_BYTES) {
-		const trimmed = rawText.trim();
 		if (
 			(trimmed.startsWith("{") && trimmed.endsWith("}")) ||
 			(trimmed.startsWith("[") && trimmed.endsWith("]"))
@@ -487,7 +509,6 @@ function isStructuredDataShellOutput(rawText: string, lines: readonly string[], 
 				// Not valid JSON; continue structural checks
 			}
 		}
-		const nonEmpty = lines.map((l) => l.trim()).filter((l) => l.length > 0);
 		if (nonEmpty.length >= 6) {
 			let jsonlLines = 0;
 			let prettyJsonLines = 0;
@@ -504,18 +525,30 @@ function isStructuredDataShellOutput(rawText: string, lines: readonly string[], 
 			if (startsJson && prettyJsonLines / nonEmpty.length >= 0.65) return true;
 		}
 	}
-	if (rawBytes <= EPR_PROSE_SKIP_MAX_BYTES && lines.length < 200) {
-		const nonEmpty = lines.map((l) => l.trim()).filter((l) => l.length > 0);
-		if (nonEmpty.length >= 10) {
-			let noisy = 0;
-			for (const l of nonEmpty) {
-				if (LOG_NOISE_LINE_RE.test(l)) noisy++;
-			}
+
+	if (rawBytes <= EPR_PROSE_SKIP_MAX_BYTES || body.length <= EPR_PROSE_SKIP_MAX_CHARS) {
+		// Unified git diffs & patches: model needs exact hunks; shredding causes immediate boomerangs.
+		let diffHunks = 0;
+		let mdHeadings = 0;
+		let mdTableRows = 0;
+		let noisy = 0;
+		const hasFrontmatter = trimmed.startsWith("---") && /\n(?:url|title|words|source)\s*:/i.test(trimmed.slice(0, 600));
+		if (hasFrontmatter) return true;
+		for (const l of nonEmpty) {
+			if (l.startsWith("diff --git ") || l.startsWith("@@ -")) diffHunks++;
+			if (/^#{1,4}\s+\S/.test(l)) mdHeadings++;
+			if (/^\|.+\|$/.test(l)) mdTableRows++;
+			if (LOG_NOISE_LINE_RE.test(l)) noisy++;
+		}
+		if (diffHunks >= 2) return true;
+		if ((mdHeadings >= 3 || mdTableRows >= 4) && nonEmpty.length > 0 && noisy / nonEmpty.length < 0.1) return true;
+
+		if (bodyLines.length < 300 && nonEmpty.length >= 10) {
 			// Normalize numbers so repetitive log lines ("step 1", "step 2", "module_3") collapse
 			// to one template while genuine reports/tables/exports keep high template diversity.
 			const templates = new Set(nonEmpty.map((l) => l.replace(/\b\d+\b/g, "#")));
 			const uniqueTemplateRatio = templates.size / nonEmpty.length;
-			if (noisy / nonEmpty.length < 0.08 && uniqueTemplateRatio >= 0.85) {
+			if (noisy / nonEmpty.length < 0.08 && uniqueTemplateRatio >= 0.80) {
 				return true;
 			}
 		}
@@ -546,6 +579,8 @@ export function reduceBulkyShellOutput(
 	const minBytes = opts?.minBytes ?? EPR_MIN_BYTES;
 	const rawBytes = Buffer.byteLength(rawText, "utf8");
 	if (rawBytes < minBytes) return null;
+	// Guard against UTF-8 multi-byte expansion (Thai/CJK ~2.5-3B/char): require proportional character length too.
+	if (opts?.minBytes == null && rawText.length < EPR_MIN_CHARS) return null;
 
 	const lines = rawText.split("\n");
 	if (lines.length < 36) return null; // dense single-line/JSON payloads -> keep raw verbatim

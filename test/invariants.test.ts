@@ -175,7 +175,7 @@ describe("cross-cutting pi-sawtooth invariants (real Pi-Bolt wire shapes)", () =
 				];
 				await h.emit("context", { type: "context", messages: msgs });
 
-				const subFloorCtx = Math.floor(model.contextWindow * 0.13); // 13% < 15%
+				const subFloorCtx = model.contextWindow >= 400_000 ? 55_000 : Math.floor(model.contextWindow * 0.13); // strictly below EOQ soft budget
 				for (let t = 1; t <= 25; t++) {
 					const a: AssistantMessage = {
 						role: "assistant",

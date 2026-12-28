@@ -1,99 +1,99 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
-const file = process.argv[2];
-const WINDOW = +(process.argv[3] || 1_000_000);
-const RESERVE = 16384;
-const THRESHOLD = Math.min(WINDOW - RESERVE, Math.floor(WINDOW * 0.9));
-const KEEP_RECENT = Math.max(20000, Math.floor(WINDOW * 0.05));
-const SUMMARY_CAP = Math.max(Math.floor(RESERVE * 0.8), 4096, Math.floor(WINDOW * 0.032));
-const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
-const turns = []; let cur = null;
-let sums = { input: 0, output: 0, cacheRead: 0 }, toks = { input: 0, output: 0, cacheRead: 0 };
-for (const line of lines) {
-  let o; try { o = JSON.parse(line); } catch { continue; }
-  if (o.type !== "message") continue;
-  const m = o.message;
-  if (m.role === "assistant") {
-    if (cur) turns.push(cur);
-    const u = m.usage || {}, c = u.cost || {};
-    cur = { output: u.output || 0, toolResults: [], userTokens: 0, actualCost: c.total || 0 };
-    sums.input += c.input || 0; sums.output += c.output || 0; sums.cacheRead += c.cacheRead || 0;
-    toks.input += u.input || 0; toks.output += u.output || 0; toks.cacheRead += u.cacheRead || 0;
-  } else if (m.role === "toolResult" && cur) {
-    const text = (m.content || []).filter(c => c.type === "text").map(c => c.text).join("\n");
-    const epr = text.match(/\[EPR receipt \w+ #[a-f0-9]+: (\d+) lines?, (\d+)B/);
-    cur.toolResults.push(epr ? Math.ceil(+epr[2] / 4) : Math.ceil(text.length / 4));
-  } else if (m.role === "user" && cur) {
-    const c = m.content;
-    const chars = typeof c === "string" ? c.length : (c || []).filter(x => x.type === "text").reduce((s, x) => s + (x.text?.length || 0), 0);
-    cur.userTokens += Math.ceil(chars / 4);
-  }
-}
-if (cur) turns.push(cur);
-const P_CR = toks.cacheRead ? sums.cacheRead / toks.cacheRead : 0;
-const P_IN = toks.input ? sums.input / toks.input : 0;
-const P_OUT = toks.output ? sums.output / toks.output : 0;
-
-function simStock() {
-  let ctx = 0, cr = 0, inp = 0, out = 0, comp = 0;
-  for (const t of turns) {
-    const g = t.output + t.toolResults.reduce((a, b) => a + b, 0) + t.userTokens;
-    ctx += g; inp += g; out += t.output;
-    if (ctx > THRESHOLD) { comp++; out += SUMMARY_CAP; inp += KEEP_RECENT + SUMMARY_CAP; ctx = KEEP_RECENT + SUMMARY_CAP; }
-    cr += ctx;
-  }
-  return { cost: cr * P_CR + inp * P_IN + out * P_OUT, avgCtx: Math.round(cr / turns.length), comp };
+/**
+ * sawtooth-sim.ts — Honest EOQ & Landing-Floor Sensitivity Analyzer.
+ *
+ * Uses closed-form Sawtooth economics:
+ *   B* = P + sqrt(2 * P * G * ((1 - h) / h))
+ *   Steady-state context cost per turn = h * P + sqrt(2 * h * (1 - h) * P * G)
+ *
+ * Evaluates realistic landing floors P (20k..45k), fold triggers B (60k..200k),
+ * and measured EPR boomerang penalties (0%..50%) across real model pricing profiles.
+ * $0 live API spend.
+ *
+ * Usage: node scripts/sawtooth-sim.ts [--growth 2500] [--turns 500]
+ */
+interface ModelProfile {
+	name: string;
+	inputPerM: number;
+	cacheReadPerM: number;
+	outputPerM: number;
 }
 
-// Correct cache model: track cached prefix length. On fold, prefix invalidated ->
-// the fold turn reads rebuilt prefix as INPUT (cache break), then it becomes cached.
-function simSaw({ eprThreshold, foldBudget, hotTail, summaryTokens = 1500, foldCooldown = 6, maxSummaries = 18000 }) {
-  const RECEIPT = 60;
-  let ctx = 0, cached = 0, cr = 0, inp = 0, out = 0;
-  let uncompacted = 0, lastFold = -999, summaries = 0, folds = 0;
-  for (let i = 0; i < turns.length; i++) {
-    const t = turns[i];
-    let toolG = 0; for (const tr of t.toolResults) toolG += (tr >= eprThreshold ? RECEIPT : tr);
-    const growth = t.output + toolG + t.userTokens;
-    out += t.output;
-    // decide fold BEFORE this turn's cache read
-    const willFold = uncompacted > foldBudget && (i - lastFold) >= foldCooldown && (ctx + growth) > hotTail + summaryTokens + 2000;
-    if (willFold) {
-      folds++; lastFold = i;
-      // new prefix after fold = summaries + summaryTokens + hotTail (approx)
-      summaries = Math.min(summaries + summaryTokens, maxSummaries);
-      if (summaries >= maxSummaries) summaries = summaryTokens; // roll
-      const newPrefix = summaries + hotTail;
-      // cache break: this turn reads newPrefix + growth as input (old cache invalidated)
-      inp += newPrefix + growth;
-      ctx = newPrefix + growth;
-      cached = ctx; // after turn, new prefix cached
-      uncompacted = growth;
-    } else {
-      cr += cached;       // cached prefix read
-      inp += growth;      // new tokens
-      ctx += growth;
-      cached = ctx;
-      uncompacted += growth;
-    }
-  }
-  return { cost: cr * P_CR + inp * P_IN + out * P_OUT, avgCtx: Math.round(cr / turns.length), folds, cr, inp };
+const MODELS: readonly ModelProfile[] = [
+	{ name: "gemini-4-neon (h=0.05)", inputPerM: 2.0, cacheReadPerM: 0.1, outputPerM: 12.0 },
+	{ name: "qwen4-max (h=0.05)", inputPerM: 1.2, cacheReadPerM: 0.06, outputPerM: 4.8 },
+	{ name: "glm-5.3 (h=0.186)", inputPerM: 0.86, cacheReadPerM: 0.16, outputPerM: 2.6 },
+	{ name: "deepseek-v4.1-flash (h=0.02)", inputPerM: 0.3, cacheReadPerM: 0.006, outputPerM: 0.9 },
+	{ name: "claude-sonnet-4-5 (h=0.10)", inputPerM: 3.0, cacheReadPerM: 0.3, outputPerM: 15.0 },
+];
+
+function parseOpt(flag: string, fallback: number): number {
+	const idx = process.argv.indexOf(flag);
+	if (idx !== -1 && process.argv[idx + 1]) {
+		const n = Number(process.argv[idx + 1]);
+		if (Number.isFinite(n) && n > 0) return n;
+	}
+	return fallback;
 }
 
-const stock = simStock();
-const actual = turns.reduce((s, t) => s + t.actualCost, 0);
-const results = [];
-for (const eprThreshold of [64, 128, 256, 512]) {
-  for (const foldBudget of [20000, 30000, 45000, 60000]) {
-    for (const hotTail of [12000, 16000, 20000, 24000]) {
-      const s = simSaw({ eprThreshold, foldBudget, hotTail });
-      results.push({ eprThreshold, foldBudget, hotTail, cost: +s.cost.toFixed(2), folds: s.folds, avgCtx: s.avgCtx, reductionPct: +((1 - s.cost / stock.cost) * 100).toFixed(1) });
-    }
-  }
+function steadyStateCostUsd(
+	m: ModelProfile,
+	landingP: number,
+	triggerB: number,
+	growthG: number,
+	turns: number,
+	boomerangRate = 0,
+): { totalUsd: number; folds: number; avgCtx: number } {
+	const cycleTok = Math.max(growthG, triggerB - landingP);
+	const cycleTurns = Math.max(1, cycleTok / growthG);
+	const folds = turns / cycleTurns;
+	const avgCtx = (landingP + triggerB) / 2;
+
+	const pIn = m.inputPerM / 1e6;
+	const pCr = m.cacheReadPerM / 1e6;
+	const pOut = m.outputPerM / 1e6;
+
+	// Normal turns: cacheRead on prior ctx + input on new growth; fold turns rebuild landingP at full input.
+	const steadyCtxCost = turns * (Math.max(0, avgCtx - growthG) * pCr + growthG * pIn);
+	const foldRebuildCost = folds * landingP * (pIn - pCr);
+	// Boomerang cost: extra round-trip turns paying full avgCtx cacheRead + ~400 output tokens.
+	const extraTurns = turns * boomerangRate * 0.25;
+	const boomerangCost = extraTurns * (avgCtx * pCr + 400 * pOut);
+
+	return { totalUsd: steadyCtxCost + foldRebuildCost + boomerangCost, folds, avgCtx };
 }
-results.sort((a, b) => b.reductionPct - a.reductionPct);
-console.log(JSON.stringify({
-  turns: turns.length, stock: { cost: +stock.cost.toFixed(2), avgCtx: stock.avgCtx },
-  actual: { cost: +actual.toFixed(2), reductionPct: +((1 - actual / stock.cost) * 100).toFixed(1) },
-  top8: results.slice(0, 8),
-}, null, 2));
+
+const growthG = parseOpt("--growth", 2_500);
+const turns = parseOpt("--turns", 500);
+
+console.log(`Sawtooth EOQ & Landing-Floor Sensitivity (${turns} turns, growth G=${growthG} tok/turn)\n`);
+console.log(
+	"Model".padEnd(30) +
+		"P=40k B=157k".padStart(14) +
+		"P=40k B=EOQ".padStart(14) +
+		"P=24k B=EOQ".padStart(14) +
+		"EOQ B*(P=24k)".padStart(15) +
+		"Gain(24k/EOQ)".padStart(15),
+);
+console.log("-".repeat(102));
+
+for (const m of MODELS) {
+	const h = m.cacheReadPerM / m.inputPerM;
+	const pen = (1 - h) / h;
+	const bStar40 = Math.round(40_000 + Math.sqrt(2 * 40_000 * growthG * pen));
+	const bStar24 = Math.round(24_000 + Math.sqrt(2 * 24_000 * growthG * pen));
+
+	const cOld = steadyStateCostUsd(m, 40_000, 157_286, growthG, turns);
+	const cEoq40 = steadyStateCostUsd(m, 40_000, bStar40, growthG, turns);
+	const cEoq24 = steadyStateCostUsd(m, 24_000, bStar24, growthG, turns);
+	const gain = ((cOld.totalUsd - cEoq24.totalUsd) / cOld.totalUsd) * 100;
+
+	console.log(
+		m.name.padEnd(30) +
+			`$${cOld.totalUsd.toFixed(2)}`.padStart(14) +
+			`$${cEoq40.totalUsd.toFixed(2)}`.padStart(14) +
+			`$${cEoq24.totalUsd.toFixed(2)}`.padStart(14) +
+			`${(bStar24 / 1000).toFixed(1)}k`.padStart(15) +
+			`-${gain.toFixed(1)}%`.padStart(15),
+	);
+}

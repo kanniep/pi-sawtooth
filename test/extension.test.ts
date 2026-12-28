@@ -862,20 +862,20 @@ describe("ski-rental 15% floor & meter label", () => {
 			];
 			await h.emit("context", { type: "context", messages: msgs });
 
-			// Run 30 warm turns at 120k tokens (~11.4% of 1.05M, below 157k 15% floor).
+			// Run 30 warm turns at 55k tokens (below EOQ soft budget on 1M LCP model).
 			for (let t = 1; t <= 30; t++) {
 				const a: AssistantMessage = {
 					role: "assistant",
 					content: [{ type: "text", text: `step ${t}` }],
 					timestamp: 2000 + t * 100,
 					stopReason: "toolUse",
-					usage: { input: 2_000, cacheRead: 118_000, output: 150 },
+					usage: { input: 2_000, cacheRead: 53_000, output: 150 },
 				} as unknown as AssistantMessage;
 				await h.emit("turn_end", { type: "turn_end", message: a, toolResults: [makeToolRes(`c_${t}`, "ok", 2050 + t * 100)] });
 				const gate = await h.emit("tool_call", { type: "tool_call", toolName: "bash", toolCallId: `tc_${t}`, input: { command: "ls" } });
-				assert.equal((gate as { block?: boolean } | undefined)?.block, undefined, `must not block below 15% on turn ${t}`);
+				assert.equal((gate as { block?: boolean } | undefined)?.block, undefined, `must not block below EOQ budget on turn ${t}`);
 			}
-			assert.ok(meters.every((m) => !m.includes("OVER 15%") && !m.includes("curate in")), "no over-budget nudge below 15%");
+			assert.ok(meters.every((m) => !m.includes("OVER 15%") && !m.includes("curate in")), "no over-budget nudge below EOQ budget");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -903,5 +903,52 @@ describe("ski-rental 15% floor & meter label", () => {
 		});
 		assert.ok(belowFloor.includes("[m] SKI-RENTAL "), belowFloor);
 		assert.ok(!belowFloor.includes("OVER 15%"), belowFloor);
+	});
+
+	it("batching nudge returns cloned replacedContent without mutating event.content and resets on session_switch", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pfmem-batchnudge-"));
+		try {
+			const h = createMockHarness(root, "batch-nudge");
+			await h.emit("session_start", { type: "session_start", reason: "startup" });
+
+			let thirdRes: unknown;
+			const origContent3 = [{ type: "text", text: "ok" }];
+			for (let i = 1; i <= 3; i++) {
+				const content = i === 3 ? origContent3 : [{ type: "text", text: "ok" }];
+				const r = await h.emit("tool_result", {
+					type: "tool_result",
+					toolName: "codemode",
+					toolCallId: `cm_${i}`,
+					input: { code: "return await tools.read({ path: 'a.ts' });" },
+					content,
+				});
+				if (i === 3) thirdRes = r;
+			}
+			assert.equal(origContent3[0]!.text, "ok", "must not mutate original event.content in place");
+			const returnedText = (thirdRes as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text ?? "";
+			assert.ok(returnedText.includes("[sawtooth] 3 single-call turns in a row"), `expected batching nudge in replacedContent, got: ${returnedText}`);
+
+			await h.emit("tool_result", {
+				type: "tool_result",
+				toolName: "codemode",
+				toolCallId: "cm_batch",
+				input: { code: "return await Promise.allSettled([tools.read({ path: 'a.ts' })]);" },
+				content: [{ type: "text", text: "ok" }],
+			});
+			await h.emit("session_switch", { type: "session_switch" });
+			for (let i = 1; i <= 2; i++) {
+				const r = await h.emit("tool_result", {
+					type: "tool_result",
+					toolName: "codemode",
+					toolCallId: `cm_after_${i}`,
+					input: { code: "return await tools.read({ path: 'a.ts' });" },
+					content: [{ type: "text", text: "ok" }],
+				});
+				const txt = (r as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text ?? "";
+				assert.ok(!txt.includes("single-call turns in a row"), `must not nudge on single call #${i} after session_switch`);
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });
