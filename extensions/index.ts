@@ -2268,7 +2268,11 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				);
 				if (textBlocks.length > 0) {
 					const rawText = textBlocks.map((b) => b.text).join("\n");
-					const receipt = reduceBulkyCodemodeOutput(rawText, { archiveDir: m.sessionDir, isError: Boolean(evAny.isError) });
+					const codeInput = typeof evAny.input?.code === "string" ? evAny.input.code : "";
+					const isExplicitReadRef = /\bread_ref\s*\(/.test(codeInput);
+					const receipt = isExplicitReadRef
+						? null
+						: reduceBulkyCodemodeOutput(rawText, { archiveDir: m.sessionDir, isError: Boolean(evAny.isError) });
 					if (receipt) {
 						if (receipt.archivePath) {
 							const codePreview =

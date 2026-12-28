@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -647,14 +647,36 @@ describe("v6.9: Cold toolCall.arguments paging, generic pin self-heal, bounded c
 			eng1.saveCheckpoint();
 			const cpPath = join(dir, "v4-paging.json");
 			const poisoned = JSON.parse(readFileSync(cpPath, "utf8"));
-			poisoned.pinnedArtifacts = ["tool:codemode", "file:src/keep.ts"];
+			poisoned.pinnedArtifacts = ["tool:codemode", "epr:cm_0fecd180", "epr:epr_12345678", "file:src/keep.ts"];
 			writeFileSync(cpPath, JSON.stringify(poisoned), "utf8");
 
 			const eng2 = new VirtualPagingEngine(dir);
-			assert.equal(eng2.getStats().pinnedCount, 1, "tool:codemode must be stripped while real file pin stays");
+			assert.equal(eng2.getStats().pinnedCount, 1, "tool:codemode and epr:* must be stripped while real file pin stays");
 			assert.equal(eng2.flushCheckpointIfDirty(), true, "self-heal must persist cleaned pinnedArtifacts");
 			const healed = JSON.parse(readFileSync(cpPath, "utf8"));
 			assert.deepEqual(healed.pinnedArtifacts, ["file:src/keep.ts"]);
+
+			// External epr/cm page-in must never re-pollute pinnedArtifacts, and miss hints guide recovery
+			const extPath = join(dir, "epr", "codemode-aabbccdd.txt");
+			mkdirSync(join(dir, "epr"), { recursive: true });
+			writeFileSync(extPath, "line1\nline2\n", "utf8");
+			eng2.registerExternalRef({
+				refId: "cm_aabbccdd",
+				toolName: "codemode",
+				summaryTarget: "probe",
+				filePath: extPath,
+				bytes: 12,
+				lines: 2,
+			});
+			const extPage = eng2.pageInAndPin("cm_aabbccdd");
+			assert.equal(extPage.found, true);
+			assert.equal(eng2.getStats().pinnedCount, 1, "external epr:* ref must not be added to pinnedArtifacts");
+			const rtkMiss = eng2.pageInAndPin("fd3ab52e02c11293");
+			assert.equal(rtkMiss.found, false);
+			assert.ok(rtkMiss.text.includes("rtk recall fd3ab52e02c11293"), rtkMiss.text);
+			const prefixMiss = eng2.pageInAndPin("cm_");
+			assert.equal(prefixMiss.found, false);
+			assert.ok(prefixMiss.text.includes("cm_aabbccdd"), prefixMiss.text);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

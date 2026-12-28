@@ -265,6 +265,27 @@ describe("v3 Mechanism 3: Pre-Insertion Verified Deterministic Log Reduction (EP
 			assert.equal(reduceBulkyCodemodeOutput(`Script failed\nOutput:\n${"x".repeat(30_000)}`, { archiveDir: dir }), null);
 			assert.equal(reduceBulkyCodemodeOutput(raw, { archiveDir: dir, isError: true }), null);
 			assert.equal(reduceBulkyCodemodeOutput(`Script completed\nOutput:\n${"x".repeat(12_000)}`, { archiveDir: dir }), null);
+
+			// v6.11: multi-line strings inside JSON objects expand to real unescaped sliceable lines (no single-line L5-5 bug)
+			assert.ok(archived.includes("=== [bigFile] (") || archived.includes("=== ["), "archive must render readable key section headers");
+			assert.ok(archived.split("\n").length > 300, `multi-line string value must expand to real lines, got ${archived.split("\n").length}`);
+			assert.ok(!/\[[a-zA-Z0-9_]+\] \(L(\d+)-\1, [5-9]\d{3,}B/.test(res.receiptText), "multi-line bulky key must not collapse to a 1-line range");
+
+			// v6.11: Pi-Bolt 'Warning: truncated output' + mid-string truncated JSON still extracts keys & multi-line archive
+			const truncLines = Array.from({ length: 600 }, (_, i) => `line ${i}: export function item_${i}() { return ${i}; }`).join("\n");
+			const truncRaw =
+				"Script completed\nWall time 0.9 seconds\nOutput:\n\nWarning: truncated output (original token count: 15322)\nTotal output lines: 1\n\n" +
+				JSON.stringify({ first: "short-val", doc: truncLines }).slice(0, -120);
+			const truncRes = reduceBulkyCodemodeOutput(truncRaw, { archiveDir: dir });
+			assert.ok(truncRes, "truncated mega codemode JSON must still reduce cleanly");
+			assert.ok(truncRes!.receiptText.includes("[first]") && truncRes!.receiptText.includes("short-val"));
+			assert.ok(truncRes!.receiptText.includes("[doc]") && truncRes!.receiptText.includes("truncated"));
+			const truncArchive = readFileSync(truncRes!.archivePath!, "utf8");
+			assert.ok(truncArchive.split("\n").length > 250, "truncated JSON archive must expand \\n into real sliceable lines");
+
+			// v6.11: explicit [Ref #...] page-in outputs must never be re-EPR'd
+			const refPageIn = `Script completed\nWall time 0.2 seconds\nOutput:\n\n[Ref #cm_0fecd180 | codemode | lines 1-300 of 300]\n${truncLines}`;
+			assert.equal(reduceBulkyCodemodeOutput(refPageIn, { archiveDir: dir }), null, "read_ref page-in output must not recursively EPR");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

@@ -1094,7 +1094,9 @@ export class VirtualPagingEngine {
 			this.foldedThinkingKeys =
 				raw.foldedThinkingKeys && typeof raw.foldedThinkingKeys === "object" ? { ...raw.foldedThinkingKeys } : {};
 			const rawPinned = Array.isArray(raw.pinnedArtifacts) ? raw.pinnedArtifacts : [];
-			const filteredPinned = rawPinned.filter((k) => typeof k === "string" && !isGenericFallbackArtifactKey(k));
+			const filteredPinned = rawPinned.filter(
+				(k) => typeof k === "string" && !isGenericFallbackArtifactKey(k) && !k.startsWith("epr:"),
+			);
 			const purgedGenericPins = filteredPinned.length !== rawPinned.length;
 			this.pinnedArtifacts = new Set(filteredPinned);
 			this.refs = { ...raw.refs };
@@ -1706,12 +1708,10 @@ export class VirtualPagingEngine {
 			for (let i = 0; i < Math.min(MAX_RESIDENT_REFS, sortedBySeqDesc.length); i++) {
 				keepRefIds.add(sortedBySeqDesc[i]!.refId);
 			}
+			// Only protect refs currently present in the active message window; historical foldedMap/foldedCallArgsMap
+			// remain intact for /tree monotonicity and compacted refs stay 100% lossless via on-disk fallback in pageInAndPin.
 			for (const ref of refEntries) {
-				if (
-					activeToolCallIds.has(ref.toolCallId) ||
-					Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId) ||
-					Object.prototype.hasOwnProperty.call(this.foldedCallArgsMap, ref.toolCallId)
-				) {
+				if (activeToolCallIds.has(ref.toolCallId)) {
 					keepRefIds.add(ref.refId);
 				}
 			}
@@ -2242,11 +2242,24 @@ export class VirtualPagingEngine {
 					};
 				}
 			}
+			let hint = "";
+			if (/^[a-f0-9]{16}$/i.test(trimmed)) {
+				hint = ` Note: 16-hex hashes look like rtk recall IDs — run 'rtk recall ${trimmed}' via bash instead of read_ref.`;
+			} else if (/^(?:epr|cm|obs|call)_?$/i.test(trimmed)) {
+				const prefix = trimmed.toLowerCase().endsWith("_") ? trimmed.toLowerCase() : `${trimmed.toLowerCase()}_`;
+				const recent = this.manifest
+					.filter((e) => e.refId.toLowerCase().startsWith(prefix))
+					.slice(-3)
+					.map((e) => e.refId);
+				hint = recent.length > 0
+					? ` Recent matching refs: ${recent.join(", ")}.`
+					: ' Pass id:"manifest" to list available refs.';
+			}
 			return {
 				found: false,
 				isManifest: false,
 				refId: trimmed,
-				text: `Reference "${trimmed}" not found.`,
+				text: `Reference "${trimmed}" not found.${hint}`,
 				pinned: false,
 				faultRecorded: false,
 			};
@@ -2283,7 +2296,8 @@ export class VirtualPagingEngine {
 		}
 
 		// Cache-safe fault pinning: NEVER remove ref.toolCallId from foldedMap or foldedCallArgsMap.
-		const canPin = !isGenericFallbackArtifactKey(ref.artifactKey);
+		// Never pin non-foldable external epr:* refs or generic fallback keys (tool:*).
+		const canPin = ref.foldable && !ref.artifactKey.startsWith("epr:") && !isGenericFallbackArtifactKey(ref.artifactKey);
 		if (canPin) this.pinnedArtifacts.add(ref.artifactKey);
 		const faultRecorded =
 			Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId) ||

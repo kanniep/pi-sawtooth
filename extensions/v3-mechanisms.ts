@@ -622,10 +622,126 @@ export function reduceBulkyShellOutput(
 	};
 }
 
+function unescapeJsonStringFragment(raw: string): string {
+	let out = "";
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i]!;
+		if (ch === "\\" && i + 1 < raw.length) {
+			const nxt = raw[i + 1]!;
+			if (nxt === "n") { out += "\n"; i++; continue; }
+			if (nxt === "r") { out += "\r"; i++; continue; }
+			if (nxt === "t") { out += "\t"; i++; continue; }
+			if (nxt === '"') { out += '"'; i++; continue; }
+			if (nxt === "\\") { out += "\\"; i++; continue; }
+			if (nxt === "/") { out += "/"; i++; continue; }
+			if (nxt === "u" && i + 5 < raw.length && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))) {
+				out += String.fromCharCode(parseInt(raw.slice(i + 2, i + 6), 16));
+				i += 5;
+				continue;
+			}
+		}
+		out += ch;
+	}
+	return out;
+}
+
+/**
+ * Best-effort top-level key extractor for Pi-Bolt-truncated single-line JSON objects
+ * (e.g. 40 KiB codemode outputs cut mid-string before the closing brace).
+ */
+function extractTruncatedJsonEntries(text: string): Array<{ key: string; value: string; truncated: boolean }> | null {
+	const s = text.trim();
+	if (!s.startsWith("{")) return null;
+	const entries: Array<{ key: string; value: string; truncated: boolean }> = [];
+	let i = 1;
+	const n = s.length;
+	const skipWs = () => {
+		while (i < n && (s[i] === " " || s[i] === "\t" || s[i] === "\n" || s[i] === "\r")) i++;
+	};
+	const readString = (): { value: string; closed: boolean } | null => {
+		if (s[i] !== '"') return null;
+		i++;
+		const start = i;
+		while (i < n) {
+			const c = s[i]!;
+			if (c === "\\") {
+				i += 2;
+				continue;
+			}
+			if (c === '"') {
+				const raw = s.slice(start, i);
+				i++;
+				return { value: unescapeJsonStringFragment(raw), closed: true };
+			}
+			i++;
+		}
+		return { value: unescapeJsonStringFragment(s.slice(start)), closed: false };
+	};
+
+	while (i < n && entries.length < 64) {
+		skipWs();
+		if (i >= n || s[i] === "}") break;
+		if (s[i] === ",") { i++; continue; }
+		const keyRes = readString();
+		if (!keyRes || !keyRes.closed) break;
+		skipWs();
+		if (s[i] !== ":") break;
+		i++;
+		skipWs();
+		if (i >= n) break;
+		const ch = s[i]!;
+		if (ch === '"') {
+			const valRes = readString();
+			if (!valRes) break;
+			entries.push({ key: keyRes.value, value: valRes.value, truncated: !valRes.closed });
+			if (!valRes.closed) break;
+		} else if (ch === "{" || ch === "[") {
+			const start = i;
+			let depth = 0;
+			let inStr = false;
+			let closed = false;
+			while (i < n) {
+				const c = s[i]!;
+				if (inStr) {
+					if (c === "\\") { i += 2; continue; }
+					if (c === '"') inStr = false;
+				} else {
+					if (c === '"') inStr = true;
+					else if (c === "{" || c === "[") depth++;
+					else if (c === "}" || c === "]") {
+						depth--;
+						if (depth === 0) { i++; closed = true; break; }
+					}
+				}
+				i++;
+			}
+			const rawSlice = s.slice(start, i);
+			let rendered = rawSlice;
+			if (closed) {
+				try {
+					rendered = JSON.stringify(JSON.parse(rawSlice), null, 2);
+				} catch {
+					rendered = unescapeJsonStringFragment(rawSlice);
+				}
+			} else {
+				rendered = unescapeJsonStringFragment(rawSlice);
+			}
+			entries.push({ key: keyRes.value, value: rendered, truncated: !closed });
+			if (!closed) break;
+		} else {
+			const start = i;
+			while (i < n && s[i] !== "," && s[i] !== "}") i++;
+			entries.push({ key: keyRes.value, value: s.slice(start, i).trim(), truncated: i >= n });
+		}
+	}
+	return entries.length > 0 ? entries : null;
+}
+
 /**
  * Conservative pre-insertion structured reducer for mega codemode returns (>= 24 KiB).
- * Pretty-prints single-line JSON payloads before archiving so read_ref({id:"cm_...", startLine, endLine})
- * supports exact line-range slicing, and keeps small keys + generous previews inline to avoid boomerangs.
+ * Expands JSON object payloads (including Pi-Bolt-truncated JSON) into unescaped multi-line
+ * per-key sections before archiving so read_ref({id:"cm_...", startLine, endLine}) supports
+ * real line-range slicing, and keeps small keys + generous previews inline to avoid boomerangs.
  */
 export function reduceBulkyCodemodeOutput(
 	rawText: string,
@@ -633,6 +749,8 @@ export function reduceBulkyCodemodeOutput(
 ): EprReceiptResult | null {
 	if (opts?.isError) return null;
 	if (/^Script failed\b/i.test(rawText.trimStart())) return null;
+	// Never re-EPR an explicit read_ref page-in result.
+	if (/\[Ref\s+#/.test(rawText.slice(0, 600))) return null;
 	const minBytes = opts?.minBytes ?? CODEMODE_EPR_MIN_BYTES;
 	const rawBytes = Buffer.byteLength(rawText, "utf8");
 	if (rawBytes < minBytes) return null;
@@ -649,39 +767,79 @@ export function reduceBulkyCodemodeOutput(
 		bodyRaw = rawText.slice(outIdx + outMarker.length);
 	}
 
-	// Detect leading Pi-Bolt truncation warning lines before JSON body.
+	// Detect leading blank lines + Pi-Bolt truncation warning lines before JSON body.
 	let warningPrefix = "";
 	let payloadText = bodyRaw;
 	const bodyLines = bodyRaw.split("\n");
 	let firstPayloadLine = 0;
-	while (
-		firstPayloadLine < Math.min(4, bodyLines.length) &&
-		/^(?:Warning: truncated output|Total output lines:)/i.test(bodyLines[firstPayloadLine]!.trim())
-	) {
-		firstPayloadLine++;
+	while (firstPayloadLine < Math.min(8, bodyLines.length)) {
+		const t = bodyLines[firstPayloadLine]!.trim();
+		if (!t || /^(?:Warning: truncated output|Total output lines:)/i.test(t)) {
+			firstPayloadLine++;
+		} else {
+			break;
+		}
 	}
 	if (firstPayloadLine > 0) {
-		warningPrefix = bodyLines.slice(0, firstPayloadLine).join("\n") + "\n";
+		const bannerLines = bodyLines.slice(0, firstPayloadLine).filter((l) => l.trim().length > 0);
+		warningPrefix = bannerLines.length > 0 ? bannerLines.join("\n") + "\n" : "";
 		payloadText = bodyLines.slice(firstPayloadLine).join("\n");
 	}
 
-	// Attempt to parse JSON object payload for key-indexed receipt + pretty-printed lossless archive.
-	let parsedObj: Record<string, unknown> | null = null;
+	// Attempt to parse JSON object payload (or best-effort unpack truncated JSON) into key sections.
+	let keyEntries: Array<{ key: string; value: string; truncated: boolean }> | null = null;
 	const trimmedPayload = payloadText.trim();
 	if (trimmedPayload.startsWith("{") && trimmedPayload.endsWith("}")) {
 		try {
 			const val = JSON.parse(trimmedPayload);
 			if (val && typeof val === "object" && !Array.isArray(val)) {
-				parsedObj = val as Record<string, unknown>;
+				keyEntries = Object.entries(val as Record<string, unknown>).map(([k, v]) => ({
+					key: k,
+					value: typeof v === "string" ? v : JSON.stringify(v, null, 2),
+					truncated: false,
+				}));
 			}
 		} catch {
-			// Truncated or non-JSON text -> fall through to multi-line head/tail reducer
+			// Fall through to truncated-JSON unpacker
 		}
 	}
+	if (!keyEntries && trimmedPayload.startsWith("{")) {
+		keyEntries = extractTruncatedJsonEntries(trimmedPayload);
+	}
 
-	const redactedArchiveText = parsedObj
-		? redactSecrets(envelopePrefix + warningPrefix + JSON.stringify(parsedObj, null, 2)).text
-		: redactSecrets(rawText).text;
+	const keyStartLine = new Map<string, number>();
+	const keyEndLine = new Map<string, number>();
+	let redactedArchiveText: string;
+	if (keyEntries && keyEntries.length > 0) {
+		// Render each key as an unescaped multi-line section so read_ref(startLine, endLine) slices cleanly.
+		const prefixText = redactSecrets(envelopePrefix + warningPrefix).text;
+		const linesOut: string[] = prefixText.length > 0 ? prefixText.replace(/\n$/, "").split("\n") : [];
+		for (const entry of keyEntries) {
+			const safeVal = redactSecrets(entry.value).text;
+			const valLines = safeVal.split("\n");
+			const valBytes = Buffer.byteLength(safeVal, "utf8");
+			const truncTag = entry.truncated ? ", truncated" : "";
+			const startLine = linesOut.length + 1;
+			linesOut.push(`=== [${entry.key}] (${valBytes}B, ${valLines.length} lines${truncTag}) ===`);
+			for (const l of valLines) linesOut.push(l);
+			const endLine = linesOut.length;
+			if (!keyStartLine.has(entry.key)) {
+				keyStartLine.set(entry.key, startLine);
+				keyEndLine.set(entry.key, endLine);
+			}
+		}
+		redactedArchiveText = linesOut.join("\n");
+	} else {
+		// Non-object single-line escaped text (e.g. truncated JSON array): expand literal \n if ultra-wide.
+		const rawLineCount = trimmedPayload.split("\n").length;
+		if (rawLineCount <= 4 && rawBytes >= 8_192 && (trimmedPayload.match(/\\n/g)?.length ?? 0) >= 8) {
+			redactedArchiveText = redactSecrets(
+				envelopePrefix + warningPrefix + unescapeJsonStringFragment(trimmedPayload),
+			).text;
+		} else {
+			redactedArchiveText = redactSecrets(rawText).text;
+		}
+	}
 	const archiveLines = redactedArchiveText.split("\n");
 
 	let archivePath: string | null = null;
@@ -701,47 +859,28 @@ export function reduceBulkyCodemodeOutput(
 		: "";
 
 	let summaryBody: string;
-	if (parsedObj) {
-		// Build exact line map for each top-level key in the pretty-printed archive.
-		const keys = Object.keys(parsedObj);
-		const keyStartLine = new Map<string, number>();
-		const keyEndLine = new Map<string, number>();
-		for (let ln = 0; ln < archiveLines.length; ln++) {
-			const m = /^ {2}"([^"]+)": /.exec(archiveLines[ln]!);
-			if (m && !keyStartLine.has(m[1]!)) {
-				keyStartLine.set(m[1]!, ln + 1);
-			}
-		}
-		for (let ki = 0; ki < keys.length; ki++) {
-			const k = keys[ki]!;
-			const start = keyStartLine.get(k);
-			if (start === undefined) continue;
-			const nextKey = keys[ki + 1];
-			const nextStart = nextKey !== undefined ? keyStartLine.get(nextKey) : undefined;
-			keyEndLine.set(k, nextStart !== undefined ? nextStart - 1 : archiveLines.length);
-		}
-
+	if (keyEntries && keyEntries.length > 0) {
 		const INLINE_BUDGET_CHARS = 6_000;
 		let inlineUsed = 0;
 		const keySections: string[] = [];
-		for (const k of keys) {
-			const rawVal = parsedObj[k];
-			const serialized = typeof rawVal === "string" ? rawVal : JSON.stringify(rawVal);
-			const safeVal = redactSecrets(serialized).text;
+		for (const entry of keyEntries) {
+			const k = entry.key;
+			const safeVal = redactSecrets(entry.value).text;
 			const valBytes = Buffer.byteLength(safeVal, "utf8");
 			const sLn = keyStartLine.get(k);
 			const eLn = keyEndLine.get(k);
 			const lineHint = sLn !== undefined && eLn !== undefined ? `L${sLn}-${eLn}, ` : "";
+			const truncTag = entry.truncated ? ", truncated" : "";
 			if (safeVal.length <= 1_400 && inlineUsed + safeVal.length <= INLINE_BUDGET_CHARS) {
 				inlineUsed += safeVal.length;
-				keySections.push(`[${k}] (${lineHint}${valBytes}B):\n${safeVal}`);
+				keySections.push(`[${k}] (${lineHint}${valBytes}B${truncTag}):\n${safeVal}`);
 			} else {
 				const headPreview = safeVal.slice(0, 480).replace(/\n+$/g, "");
 				const tailPreview = safeVal.length > 720 ? safeVal.slice(-200).replace(/^\n+/g, "") : "";
 				const preview = tailPreview
 					? `${headPreview}\n... [${valBytes}B total] ...\n${tailPreview}`
 					: headPreview;
-				keySections.push(`[${k}] (${lineHint}${valBytes}B — use read_ref({id:"cm_${sha8}", startLine:${sLn ?? 1}, endLine:${Math.min(eLn ?? 120, (sLn ?? 1) + 120)}})):\n${preview}`);
+				keySections.push(`[${k}] (${lineHint}${valBytes}B${truncTag} — use read_ref({id:"cm_${sha8}", startLine:${sLn ?? 1}, endLine:${Math.min(eLn ?? 120, (sLn ?? 1) + 120)}})):\n${preview}`);
 			}
 		}
 		summaryBody = keySections.join("\n\n");
