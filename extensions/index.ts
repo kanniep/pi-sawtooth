@@ -2317,7 +2317,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				singleCodemodeRun = 0;
 			} else {
 				singleCodemodeRun++;
-				if (singleCodemodeRun >= 3 && singleCodemodeRun % 3 === 0) {
+				const nudgeInterval = singleCodemodeRun > 6 ? 2 : 3;
+				if (singleCodemodeRun >= 3 && singleCodemodeRun % nudgeInterval === 0) {
 					const toolMatch = codeStr.match(/await\s+tools\.(\w+)/);
 					const toolHint = toolMatch ? ` (e.g. combine ${toolMatch[1]} calls)` : "";
 					const nudge = `\n[sawtooth] ${singleCodemodeRun} single-call turns in a row${toolHint} — batch independent calls via Promise.all in one codemode script to cut round-trips ~50%.`;
