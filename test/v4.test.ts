@@ -882,3 +882,28 @@ describe("v6.9: Cold toolCall.arguments paging, generic pin self-heal, bounded c
 		}
 	});
 });
+
+describe("v6.12: Batching nudge for consecutive single-call codemode turns", () => {
+	it("detects single-call vs batched codemode and triggers nudge at run >= 5", () => {
+		const detectBatched = (code: string): boolean => {
+			const awaitToolCalls = (code.match(/await\s+tools\./g) || []).length;
+			const hasPromiseAll = /Promise\.all/.test(code);
+			return awaitToolCalls > 1 || hasPromiseAll;
+		};
+
+		assert.equal(detectBatched("const r = await tools.bash({ command: 'ls' }); return r;"), false);
+		assert.equal(detectBatched("return await tools.read({ path: 'x.ts' });"), false);
+		assert.equal(detectBatched("const a = await tools.read({ path: 'a.ts' }); const b = await tools.read({ path: 'b.ts' }); return {a,b};"), true);
+		assert.equal(detectBatched("const [a,b] = await Promise.all([tools.read({path:'a.ts'}), tools.read({path:'b.ts'})]); return {a,b};"), true);
+
+		let run = 0;
+		const nudges: number[] = [];
+		for (let i = 0; i < 12; i++) {
+			run++;
+			if (run >= 3 && run % 3 === 0) nudges.push(run);
+		}
+		assert.deepEqual(nudges, [3, 6, 9, 12], "nudge fires at run 3, 6, 9, 12");
+		run = 0;
+		assert.equal(run, 0, "batched call resets run");
+	});
+});

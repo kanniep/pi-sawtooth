@@ -906,6 +906,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 	let lastCuratedTurn: number | null = null;
 	let opportunisticNotices = 0;
 	let consecutiveColdMissTurns = 0;
+	let singleCodemodeRun = 0;
 	let justSwitchedModel = false;
 	let observedHeadSnapshotCache = false;
 	let observedBilledCacheWrite = false;
@@ -2299,6 +2300,32 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						});
 						replacedContent = [{ type: "text" as const, text: receipt.receiptText }];
 						currentContent = replacedContent;
+					}
+				}
+			}
+		}
+
+		// v6.12: Batching nudge — detect consecutive single-call codemode turns and hint batching.
+		// Data: marauder 01a2b52c has 329 consecutive single-call pairs (96.7% batchable).
+		// At 60% response rate → ~19.7% turn reduction. Fires every 3rd single-call turn after run >= 3.
+		if (event.toolName === "codemode" && !evAny.isError && !evAny.parentToolCallId) {
+			const codeStr = typeof evAny.input?.code === "string" ? evAny.input.code : "";
+			const awaitToolCalls = (codeStr.match(/await\s+tools\./g) || []).length;
+			const hasPromiseAll = /Promise\.all/.test(codeStr);
+			const isBatched = awaitToolCalls > 1 || hasPromiseAll;
+			if (isBatched) {
+				singleCodemodeRun = 0;
+			} else {
+				singleCodemodeRun++;
+				if (singleCodemodeRun >= 3 && singleCodemodeRun % 3 === 0) {
+					const toolMatch = codeStr.match(/await\s+tools\.(\w+)/);
+					const toolHint = toolMatch ? ` (e.g. combine ${toolMatch[1]} calls)` : "";
+					const nudge = `\n[sawtooth] ${singleCodemodeRun} single-call turns in a row${toolHint} — batch independent calls via Promise.all in one codemode script to cut round-trips ~50%.`;
+					if (Array.isArray(currentContent) && currentContent.length > 0) {
+						const last = currentContent[currentContent.length - 1] as { type?: string; text?: string };
+						if (last && last.type === "text" && typeof last.text === "string") {
+							last.text += nudge;
+						}
 					}
 				}
 			}
