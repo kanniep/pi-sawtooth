@@ -459,7 +459,7 @@ export function findUnverifiedSummarySymbols(
 
 // ---- 3. Pre-Insertion Verified Deterministic Log Reduction (SoL-Pi EPR-lite) ---- //
 
-export const EPR_MIN_BYTES = 4_096;
+export const EPR_MIN_BYTES = 512;
 export const CODEMODE_EPR_MIN_BYTES = 512;
 const EPR_MAX_RATIO = 0.60; // Require >= 40% reduction; otherwise return raw verbatim
 const EPR_JSON_SKIP_MAX_BYTES = 24_576;
