@@ -735,5 +735,128 @@ describe("v6.9: Cold toolCall.arguments paging, generic pin self-heal, bounded c
 		const with4 = [makeSummary(1, "A"), makeSummary(2, "B"), makeSummary(3, "C"), makeSummary(4, "D"), ...tail];
 		const plan4 = planSurgicalCuration(with4, 20_000, { headSnapshotCache: false });
 		assert.ok(plan4.suggestedCallArg.includes("[1,"), `4+ stacked summaries must coalesce from #1: ${plan4.suggestedCallArg}`);
+
+		// Native Pi custom_message summaries (role === "custom", overwritten pi-sawtooth:meter) must ALSO
+		// be recognized and force Regime 2 rollup when >3 accumulate, while standalone [m] meters are not summaries.
+		const makeCustomSummary = (id: number, label: string): ActiveEntry => ({
+			id,
+			record: { id, kind: "message", role: "custom", content: `Summary ${label}\n[raw #${id * 10}..#${id * 10 + 9} archived — recall via compact_context]` },
+			message: { role: "custom", customType: "pi-sawtooth:meter", content: `Summary ${label}\n[raw #${id * 10}..#${id * 10 + 9} archived — recall via compact_context]`, timestamp: id } as unknown as ActiveEntry["message"],
+		});
+		const standaloneMeter: ActiveEntry = {
+			id: 9,
+			record: { id: 9, kind: "message", role: "custom", content: "[m] t100 #0..200 ctx 50k/150k-bud" },
+			message: { role: "custom", customType: "pi-sawtooth:meter", content: "[m] t100 #0..200 ctx 50k/150k-bud", timestamp: 9 } as unknown as ActiveEntry["message"],
+		};
+		const withCustom4 = [
+			makeSummary(1, "A"),
+			makeCustomSummary(2, "B"),
+			makeCustomSummary(3, "C"),
+			makeCustomSummary(4, "D"),
+			standaloneMeter,
+			...tail,
+		];
+		const planCustom4 = planSurgicalCuration(withCustom4, 20_000, { headSnapshotCache: false });
+		assert.ok(
+			planCustom4.suggestedCallArg.includes("[1,"),
+			`4+ stacked custom_message summaries must force rollup from #1: ${planCustom4.suggestedCallArg}`,
+		);
+	});
+
+	it("prunes cold assistant thinking blocks on LazySweep flushes with 100% cache monotonicity and provider gating", () => {
+		const dir = mkdtempSync(join(tmpdir(), "sawtooth-v610-think-"));
+		try {
+			const eng = new VirtualPagingEngine(dir, {
+				hotWindowTurns: 2,
+				minHotWindowTurns: 1,
+				minFoldableTokens: 160,
+				schedulingPolicy: "lazysweep",
+			});
+			const messages: Array<{ role: string; toolCallId?: string; toolName?: string; content: unknown }> = [];
+			for (let i = 0; i < 6; i++) {
+				const tcId = `tc_think_${i}`;
+				messages.push({ role: "user", content: `Step ${i}` });
+				messages.push({
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: `Deep chain of thought step ${i}: ${"reasoning ".repeat(220)}`, thinkingSignature: "sig_abc" },
+						{ type: "toolCall", id: tcId, name: "bash", arguments: { command: `echo ${i}` } },
+					],
+				});
+				messages.push({ role: "toolResult", toolCallId: tcId, toolName: "bash", content: [{ type: "text", text: `ok ${i}` }] });
+			}
+			// Thinking-only assistant message (no text/toolCall) must NEVER be stripped to empty content: []
+			messages.splice(2, 0, {
+				role: "assistant",
+				content: [{ type: "thinking", thinking: `Orphan thought: ${"ponder ".repeat(200)}` }],
+			});
+
+			// 1. On Google/Gemini (thinkingBilledInPrompt: false), thinking must NOT trigger flushes
+			const gemProj = eng.projectMessages(messages, {
+				contextWindow: 100_000,
+				cachePriceRatio: 0.2,
+				cacheWriteMultiplier: 1.0,
+				headSnapshotCache: false,
+				turn: 1,
+				thinkingBilledInPrompt: false,
+			});
+			assert.equal(gemProj.didFlush, false);
+			assert.equal(eng.getStats().foldedThinkingCount, 0);
+
+			// 2. On reasoning models where thinking IS re-billed (DeepSeek/Qwen/Claude), LazySweep accrues
+			//    paidThinkingRent and strips cold thinking blocks cleanly while keeping hot tail & orphan intact.
+			let flushed = false;
+			let lastProj = gemProj;
+			for (let t = 2; t <= 25; t++) {
+				lastProj = eng.projectMessages(messages, {
+					contextWindow: 100_000,
+					cachePriceRatio: 0.25,
+					cacheWriteMultiplier: 1.0,
+					headSnapshotCache: false,
+					turn: t,
+					thinkingBilledInPrompt: true,
+				});
+				if (lastProj.didFlush) {
+					flushed = true;
+					break;
+				}
+			}
+			assert.equal(flushed, true, "cold thinking rent must trigger LazySweep flush");
+			assert.ok(eng.getStats().foldedThinkingCount >= 2, "at least 2 cold assistant thinking messages should be stripped");
+
+			// Cold assistant message #1 had thinking stripped while toolCall remained intact
+			const coldAssist = lastProj.messages[1]!;
+			const coldBlocks = coldAssist.content as Array<{ type: string }>;
+			assert.ok(!coldBlocks.some((b) => b.type === "thinking"), "cold thinking block must be stripped");
+			assert.ok(coldBlocks.some((b) => b.type === "toolCall"), "cold toolCall must remain intact");
+
+			// Thinking-only message must remain untouched (never empty content: [])
+			const orphanBlocks = lastProj.messages[2]!.content as Array<{ type: string }>;
+			assert.equal(orphanBlocks.length, 1);
+			assert.equal(orphanBlocks[0]!.type, "thinking");
+
+			// Hot tail assistant message must keep full thinking intact
+			const hotAssist = lastProj.messages[lastProj.messages.length - 2]!;
+			assert.ok((hotAssist.content as Array<{ type: string }>).some((b) => b.type === "thinking"), "hot tail thinking must stay intact");
+
+			// Prefix-cache monotonicity: reload from checkpoint and confirm identical projection
+			const eng2 = new VirtualPagingEngine(dir, {
+				hotWindowTurns: 2,
+				minHotWindowTurns: 1,
+				minFoldableTokens: 160,
+				schedulingPolicy: "lazysweep",
+			});
+			const reProj = eng2.projectMessages(messages, {
+				contextWindow: 100_000,
+				cachePriceRatio: 0.25,
+				cacheWriteMultiplier: 1.0,
+				headSnapshotCache: false,
+				turn: 26,
+				thinkingBilledInPrompt: true,
+			});
+			assert.deepEqual(reProj.messages[1], lastProj.messages[1], "foldedThinkingKeys must persist monotonically across reload");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

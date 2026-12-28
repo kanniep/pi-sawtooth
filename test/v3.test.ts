@@ -8,6 +8,7 @@ import {
 	enrichSummaryWithFolioL2,
 	estimateLandingTokens,
 	extractFolioL2Manifest,
+	reduceBulkyCodemodeOutput,
 	reduceBulkyShellOutput,
 	shouldFoldOnColdCacheWritePremium,
 	shouldTriggerSkiRental,
@@ -197,8 +198,73 @@ describe("v3 Mechanism 3: Pre-Insertion Verified Deterministic Log Reduction (EP
 			// Never touches read or codemode outputs
 			assert.equal(reduceBulkyShellOutput("read", raw, { archiveDir: dir }), null);
 			assert.equal(reduceBulkyShellOutput("codemode", raw, { archiveDir: dir }), null);
+			// Receipt advertises read_ref (not raw filesystem path) to prevent boomerang tools.read dumps
+			assert.ok(res.receiptText.includes(`read_ref({id:"epr_${res.sha8}"})`), res.receiptText);
+			assert.ok(!res.receiptText.includes("full log:"), "EPR receipt must not advertise raw archivePath");
+
 			// Small outputs (<4KiB) untouched
 			assert.equal(reduceBulkyShellOutput("bash", "ok\n", { archiveDir: dir }), null);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("skips structured JSON, JSONL, and unique report/table outputs to prevent EPR boomerang re-reads", () => {
+		const dir = mkdtempSync(join(tmpdir(), "epr-struct-"));
+		try {
+			// Pretty-printed JSON array (>4KB, >=36 lines) -> must return null
+			const jsonArr = JSON.stringify(
+				Array.from({ length: 60 }, (_, i) => ({ id: i, merchant: `Vendor_${i}`, amount: i * 12.5, category: "tax" })),
+				null,
+				2,
+			);
+			assert.ok(Buffer.byteLength(jsonArr, "utf8") > 4096 && jsonArr.split("\n").length >= 36);
+			assert.equal(reduceBulkyShellOutput("bash", jsonArr, { archiveDir: dir }), null);
+
+			// JSONL export (>4KB, >=36 lines) -> must return null
+			const jsonl = Array.from({ length: 50 }, (_, i) =>
+				JSON.stringify({ row: i, account: `acct_${i}`, memo: `detailed ledger description for entry ${i} with unique text` }),
+			).join("\n");
+			assert.ok(Buffer.byteLength(jsonl, "utf8") > 4096);
+			assert.equal(reduceBulkyShellOutput("bash", jsonl, { archiveDir: dir }), null);
+
+			// Unique markdown/prose report (<16KB, <200 lines, no log noise) -> must return null
+			const words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"];
+			const prose = Array.from({ length: 55 }, (_, i) =>
+				`## Section ${words[i % 10]}_${words[Math.floor(i / 10)]}: Summary of filing item with bespoke legal notes and tax basis details for client record.`,
+			).join("\n");
+			assert.ok(Buffer.byteLength(prose, "utf8") > 4096 && Buffer.byteLength(prose, "utf8") < 16384);
+			assert.equal(reduceBulkyShellOutput("bash", prose, { archiveDir: dir }), null);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("reduces mega >=24KiB codemode JSON returns into key-indexed lossless archives with inline small keys", () => {
+		const dir = mkdtempSync(join(tmpdir(), "epr-cm-"));
+		try {
+			const payload = {
+				status: "ok",
+				summary: "3 routes inspected, 0 syntax errors",
+				hugeFile: Array.from({ length: 420 }, (_, i) => `export function routeHandler_${i}(ctx: Context) { return ctx.json({ ok: true, id: ${i} }); }`).join("\n"),
+			};
+			const raw = `Script completed\nWall time 0.3 seconds\nOutput:\n${JSON.stringify(payload)}`;
+			assert.ok(Buffer.byteLength(raw, "utf8") >= 24_576);
+
+			const res = reduceBulkyCodemodeOutput(raw, { archiveDir: dir });
+			assert.ok(res !== null, "expected mega codemode JSON payload to produce structured EPR receipt");
+			assert.ok(res.receiptBytes < res.rawBytes * 0.6, `must compress >=40%, got ${res.receiptBytes}/${res.rawBytes}`);
+			assert.ok(res.receiptText.includes("3 routes inspected, 0 syntax errors"), "small keys must stay inline");
+			assert.ok(res.receiptText.includes(`read_ref({id:"cm_${res.sha8}"`), "must include cm_ read_ref hint");
+			assert.ok(res.archivePath && existsSync(res.archivePath), "archive file must be persisted");
+			const archived = readFileSync(res.archivePath, "utf8");
+			assert.ok(archived.split("\n").length > 4, "single-line JSON must be pretty-printed in archive for line-range slicing");
+			assert.ok(archived.includes("routeHandler_419"), "archive must preserve full payload losslessly");
+
+			// Error outputs and <24KB outputs are never reduced
+			assert.equal(reduceBulkyCodemodeOutput(`Script failed\nOutput:\n${"x".repeat(30_000)}`, { archiveDir: dir }), null);
+			assert.equal(reduceBulkyCodemodeOutput(raw, { archiveDir: dir, isError: true }), null);
+			assert.equal(reduceBulkyCodemodeOutput(`Script completed\nOutput:\n${"x".repeat(12_000)}`, { archiveDir: dir }), null);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

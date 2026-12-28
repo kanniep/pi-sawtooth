@@ -127,13 +127,17 @@ export interface SurgicalCurationPlan {
 }
 
 export function isCondensedSummaryEntry(entry: ActiveEntry): boolean {
-	if (entry.record.role !== "user") return false;
+	// Native Pi folds can overwrite a leading pi-sawtooth:meter custom_message (role === "custom")
+	// in place with the summary text; recognize both user and custom summary entries, while
+	// never matching standalone "[m] ..." meter lines (which lack summary markers).
+	if (entry.record.role !== "user" && entry.record.role !== "custom") return false;
 	const { text, chars } = entryTextPreview(entry);
 	const trimmed = text.trimStart();
 	if (
 		chars < 28_000 &&
 		(trimmed.startsWith("[Condensed") ||
 			trimmed.startsWith("[Compacted") ||
+			trimmed.startsWith("[Auto-frame]") ||
 			trimmed.startsWith("(Session") ||
 			trimmed.startsWith("## Session") ||
 			trimmed.includes("recall via compact_context"))
@@ -353,7 +357,9 @@ export function planSurgicalCuration(
 	// 3. Evaluate Regime 1 (Tail-Surgical) vs Regime 2 (Sawtooth Batch Fold up to Hot Tail)
 	// Note: when stacked leading summaries exceed 18k tokens (AgentFold cap), skip Regime 1 so
 	// Regime 2 consolidates the stacked summaries + completed prefix in one multi-scale rollup.
-	const needsSummaryRollup = preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS;
+	const needsSummaryRollup =
+		preservedSummaryToks > MAX_PRESERVED_SUMMARY_TOKENS ||
+		preservedPrefixIdx > MAX_PRESERVED_SUMMARY_COUNT;
 	// Tail-surgical must clear >=80% of excessTokens in <=3 outlier outputs (or 1 tail subtask) while
 	// keeping >=55% of context cached; otherwise a single Regime 2 sawtooth fold strictly dominates.
 	const minSurgicalSave = Math.max(4_800, Math.round(excessTokens * 0.80));

@@ -46,6 +46,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { parseGitStatus, renderSawtoothFooter, type FooterGitStatus, type FooterPaint } from "./footer.ts";
 import { isMutatingShellCommand, LivelockProgressMonitor } from "./livelock.ts";
 import { formatSessionDate, installCodemodeSectionCompactor } from "./prompt-hygiene.ts";
+import { redactSecrets } from "./secret-scan.ts";
 import {
 	hasNativeBranchEdits,
 	NATIVE_METER_CUSTOM_TYPE,
@@ -70,6 +71,7 @@ import {
 	extractFolioL2Manifest,
 	findUnverifiedSummaryPaths,
 	findUnverifiedSummarySymbols,
+	reduceBulkyCodemodeOutput,
 	reduceBulkyShellOutput,
 	shouldFoldOnColdCacheWritePremium,
 	shouldTriggerSkiRental,
@@ -210,6 +212,7 @@ export {
 	parseLedger,
 	ProjectRecordStore,
 	readHandoffPacket,
+	reduceBulkyCodemodeOutput,
 	reduceBulkyShellOutput,
 	resolveLedgerPath,
 	resolveProjectStorageDir,
@@ -694,12 +697,14 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		if (emitChanges && isNew) {
 			const n = stamp.committed ?? 0;
 			const fileWord = `${n} ${n === 1 ? "file" : "files"}`;
+			const isBgSync = (stamp.mode ?? "bg") === "bg";
 			if (stamp.pushed) {
 				emitMemoryUi(ctx, {
 					kind: "sync",
 					label: "↻ pushed",
 					summary: n > 0 ? `${fileWord} → origin` : "up to date → origin",
 					details: { mode: stamp.mode ?? "bg", ...(stamp.pulled ? { pulled: "yes" } : {}) },
+					verboseOnly: isBgSync,
 				});
 			} else if (stamp.pulled) {
 				emitMemoryUi(ctx, {
@@ -707,6 +712,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					label: "↻ pulled",
 					summary: n > 0 ? `updates (+${fileWord} local)` : "updates ← origin",
 					details: { mode: stamp.mode ?? "bg" },
+					verboseOnly: isBgSync,
 				});
 			} else if (n > 0) {
 				emitMemoryUi(ctx, {
@@ -714,6 +720,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					label: "↻ sync",
 					summary: `saved ${fileWord} locally`,
 					details: { mode: stamp.mode ?? "bg" },
+					verboseOnly: isBgSync,
 				});
 			} else if (stamp.mode === "pull") {
 				emitMemoryUi(ctx, {
@@ -2250,6 +2257,47 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					currentContent = replacedContent;
 				}
 			}
+		} else if (event.toolName === "codemode" && Array.isArray(event.content) && event.content.length > 0 && !evAny.isError) {
+			const hasNonText = event.content.some(
+				(b) => !b || typeof b !== "object" || (b as { type?: string }).type !== "text",
+			);
+			if (!hasNonText) {
+				const textBlocks = event.content.filter(
+					(b): b is { type: "text"; text: string } =>
+						Boolean(b) && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string",
+				);
+				if (textBlocks.length > 0) {
+					const rawText = textBlocks.map((b) => b.text).join("\n");
+					const receipt = reduceBulkyCodemodeOutput(rawText, { archiveDir: m.sessionDir, isError: Boolean(evAny.isError) });
+					if (receipt) {
+						if (receipt.archivePath) {
+							const codePreview =
+								typeof evAny.input?.code === "string" && evAny.input.code.trim()
+									? redactSecrets(evAny.input.code.trim()).text.split("\n")[0]!.slice(0, 64)
+									: "codemode";
+							pe.registerExternalRef({
+								refId: `cm_${receipt.sha8}`,
+								toolName: "codemode",
+								summaryTarget: codePreview,
+								filePath: receipt.archivePath,
+								bytes: receipt.rawBytes,
+								lines: receipt.rawLines,
+							});
+						}
+						appendTelemetry({
+							type: "epr",
+							toolName: "codemode",
+							rawBytes: receipt.rawBytes,
+							receiptBytes: receipt.receiptBytes,
+							rawLines: receipt.rawLines,
+							sha8: receipt.sha8,
+							archivePath: receipt.archivePath,
+						});
+						replacedContent = [{ type: "text" as const, text: receipt.receiptText }];
+						currentContent = replacedContent;
+					}
+				}
+			}
 		}
 
 		// Track livelock progress signals (unseen mutating actions or unseen read payloads)
@@ -2791,6 +2839,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				estimatedRemainingTurns: remTurns ?? undefined,
 				turn: m.meta.turn,
 				deferRentCheckpoint: true,
+				thinkingBilledInPrompt: ctx.model?.provider !== "google",
 			};
 			let proj = pe.projectMessages(
 				msgs as unknown as Array<AgentMessage & { toolCallId?: string; toolName?: string }>,

@@ -460,8 +460,68 @@ export function findUnverifiedSummarySymbols(
 // ---- 3. Pre-Insertion Verified Deterministic Log Reduction (SoL-Pi EPR-lite) ---- //
 
 export const EPR_MIN_BYTES = 4_096;
+export const CODEMODE_EPR_MIN_BYTES = 24_576;
 const EPR_MAX_RATIO = 0.60; // Require >= 40% reduction; otherwise return raw verbatim
+const EPR_JSON_SKIP_MAX_BYTES = 24_576;
+const EPR_PROSE_SKIP_MAX_BYTES = 16_384;
 const SIGNAL_LINE_RE = /\b(?:error|fail(?:ed|ure|s)?|exception|assert(?:ion)?|traceback|warning|warn|pass(?:ed|ing)?|exit\s*code|not\s+ok|ok\s+\d+|expected|received|diff|typeerror|syntaxerror|referenceerror|err_[a-z0-9_]+|summary|tests?\s+\d+)\b|[✗×✓]/i;
+const LOG_NOISE_LINE_RE =
+	/^\s*(?:[✔✓✗✖×]|\[?(?:info|debug|trace|warn|notice|ok|pass|fail|skip|verbose)\]?\b|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}|\d{2}:\d{2}:\d{2}|ok\s+\d+|not\s+ok\s+\d+|\+\s|npm\s|yarn\s|pnpm\s|cargo\s|gcc\s|clang\s|tsc\s|compiling\b|building\b|downloading\b|fetching\b|installing\b|unpacking\b|step\s+\d+\/\d+|#\d+\s+(?:DONE|CACHED|\d+\.\d+))/i;
+const PRETTY_JSON_LINE_RE = /^\s*(?:"[^"\\]*(?:\\.[^"\\]*)*"\s*:|[\[\]{}],?$|(?:true|false|null|-?\d+(?:\.\d+)?),?$)/;
+
+/**
+ * Detect structured data payloads (JSON, JSONL, or non-repetitive markdown/tables/reports)
+ * where stripping middle lines forces an immediate boomerang re-read of the archived file.
+ */
+function isStructuredDataShellOutput(rawText: string, lines: readonly string[], rawBytes: number): boolean {
+	if (rawBytes <= EPR_JSON_SKIP_MAX_BYTES) {
+		const trimmed = rawText.trim();
+		if (
+			(trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+			(trimmed.startsWith("[") && trimmed.endsWith("]"))
+		) {
+			try {
+				JSON.parse(trimmed);
+				return true;
+			} catch {
+				// Not valid JSON; continue structural checks
+			}
+		}
+		const nonEmpty = lines.map((l) => l.trim()).filter((l) => l.length > 0);
+		if (nonEmpty.length >= 6) {
+			let jsonlLines = 0;
+			let prettyJsonLines = 0;
+			const startsJson = trimmed.startsWith("{") || trimmed.startsWith("[");
+			for (const l of nonEmpty) {
+				if ((l.startsWith("{") && l.endsWith("}")) || (l.startsWith("[") && l.endsWith("]"))) {
+					jsonlLines++;
+				}
+				if (startsJson && PRETTY_JSON_LINE_RE.test(l)) {
+					prettyJsonLines++;
+				}
+			}
+			if (jsonlLines / nonEmpty.length >= 0.6) return true;
+			if (startsJson && prettyJsonLines / nonEmpty.length >= 0.65) return true;
+		}
+	}
+	if (rawBytes <= EPR_PROSE_SKIP_MAX_BYTES && lines.length < 200) {
+		const nonEmpty = lines.map((l) => l.trim()).filter((l) => l.length > 0);
+		if (nonEmpty.length >= 10) {
+			let noisy = 0;
+			for (const l of nonEmpty) {
+				if (LOG_NOISE_LINE_RE.test(l)) noisy++;
+			}
+			// Normalize numbers so repetitive log lines ("step 1", "step 2", "module_3") collapse
+			// to one template while genuine reports/tables/exports keep high template diversity.
+			const templates = new Set(nonEmpty.map((l) => l.replace(/\b\d+\b/g, "#")));
+			const uniqueTemplateRatio = templates.size / nonEmpty.length;
+			if (noisy / nonEmpty.length < 0.08 && uniqueTemplateRatio >= 0.85) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
 
 export interface EprReceiptResult {
 	receiptText: string;
@@ -489,6 +549,7 @@ export function reduceBulkyShellOutput(
 
 	const lines = rawText.split("\n");
 	if (lines.length < 36) return null; // dense single-line/JSON payloads -> keep raw verbatim
+	if (isStructuredDataShellOutput(rawText, lines, rawBytes)) return null;
 
 	const sha8 = createHash("sha256").update(rawText).digest("hex").slice(0, 8);
 	let archivePath: string | null = null;
@@ -538,8 +599,10 @@ export function reduceBulkyShellOutput(
 		prev = idx;
 	}
 
+	// Advertise read_ref (supports bounded startLine/endLine) rather than raw filesystem path
+	// so agents slice instead of dumping the whole archived log back into context via tools.read.
 	const handle = archivePath
-		? ` | full log: ${archivePath} | recall: read_ref({id:"epr_${sha8}"})`
+		? ` | recall: read_ref({id:"epr_${sha8}"}) (slice with startLine/endLine)`
 		: "";
 	const header = `[EPR receipt ${toolName} #${sha8}: ${lines.length} lines, ${rawBytes}B -> ${sorted.length} key lines${handle}]`;
 	const receiptText = header + "\n" + bodyLines.join("\n");
@@ -556,5 +619,186 @@ export function reduceBulkyShellOutput(
 		rawBytes,
 		receiptBytes,
 		rawLines: lines.length,
+	};
+}
+
+/**
+ * Conservative pre-insertion structured reducer for mega codemode returns (>= 24 KiB).
+ * Pretty-prints single-line JSON payloads before archiving so read_ref({id:"cm_...", startLine, endLine})
+ * supports exact line-range slicing, and keeps small keys + generous previews inline to avoid boomerangs.
+ */
+export function reduceBulkyCodemodeOutput(
+	rawText: string,
+	opts?: { minBytes?: number; archiveDir?: string; isError?: boolean },
+): EprReceiptResult | null {
+	if (opts?.isError) return null;
+	if (/^Script failed\b/i.test(rawText.trimStart())) return null;
+	const minBytes = opts?.minBytes ?? CODEMODE_EPR_MIN_BYTES;
+	const rawBytes = Buffer.byteLength(rawText, "utf8");
+	if (rawBytes < minBytes) return null;
+
+	const sha8 = createHash("sha256").update(rawText).digest("hex").slice(0, 8);
+
+	// Split Pi-Bolt codemode envelope ("Script completed\nWall time ...\nOutput:\n...") from body.
+	let envelopePrefix = "";
+	let bodyRaw = rawText;
+	const outMarker = "\nOutput:\n";
+	const outIdx = rawText.indexOf(outMarker);
+	if (outIdx >= 0 && outIdx < 240) {
+		envelopePrefix = rawText.slice(0, outIdx + outMarker.length);
+		bodyRaw = rawText.slice(outIdx + outMarker.length);
+	}
+
+	// Detect leading Pi-Bolt truncation warning lines before JSON body.
+	let warningPrefix = "";
+	let payloadText = bodyRaw;
+	const bodyLines = bodyRaw.split("\n");
+	let firstPayloadLine = 0;
+	while (
+		firstPayloadLine < Math.min(4, bodyLines.length) &&
+		/^(?:Warning: truncated output|Total output lines:)/i.test(bodyLines[firstPayloadLine]!.trim())
+	) {
+		firstPayloadLine++;
+	}
+	if (firstPayloadLine > 0) {
+		warningPrefix = bodyLines.slice(0, firstPayloadLine).join("\n") + "\n";
+		payloadText = bodyLines.slice(firstPayloadLine).join("\n");
+	}
+
+	// Attempt to parse JSON object payload for key-indexed receipt + pretty-printed lossless archive.
+	let parsedObj: Record<string, unknown> | null = null;
+	const trimmedPayload = payloadText.trim();
+	if (trimmedPayload.startsWith("{") && trimmedPayload.endsWith("}")) {
+		try {
+			const val = JSON.parse(trimmedPayload);
+			if (val && typeof val === "object" && !Array.isArray(val)) {
+				parsedObj = val as Record<string, unknown>;
+			}
+		} catch {
+			// Truncated or non-JSON text -> fall through to multi-line head/tail reducer
+		}
+	}
+
+	const redactedArchiveText = parsedObj
+		? redactSecrets(envelopePrefix + warningPrefix + JSON.stringify(parsedObj, null, 2)).text
+		: redactSecrets(rawText).text;
+	const archiveLines = redactedArchiveText.split("\n");
+
+	let archivePath: string | null = null;
+	if (opts?.archiveDir) {
+		try {
+			const dir = join(opts.archiveDir, "epr");
+			mkdirSync(dir, { recursive: true });
+			archivePath = join(dir, `codemode-${sha8}.txt`);
+			writeFileSync(archivePath, redactedArchiveText, "utf8");
+		} catch {
+			archivePath = null;
+		}
+	}
+
+	const handle = archivePath
+		? ` | recall: read_ref({id:"cm_${sha8}"}) (slice with startLine/endLine)`
+		: "";
+
+	let summaryBody: string;
+	if (parsedObj) {
+		// Build exact line map for each top-level key in the pretty-printed archive.
+		const keys = Object.keys(parsedObj);
+		const keyStartLine = new Map<string, number>();
+		const keyEndLine = new Map<string, number>();
+		for (let ln = 0; ln < archiveLines.length; ln++) {
+			const m = /^ {2}"([^"]+)": /.exec(archiveLines[ln]!);
+			if (m && !keyStartLine.has(m[1]!)) {
+				keyStartLine.set(m[1]!, ln + 1);
+			}
+		}
+		for (let ki = 0; ki < keys.length; ki++) {
+			const k = keys[ki]!;
+			const start = keyStartLine.get(k);
+			if (start === undefined) continue;
+			const nextKey = keys[ki + 1];
+			const nextStart = nextKey !== undefined ? keyStartLine.get(nextKey) : undefined;
+			keyEndLine.set(k, nextStart !== undefined ? nextStart - 1 : archiveLines.length);
+		}
+
+		const INLINE_BUDGET_CHARS = 6_000;
+		let inlineUsed = 0;
+		const keySections: string[] = [];
+		for (const k of keys) {
+			const rawVal = parsedObj[k];
+			const serialized = typeof rawVal === "string" ? rawVal : JSON.stringify(rawVal);
+			const safeVal = redactSecrets(serialized).text;
+			const valBytes = Buffer.byteLength(safeVal, "utf8");
+			const sLn = keyStartLine.get(k);
+			const eLn = keyEndLine.get(k);
+			const lineHint = sLn !== undefined && eLn !== undefined ? `L${sLn}-${eLn}, ` : "";
+			if (safeVal.length <= 1_400 && inlineUsed + safeVal.length <= INLINE_BUDGET_CHARS) {
+				inlineUsed += safeVal.length;
+				keySections.push(`[${k}] (${lineHint}${valBytes}B):\n${safeVal}`);
+			} else {
+				const headPreview = safeVal.slice(0, 480).replace(/\n+$/g, "");
+				const tailPreview = safeVal.length > 720 ? safeVal.slice(-200).replace(/^\n+/g, "") : "";
+				const preview = tailPreview
+					? `${headPreview}\n... [${valBytes}B total] ...\n${tailPreview}`
+					: headPreview;
+				keySections.push(`[${k}] (${lineHint}${valBytes}B — use read_ref({id:"cm_${sha8}", startLine:${sLn ?? 1}, endLine:${Math.min(eLn ?? 120, (sLn ?? 1) + 120)}})):\n${preview}`);
+			}
+		}
+		summaryBody = keySections.join("\n\n");
+	} else {
+		// Non-JSON bulky output: keep generous head (~4.2KB) + error/signal lines + tail (~2KB)
+		const safeLines = redactSecrets(payloadText).text.split("\n");
+		const outParts: string[] = [];
+		if (safeLines.length <= 8) {
+			// Few ultra-long lines (e.g. truncated single-line JSON): slice head + tail by characters
+			const flat = safeLines.join("\n");
+			outParts.push(flat.slice(0, 4_200));
+			outParts.push(`... [${Math.max(0, flat.length - 6_200)} chars omitted — page in via read_ref({id:"cm_${sha8}"})] ...`);
+			outParts.push(flat.slice(-2_000));
+		} else {
+			const keepIdx = new Set<number>();
+			let headChars = 0;
+			for (let i = 0; i < Math.min(45, safeLines.length) && headChars < 4_200; i++) {
+				keepIdx.add(i);
+				headChars += safeLines[i]!.length + 1;
+			}
+			let tailChars = 0;
+			for (let i = safeLines.length - 1; i >= Math.max(0, safeLines.length - 20) && tailChars < 2_000; i--) {
+				keepIdx.add(i);
+				tailChars += safeLines[i]!.length + 1;
+			}
+			let sigCount = 0;
+			for (let i = 0; i < safeLines.length && sigCount < 15; i++) {
+				if (!keepIdx.has(i) && SIGNAL_LINE_RE.test(safeLines[i]!)) {
+					keepIdx.add(i);
+					sigCount++;
+				}
+			}
+			const sorted = [...keepIdx].sort((a, b) => a - b);
+			let prev = -1;
+			for (const idx of sorted) {
+				if (prev >= 0 && idx > prev + 1) {
+					outParts.push(`... [${idx - prev - 1} lines omitted] ...`);
+				}
+				outParts.push(safeLines[idx]!.slice(0, 400));
+				prev = idx;
+			}
+		}
+		summaryBody = outParts.join("\n");
+	}
+
+	const header = `[EPR receipt codemode #${sha8}: ${archiveLines.length} lines, ${rawBytes}B${handle}]`;
+	const receiptText = `${envelopePrefix}${warningPrefix}${header}\n${summaryBody}`;
+	const receiptBytes = Buffer.byteLength(receiptText, "utf8");
+	if (receiptBytes >= rawBytes * EPR_MAX_RATIO) return null;
+	if (!receiptText.includes(sha8)) return null;
+
+	return {
+		receiptText,
+		archivePath,
+		sha8,
+		rawBytes,
+		receiptBytes,
+		rawLines: archiveLines.length,
 	};
 }
