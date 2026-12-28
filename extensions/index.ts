@@ -110,8 +110,10 @@ import {
 	applyHsaEmptyWrapper,
 	computeAdaptiveMinBatchTokens,
 	computeHotStartIndex,
+	estimateIdleColdCacheProbability,
 	evaluateBatchPagingGate,
 	evaluateLazySweepGate,
+	type FreeSweepSpec,
 	getMessageFingerprint,
 	isShellErrorOutput,
 	normalizeRepoPath,
@@ -913,7 +915,11 @@ let lastAutoFrameTurn: number | undefined = undefined;
 	let observedHeadSnapshotCache = false;
 	let observedBilledCacheWrite = false;
 	let stagedPreservedPrefixToks = 0;
+	let stagedPreservedPrefixCount = 0;
 	let checkPostEditCacheToks = 0;
+	let lastAssistantTs = 0;
+	let idleSweepEvaluatedTurn: number | null = null;
+	let pendingPostCompactSweep: { minCandidateIndex: number } | null = null;
 	// v3 EOQ / ski-rental tracking state
 	let growthEmaTokens = 3_500;
 	let growthSumTokens = 3_500 * 3;
@@ -1240,7 +1246,11 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		pendingLivelockNote = null;
 		livelockMonitor.reset();
 		stagedPreservedPrefixToks = 0;
+		stagedPreservedPrefixCount = 0;
 		checkPostEditCacheToks = 0;
+		lastAssistantTs = 0;
+		idleSweepEvaluatedTurn = null;
+		pendingPostCompactSweep = null;
 		growthEmaTokens = 3_500;
 		growthSumTokens = 3_500 * 3;
 		growthSamples = 3;
@@ -1699,9 +1709,12 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				lastFoldSummaryChars = enrichedInputs.reduce((s, inp) => s + (inp.summary?.length ?? 0), 0);
 				const staged = m.stageCompactionPatches(enrichedInputs, ctx.model);
 				const earliestStagedId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
-				stagedPreservedPrefixToks = entriesBeforeStage
-					.filter((e) => e.id < earliestStagedId)
-					.reduce((s, e) => s + estimateTokensFromChars(entryTextPreview(e).chars), 0);
+				const preservedPrefixEntries = entriesBeforeStage.filter((e) => e.id < earliestStagedId);
+				stagedPreservedPrefixCount = preservedPrefixEntries.length;
+				stagedPreservedPrefixToks = preservedPrefixEntries.reduce(
+					(s, e) => s + estimateTokensFromChars(entryTextPreview(e).chars),
+					0,
+				);
 				stagedThisTurn = true;
 				recordSuccessfulCuration(m.meta.turn);
 				const rangeDesc = staged.edits
@@ -2623,6 +2636,22 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		emergencySweepCount = 0;
 		handoffPending = false;
 		lastAutoFrameTurn = undefined;
+		// Seed lastAssistantTs from persisted session branch so process restarts after idle gaps
+		// still detect expired provider prompt caches on the first resumed turn.
+		try {
+			const branch = ctx.sessionManager.getBranch();
+			for (let i = branch.length - 1; i >= 0; i--) {
+				const ent = branch[i] as { type?: string; timestamp?: string | number; message?: { role?: string; timestamp?: string | number } } | undefined;
+				if (ent?.type === "message" && ent.message?.role === "assistant") {
+					const rawTs = ent.timestamp ?? ent.message.timestamp;
+					const parsed = typeof rawTs === "number" ? rawTs : typeof rawTs === "string" ? Date.parse(rawTs) : NaN;
+					if (Number.isFinite(parsed) && parsed > 0) {
+						lastAssistantTs = parsed;
+						break;
+					}
+				}
+			}
+		} catch { /* ignore */ }
 		transcriptPathChecked = null;
 		transcriptPathExists = false;
 		// v6.0 native memory store: zero external binaries, single git spawn + persisted root cache,
@@ -2713,6 +2742,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		const summary = enrichSummaryWithFolioL2("[Auto-frame] topic shift; cold exploration span folded (lossless recall via read_ref)", entries, [plan.start, plan.end]);
 		const staged = m.stageCompactionPatches([{ start: plan.start, end: plan.end, summary }], ctx.model);
 		if (staged.edits.length === 0) return;
+		const autoEarliestId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
+		stagedPreservedPrefixCount = entries.filter((e) => e.id < autoEarliestId).length;
 		stagedThisTurn = true;
 		lastAutoFrameTurn = m.meta.turn;
 		resetAdvised = false;
@@ -2885,6 +2916,35 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				thinkingBilledInPrompt: ctx.model?.provider !== "google",
 				softBudgetTokens: effBudget.softBudgetTokens,
 				growthPerTurn: growthEmaTokens,
+				freeSweep: (() => {
+					if (pendingPostCompactSweep) {
+						const spec = pendingPostCompactSweep;
+						pendingPostCompactSweep = null;
+						return {
+							coldProbability: 1.0,
+							minCandidateIndex: spec.minCandidateIndex,
+							reason: "post_compact_piggyback",
+							hotTurnsOverride: 2,
+						} satisfies FreeSweepSpec;
+					}
+					if (lastAssistantTs > 0 && idleSweepEvaluatedTurn !== m.meta.turn) {
+						idleSweepEvaluatedTurn = m.meta.turn;
+						const pCold = estimateIdleColdCacheProbability({
+							idleGapMs: Math.max(0, Date.now() - lastAssistantTs),
+							modelId: ctx.model?.id,
+							provider: ctx.model?.provider,
+							cacheWriteMultiplier,
+						});
+						if (pCold > 0) {
+							return {
+								coldProbability: pCold,
+								minCandidateIndex: 0,
+								reason: "idle_ttl_free_sweep",
+							} satisfies FreeSweepSpec;
+						}
+					}
+					return undefined;
+				})(),
 			};
 			let proj = pe.projectMessages(
 				msgs as unknown as Array<AgentMessage & { toolCallId?: string; toolName?: string }>,
@@ -2964,6 +3024,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		}
 		const editCheck = m.detectAndApplyEdits(ctx.model);
 		if (editCheck.applied) {
+			pendingPostCompactSweep = {
+				minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : stagedPreservedPrefixCount,
+			};
+			stagedPreservedPrefixCount = 0;
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
 			recordSuccessfulCuration(m.meta.turn);
 			const ratioAfter = getContextFillRatio(m.meta);
@@ -3021,6 +3085,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				return;
 			}
 
+			lastAssistantTs = Date.now();
 			if ((assistant.usage?.cacheWrite ?? 0) > 0) observedBilledCacheWrite = true;
 			recordTurnUsage(currentManager.meta, assistant.usage, ctx.model?.contextWindow ?? null);
 			if (checkPostEditCacheToks >= 15_000) {
@@ -3034,6 +3099,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			if (appliedEdit) {
 				checkPostEditCacheToks = stagedPreservedPrefixToks;
 				stagedPreservedPrefixToks = 0;
+				pendingPostCompactSweep = {
+					minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : stagedPreservedPrefixCount,
+				};
+				stagedPreservedPrefixCount = 0;
 				recordObservedFold(currentManager.meta.turn, appliedEdit, assistant.usage?.output ?? 0);
 				recordSuccessfulCuration(currentManager.meta.turn);
 				if (getContextFillRatio(currentManager.meta) !== null && getContextFillRatio(currentManager.meta)! < SOFT_BUDGET_RATIO) {
@@ -3113,6 +3182,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			return;
 		}
 
+		lastAssistantTs = Date.now();
 		if ((assistant.usage?.cacheWrite ?? 0) > 0) observedBilledCacheWrite = true;
 		recordTurnUsage(legacy.meta, assistant.usage, ctx.model?.contextWindow ?? null);
 		if (checkPostEditCacheToks >= 15_000) {
@@ -3127,6 +3197,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		if (editCheck.applied) {
 			checkPostEditCacheToks = stagedPreservedPrefixToks;
 			stagedPreservedPrefixToks = 0;
+			pendingPostCompactSweep = {
+				minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : stagedPreservedPrefixCount,
+			};
+			stagedPreservedPrefixCount = 0;
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
 			recordObservedFold(legacy.meta.turn, editCheck.applied, assistant.usage?.output ?? 0);
 			recordSuccessfulCuration(legacy.meta.turn);
@@ -3692,6 +3766,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const entries = m.getActiveEntries(ctx.model);
 				if (decideFrameFold(entries, startId, endId)) {
 					const staged = m.stageCompactionPatches([{ start: startId, end: endId, summary }], ctx.model);
+					const frameEarliestId = staged.edits.length > 0 ? Math.min(...staged.edits.map((e) => e.appliedRange[0]!)) : startId;
+					stagedPreservedPrefixCount = entries.filter((e) => e.id < frameEarliestId).length;
 					stagedThisTurn = true;
 					recordSuccessfulCuration(m.meta.turn);
 					notify(

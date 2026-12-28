@@ -214,8 +214,10 @@ export function planAutoFrameFold(
 	if (opts.lastAutoFrameTurn != null && opts.turn - opts.lastAutoFrameTurn < cooldown) return null;
 	if (entries.length <= 3) return null;
 	let startId = 0;
-	for (let i = entries.length - 1; i >= 0; i--) {
-		if (isCondensedSummaryEntry(entries[i]!)) { startId = entries[i]!.id + 1; break; }
+	if (!opts.headSnapshotCache) {
+		for (let i = entries.length - 1; i >= 0; i--) {
+			if (isCondensedSummaryEntry(entries[i]!)) { startId = entries[i]!.id + 1; break; }
+		}
 	}
 	const cutoffIdx = computeSafeCutoffIndex(entries);
 	if (cutoffIdx < 0) return null;

@@ -120,16 +120,27 @@ export interface BatchGateInput {
 	hardCeilingRatio: number;
 }
 
+export interface FreeSweepSpec {
+	/** Probability in (0, 1] that the provider cache is already cold from minCandidateIndex onward. */
+	coldProbability: number;
+	/** Lowest message index eligible for free sweep (0 when entire cache is cold; >= edit index on partial LCP fold). */
+	minCandidateIndex?: number;
+	/** Gate reason emitted when the free sweep fires. */
+	reason: "idle_ttl_free_sweep" | "post_compact_piggyback";
+	/** Optional tighter hot window (in turns) used exclusively for the free sweep pass. */
+	hotTurnsOverride?: number;
+}
+
 export interface BatchGateDecision {
 	shouldFlush: boolean;
-	reason: "no_candidates" | "below_min_batch" | "hard_ceiling" | "break_even" | "not_profitable" | "lazysweep_rent" | "rent_accruing" | "deferred_near_fold";
+	reason: "no_candidates" | "below_min_batch" | "hard_ceiling" | "break_even" | "not_profitable" | "lazysweep_rent" | "rent_accruing" | "deferred_near_fold" | "idle_ttl_free_sweep" | "post_compact_piggyback";
 	coldTokensB: number;
 	suffixTokensS: number;
 	totalTokens: number;
 	contextWindow: number;
 	expectedSavings: number;
 	recomputePenalty: number;
-	/** Index into ordered candidates where LazySweep cuts (undefined unless lazysweep_rent/hard_ceiling). */
+	/** Index into ordered candidates where LazySweep cuts (undefined unless lazysweep_rent/hard_ceiling/freeSweep). */
 	sweepStartCandidateIdx?: number;
 }
 
@@ -140,6 +151,8 @@ export interface LazySweepCandidateInput {
 	paidRentTokens: number;
 	/** Retained tokens A_t(c) after this candidate (full retained prompt on head-snapshot caches). */
 	retainedAfterTokens: number;
+	/** Message index in the projected transcript (used to enforce prefix-monotonic minCandidateIndex). */
+	messageIndex?: number;
 }
 
 export interface LazySweepGateInput {
@@ -158,6 +171,8 @@ export interface LazySweepGateInput {
 	growthPerTurn?: number;
 	/** True on head-snapshot cache models where standalone LazySweep pays a full prompt rebuild. */
 	headSnapshotCache?: boolean;
+	/** Optional zero/reduced-penalty free sweep when provider cache is already cold (idle TTL or post-compact). */
+	freeSweep?: FreeSweepSpec;
 }
 
 export interface PagingRuntimeInfo {
@@ -179,6 +194,8 @@ export interface PagingRuntimeInfo {
 	softBudgetTokens?: number;
 	/** Observed EMA prompt growth per turn for fold-horizon payback capping. */
 	growthPerTurn?: number;
+	/** Optional zero/reduced-penalty free sweep when provider cache is already cold (idle TTL or post-compact). */
+	freeSweep?: FreeSweepSpec;
 }
 
 export interface RecordToolResultInput {
@@ -570,6 +587,39 @@ export function evaluateLazySweepGate(input: LazySweepGateInput): BatchGateDecis
 		};
 	}
 
+	// Zero/reduced-penalty free sweep when provider cache is already cold (post-compact piggyback or idle TTL expiry).
+	// Uses strict 1-turn Bayesian EV: pCold * w * B >= (1 - pCold) * (w - r) * A (positive EV even with 0 future turns).
+	if (input.freeSweep && Number.isFinite(input.freeSweep.coldProbability) && input.freeSweep.coldProbability > 0) {
+		const pCold = Math.max(0, Math.min(1, input.freeSweep.coldProbability));
+		const minIdx = input.freeSweep.minCandidateIndex ?? 0;
+		let startJ = -1;
+		for (let j = 0; j < n; j++) {
+			if ((cands[j]!.messageIndex ?? 0) >= minIdx) {
+				startJ = j;
+				break;
+			}
+		}
+		if (startJ >= 0) {
+			const B = suffixCold[startJ]!;
+			const A = Math.max(0, cands[startJ]!.retainedAfterTokens);
+			const immediateSave = pCold * w * B;
+			const expectedBust = (1 - pCold) * rewriteRate * A;
+			if (B >= 400 && immediateSave + 1e-9 >= expectedBust) {
+				return {
+					shouldFlush: true,
+					reason: input.freeSweep.reason,
+					coldTokensB: B,
+					suffixTokensS: A,
+					totalTokens: input.totalTokens,
+					contextWindow: input.contextWindow,
+					expectedSavings: immediateSave,
+					recomputePenalty: expectedBust,
+					sweepStartCandidateIdx: startJ,
+				};
+			}
+		}
+	}
+
 	// Fold-coordinated deferral: avoid paying a standalone LazySweep cache bust right before
 	// an imminent Sawtooth compact_context fold (eliminates double cache-bust on head-snapshot caches).
 	let effectiveMaxPayback = input.maxPaybackTurns;
@@ -631,6 +681,38 @@ export function evaluateLazySweepGate(input: LazySweepGateInput): BatchGateDecis
 		expectedSavings: suffixRent[0]!,
 		recomputePenalty: fullPenalty,
 	};
+}
+
+/**
+ * Empirically calibrated probability in [0, 1] that the provider's prompt cache has expired
+ * after an idle gap of idleGapMs (calibrated across 60 real Pi sessions; conservative thresholds
+ * so warm caches are not disturbed).
+ */
+export function estimateIdleColdCacheProbability(input: {
+	idleGapMs: number;
+	modelId?: string;
+	provider?: string;
+	cacheWriteMultiplier?: number;
+}): number {
+	const gapMin = Number.isFinite(input.idleGapMs) && input.idleGapMs > 0 ? input.idleGapMs / 60_000 : 0;
+	if (gapMin < 5.5) return 0;
+	const id = (input.modelId ?? "").toLowerCase();
+	const prov = (input.provider ?? "").toLowerCase();
+	// DeepSeek implicit cache stays 87.5%+ hot even past 60 min — never idle-sweep.
+	if (id.includes("deepseek") || prov.includes("deepseek")) return 0;
+	const w = Number.isFinite(input.cacheWriteMultiplier) ? input.cacheWriteMultiplier! : 1.0;
+	// Explicit 1-hour extended cache-write tier (e.g. Anthropic 2.0x write).
+	if (w >= 1.75) return gapMin >= 61 ? 0.95 : 0;
+	// Explicit 5-minute ephemeral cache-write tier (e.g. Anthropic 1.25x write) or Claude.
+	if (w >= 1.05 || id.includes("claude") || prov.includes("anthropic")) return gapMin >= 5.5 ? 0.95 : 0;
+	// Gemini implicit cache: 71.1% cold at 30-60m, 86.5% cold at 60m+.
+	if (prov === "google" || id.includes("gemini")) {
+		if (gapMin >= 60) return 0.86;
+		if (gapMin >= 35) return 0.72;
+		return 0;
+	}
+	// Qwen, GLM, OpenAI, and other implicit-cache providers: ~100% cold at 60m+.
+	return gapMin >= 60 ? 0.95 : 0;
 }
 
 // ---- Hot Recency Window ---- //
@@ -720,7 +802,7 @@ export function normalizeRepoPath(rawPath: string, cwd?: string): string {
 	return norm;
 }
 
-function extractArtifactInfo(
+export function extractArtifactInfo(
 	toolName: string,
 	input?: Record<string, unknown>,
 	toolCallId?: string,
@@ -792,11 +874,33 @@ function extractArtifactInfo(
 		}
 		if (typeof input.code === "string" && input.code.trim().length > 0) {
 			const normCode = input.code.trim();
+			const readPaths: string[] = [];
+			const writePaths: string[] = [];
+			if (t === "codemode") {
+				const writeSet = new Set<string>();
+				for (const m of normCode.matchAll(/\btools\.(?:edit|write)\s*\(\s*\{[^}]*?\b(?:path|file_path)\s*:\s*["'`]([^"'`\n]+)["'`]/g)) {
+					const norm = normalizeRepoPath(m[1]!, cwd);
+					if (norm) writeSet.add(norm);
+				}
+				for (const p of writeSet) writePaths.push(p);
+				const hasSideEffect = /\btools\.(?:edit|write|bash|powershell|compact_context)\s*\(/.test(normCode);
+				if (!hasSideEffect && writePaths.length === 0) {
+					const readSet = new Set<string>();
+					for (const m of normCode.matchAll(/\btools\.read\s*\(\s*\{[^}]*?\b(?:path|file_path)\s*:\s*["'`]([^"'`\n]+)["'`]/g)) {
+						const norm = normalizeRepoPath(m[1]!, cwd);
+						if (norm) readSet.add(norm);
+					}
+					// Only bind single-file pure-read scripts so editing one file in a multi-file batch never prematurely supersedes sibling reads.
+					if (readSet.size === 1) {
+						for (const p of readSet) readPaths.push(p);
+					}
+				}
+			}
 			return {
 				artifactKey: `${t}:${shortStableHash(normCode)}`,
 				summaryTarget: extractCodeSummaryTarget(redactSecrets(normCode).text),
-				readPaths: [],
-				writePaths: [],
+				readPaths,
+				writePaths,
 				isFullFileRead: false,
 			};
 		}
@@ -2008,7 +2112,10 @@ export class VirtualPagingEngine {
 			else delete this.paidRent[c.toolCallId];
 		};
 
-		const evaluateGate = (a: ReturnType<VirtualPagingEngine["analyzeColdCandidates"]>): BatchGateDecision => {
+		const evaluateGate = (
+			a: ReturnType<VirtualPagingEngine["analyzeColdCandidates"]>,
+			freeSweepOverride?: FreeSweepSpec,
+		): BatchGateDecision => {
 			if (this.config.schedulingPolicy === "lazysweep") {
 				return evaluateLazySweepGate({
 					candidates: a.candidates.map((c) => ({
@@ -2016,6 +2123,7 @@ export class VirtualPagingEngine {
 						savingsTokens: c.savingsTokens,
 						paidRentTokens: getCandidateRent(c),
 						retainedAfterTokens: c.retainedAfterTokens,
+						messageIndex: c.index,
 					})),
 					totalTokens: a.totalTokens,
 					contextWindow: runtime.contextWindow,
@@ -2026,6 +2134,7 @@ export class VirtualPagingEngine {
 					softBudgetTokens: runtime.softBudgetTokens,
 					growthPerTurn: runtime.growthPerTurn,
 					headSnapshotCache: runtime.headSnapshotCache,
+					freeSweep: freeSweepOverride,
 				});
 			}
 			return evaluateBatchPagingGate({
@@ -2042,7 +2151,18 @@ export class VirtualPagingEngine {
 		};
 
 		let analysis = this.analyzeColdCandidates(messages, runtime);
-		let gateDecision = evaluateGate(analysis);
+		let gateDecision = evaluateGate(analysis, runtime.freeSweep?.hotTurnsOverride === undefined ? runtime.freeSweep : undefined);
+
+		// When a free sweep specifies a tighter hot window (e.g. post-compact piggyback keeping last 2 turns),
+		// evaluate it separately and only adopt if the free sweep itself fires so normal LazySweep rent is untouched.
+		if (runtime.freeSweep && runtime.freeSweep.hotTurnsOverride !== undefined && !gateDecision.shouldFlush) {
+			const freeAnalysis = this.analyzeColdCandidates(messages, runtime, undefined, runtime.freeSweep.hotTurnsOverride);
+			const freeDecision = evaluateGate(freeAnalysis, runtime.freeSweep);
+			if (freeDecision.shouldFlush && freeDecision.reason === runtime.freeSweep.reason) {
+				analysis = freeAnalysis;
+				gateDecision = freeDecision;
+			}
+		}
 
 		// On forced hard ceiling, narrow hot window to 15% (min 2 turns) to take one deep flush instead of bouncing.
 		const deepHotRatio = Math.min(this.config.hotWindowMaxRatio, 0.15);

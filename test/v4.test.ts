@@ -7,14 +7,16 @@ import {
 	applyHsaEmptyWrapper,
 	computeAdaptiveMinBatchTokens,
 	computeHotStartIndex,
+	estimateIdleColdCacheProbability,
 	evaluateBatchPagingGate,
 	evaluateLazySweepGate,
+	extractArtifactInfo,
 	isGenericFallbackArtifactKey,
 	OwnCacheLcpMeter,
 	VirtualPagingEngine,
 	type PagingMessageLike,
 } from "../extensions/v4-paging.ts";
-import { planSurgicalCuration } from "../extensions/planner.ts";
+import { planAutoFrameFold, planSurgicalCuration } from "../extensions/planner.ts";
 import type { ActiveEntry } from "../extensions/transcript.ts";
 
 describe("v4 Hybrid: Batch Break-Even Gate (R * c * B > (w - c) * S)", () => {
@@ -905,5 +907,195 @@ describe("v6.12: Batching nudge for consecutive single-call codemode turns", () 
 		assert.deepEqual(nudges, [3, 6, 9, 12], "nudge fires at run 3, 6, 9, 12");
 		run = 0;
 		assert.equal(run, 0, "batched call resets run");
+	});
+});
+
+describe("v6.17: Idle TTL free sweep, post-compact piggyback, codemode read/write supersession & headSnapshot auto-frame", () => {
+	it("calibrates idle cold-cache probability conservatively by provider/TTL tier and never sweeps DeepSeek", () => {
+		assert.equal(estimateIdleColdCacheProbability({ idleGapMs: 120 * 60_000, modelId: "deepseek-reasoner", provider: "deepseek" }), 0);
+		assert.equal(estimateIdleColdCacheProbability({ idleGapMs: 4 * 60_000, modelId: "claude-sonnet-4-6", provider: "anthropic", cacheWriteMultiplier: 1.25 }), 0);
+		assert.equal(estimateIdleColdCacheProbability({ idleGapMs: 6 * 60_000, modelId: "claude-sonnet-4-6", provider: "anthropic", cacheWriteMultiplier: 1.25 }), 0.95);
+		assert.equal(estimateIdleColdCacheProbability({ idleGapMs: 55 * 60_000, modelId: "claude-sonnet-4-6", provider: "anthropic", cacheWriteMultiplier: 2.0 }), 0);
+		assert.equal(estimateIdleColdCacheProbability({ idleGapMs: 62 * 60_000, modelId: "claude-sonnet-4-6", provider: "anthropic", cacheWriteMultiplier: 2.0 }), 0.95);
+		assert.equal(estimateIdleColdCacheProbability({ idleGapMs: 25 * 60_000, modelId: "gemini-2.5-pro", provider: "google" }), 0);
+		assert.equal(estimateIdleColdCacheProbability({ idleGapMs: 40 * 60_000, modelId: "gemini-2.5-pro", provider: "google" }), 0.72);
+		assert.equal(estimateIdleColdCacheProbability({ idleGapMs: 70 * 60_000, modelId: "gemini-2.5-pro", provider: "google" }), 0.86);
+		assert.equal(estimateIdleColdCacheProbability({ idleGapMs: 45 * 60_000, modelId: "qwen3-coder-plus", provider: "alibaba" }), 0);
+		assert.equal(estimateIdleColdCacheProbability({ idleGapMs: 65 * 60_000, modelId: "qwen3-coder-plus", provider: "alibaba" }), 0.95);
+	});
+
+	it("fires idle_ttl_free_sweep only when 1-turn Bayesian EV is strictly positive and respects minCandidateIndex", () => {
+		// Positive EV: pCold=0.86, w=1.0, r=0.10, B=10_000 -> immediateSave=8600 >= expectedBust=0.14*0.9*50_000=6300
+		const pos = evaluateLazySweepGate({
+			candidates: [
+				{ toolCallId: "c1", savingsTokens: 6_000, paidRentTokens: 0, retainedAfterTokens: 50_000, messageIndex: 2 },
+				{ toolCallId: "c2", savingsTokens: 4_000, paidRentTokens: 0, retainedAfterTokens: 30_000, messageIndex: 5 },
+			],
+			totalTokens: 60_000,
+			contextWindow: 1_000_000,
+			cachePriceRatio: 0.10,
+			cacheWriteMultiplier: 1.0,
+			hardCeilingRatio: 0.80,
+			freeSweep: { coldProbability: 0.86, minCandidateIndex: 0, reason: "idle_ttl_free_sweep" },
+		});
+		assert.equal(pos.shouldFlush, true);
+		assert.equal(pos.reason, "idle_ttl_free_sweep");
+		assert.equal(pos.sweepStartCandidateIdx, 0);
+
+		// Negative EV: tiny B=2_000 vs large A=80_000 -> immediateSave=1720 < expectedBust=10080 -> must NOT bust warm cache
+		const neg = evaluateLazySweepGate({
+			candidates: [
+				{ toolCallId: "c1", savingsTokens: 2_000, paidRentTokens: 0, retainedAfterTokens: 80_000, messageIndex: 2 },
+			],
+			totalTokens: 82_000,
+			contextWindow: 1_000_000,
+			cachePriceRatio: 0.10,
+			cacheWriteMultiplier: 1.0,
+			hardCeilingRatio: 0.80,
+			freeSweep: { coldProbability: 0.86, minCandidateIndex: 0, reason: "idle_ttl_free_sweep" },
+		});
+		assert.equal(neg.shouldFlush, false);
+
+		// Prefix-monotonic partial post-compact piggyback: minCandidateIndex=5 skips warm prefix candidate at index 2
+		const partial = evaluateLazySweepGate({
+			candidates: [
+				{ toolCallId: "c1", savingsTokens: 6_000, paidRentTokens: 0, retainedAfterTokens: 50_000, messageIndex: 2 },
+				{ toolCallId: "c2", savingsTokens: 4_000, paidRentTokens: 0, retainedAfterTokens: 30_000, messageIndex: 5 },
+			],
+			totalTokens: 60_000,
+			contextWindow: 1_000_000,
+			cachePriceRatio: 0.10,
+			cacheWriteMultiplier: 1.0,
+			hardCeilingRatio: 0.80,
+			freeSweep: { coldProbability: 1.0, minCandidateIndex: 5, reason: "post_compact_piggyback" },
+		});
+		assert.equal(partial.shouldFlush, true);
+		assert.equal(partial.reason, "post_compact_piggyback");
+		assert.equal(partial.sweepStartCandidateIdx, 1);
+	});
+
+	it("piggybacks post_compact_piggyback sweep with tight hotTurnsOverride while keeping warm prefix intact", () => {
+		const dir = mkdtempSync(join(tmpdir(), "sawtooth-v617-piggy-"));
+		try {
+			const eng = new VirtualPagingEngine(dir, {
+				hotWindowTurns: 6,
+				minHotWindowTurns: 4,
+				minFoldableTokens: 120,
+				schedulingPolicy: "lazysweep",
+			});
+			const bigPayload = "line of bulky tool output for testing post-compact piggyback\n".repeat(90);
+			const messages: PagingMessageLike[] = [];
+			for (let i = 0; i < 5; i++) {
+				const tcId = `tc_${i}`;
+				eng.recordAndWrapToolResult({
+					toolCallId: tcId,
+					toolName: "read",
+					input: { path: `src/file${i}.ts` },
+					content: [{ type: "text", text: bigPayload }],
+					isError: false,
+				});
+				messages.push({ role: "assistant", content: [{ type: "toolCall", id: tcId, name: "read" }] });
+				messages.push({ role: "toolResult", toolCallId: tcId, toolName: "read", content: [{ type: "text", text: bigPayload }] });
+			}
+
+			// Partial LCP fold from message index 4 onward: tc_0 (idx 1) and tc_1 (idx 3) MUST remain untouched;
+			// tc_2 (idx 5) is outside the 2-turn hot tail (idx >= 6) and MUST be swept for free.
+			const proj = eng.projectMessages(messages, {
+				contextWindow: 1_000_000,
+				cachePriceRatio: 0.10,
+				cacheWriteMultiplier: 1.0,
+				headSnapshotCache: false,
+				turn: 10,
+				freeSweep: {
+					coldProbability: 1.0,
+					minCandidateIndex: 4,
+					reason: "post_compact_piggyback",
+					hotTurnsOverride: 2,
+				},
+			});
+			assert.equal(proj.didFlush, true);
+			assert.equal(proj.gateDecision.reason, "post_compact_piggyback");
+			const textAt = (idx: number) => ((proj.messages[idx]!.content as Array<{ text?: string }>)[0]?.text ?? "");
+			assert.ok(textAt(1).includes("bulky tool output"), "warm prefix tc_0 (< minCandidateIndex 4) must remain byte-identical");
+			assert.ok(textAt(3).includes("bulky tool output"), "warm prefix tc_1 (< minCandidateIndex 4) must remain byte-identical");
+			assert.ok(textAt(5).includes("obs_") && !textAt(5).includes("bulky tool output"), "post-edit cold tc_2 (>= 4, outside 2-turn hot tail) must be swept");
+			assert.ok(textAt(7).includes("bulky tool output"), "hot tail tc_3 must remain resident");
+			assert.ok(textAt(9).includes("bulky tool output"), "hot tail tc_4 must remain resident");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("extracts single-file codemode readPaths/writePaths and supersedes stale codemode reads on edit", () => {
+		const singleRead = extractArtifactInfo("codemode", {
+			code: 'const txt = await tools.read({ path: "extensions/planner.ts", offset: 1, limit: 80 }); return txt;',
+		}, "cm_r1");
+		assert.deepEqual(singleRead.readPaths, ["extensions/planner.ts"]);
+		assert.deepEqual(singleRead.writePaths, []);
+
+		const multiRead = extractArtifactInfo("codemode", {
+			code: 'const [a, b] = await Promise.all([tools.read({ path: "a.ts" }), tools.read({ path: "b.ts" })]); return { a, b };',
+		}, "cm_r2");
+		assert.deepEqual(multiRead.readPaths, [], "multi-file read must not bind single-file supersession");
+		assert.deepEqual(multiRead.writePaths, []);
+
+		const cmEdit = extractArtifactInfo("codemode", {
+			code: 'await tools.edit({ path: "extensions/planner.ts", edits: [{ oldText: "a", newText: "b" }] });',
+		}, "cm_e1");
+		assert.deepEqual(cmEdit.readPaths, []);
+		assert.deepEqual(cmEdit.writePaths, ["extensions/planner.ts"]);
+
+		const dir = mkdtempSync(join(tmpdir(), "sawtooth-v617-cm-"));
+		try {
+			const eng = new VirtualPagingEngine(dir, { schedulingPolicy: "lazysweep" });
+			eng.recordAndWrapToolResult({
+				toolCallId: "cm_read_1",
+				toolName: "codemode",
+				input: { code: 'return await tools.read({ path: "extensions/planner.ts" });' },
+				content: [{ type: "text", text: "x".repeat(4_000) }],
+				isError: false,
+			});
+			assert.equal(eng.getSupersededToolCallIds().has("cm_read_1"), false);
+			eng.recordAndWrapToolResult({
+				toolCallId: "cm_edit_1",
+				toolName: "codemode",
+				input: { code: 'return await tools.edit({ path: "extensions/planner.ts", edits: [] });' },
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+			});
+			assert.equal(eng.getSupersededToolCallIds().has("cm_read_1"), true, "codemode edit must supersede prior codemode single-file read");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("planAutoFrameFold starts from #0 on headSnapshotCache even after an earlier summary", () => {
+		const mkEntry = (id: number, role: "user" | "assistant", text: string): ActiveEntry => ({
+			id,
+			record: { id, kind: "message", role, content: text },
+			message: (role === "user"
+				? { role: "user", content: text, timestamp: id }
+				: { role: "assistant", content: [{ type: "text", text }], timestamp: id }) as ActiveEntry["message"],
+		});
+		const entries: ActiveEntry[] = [
+			mkEntry(0, "user", "Condensed summary of prior work\n[raw #0..#10 archived — recall via compact_context({recall:[0,10]})]"),
+			mkEntry(1, "user", "Inspect alpha.ts and beta.ts"),
+			mkEntry(2, "assistant", "Reading alpha.ts " + "a".repeat(20_000)),
+			mkEntry(3, "assistant", "Reading beta.ts " + "b".repeat(20_000)),
+			mkEntry(4, "assistant", "Reading gamma.ts " + "c".repeat(20_000)),
+			mkEntry(5, "assistant", "Reading delta.ts " + "d".repeat(20_000)),
+			mkEntry(6, "user", "Now switch to completely different topic: docker nginx ssl deploy"),
+			mkEntry(7, "assistant", "Configuring nginx.conf and Dockerfile"),
+			mkEntry(8, "user", "Check kubernetes helm values.yaml"),
+			mkEntry(9, "assistant", "Updating helm chart values.yaml"),
+			mkEntry(10, "user", "Verify terraform aws vpc"),
+			mkEntry(11, "assistant", "Verified terraform aws vpc"),
+		];
+		const planLcp = planAutoFrameFold(entries, 4_000, { resetAdvised: true, stagedThisTurn: false, turn: 20, headSnapshotCache: false });
+		const planHead = planAutoFrameFold(entries, 4_000, { resetAdvised: true, stagedThisTurn: false, turn: 20, headSnapshotCache: true });
+		assert.ok(planLcp, "LCP auto-frame should find a fold");
+		assert.ok(planHead, "headSnapshotCache auto-frame should find a fold");
+		assert.equal(planLcp.start, 1, "LCP preserves prior summary at #0");
+		assert.equal(planHead.start, 0, "headSnapshotCache consolidates from #0");
 	});
 });
