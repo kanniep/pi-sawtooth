@@ -261,13 +261,13 @@ describe("v3 Mechanism 3: Pre-Insertion Verified Deterministic Log Reduction (EP
 			assert.ok(archived.split("\n").length > 4, "single-line JSON must be pretty-printed in archive for line-range slicing");
 			assert.ok(archived.includes("routeHandler_419"), "archive must preserve full payload losslessly");
 
-			// Error outputs and <1KB outputs are never reduced
+			// Error outputs and <512B outputs are never reduced
 			assert.equal(reduceBulkyCodemodeOutput(`Script failed\nOutput:\n${"x".repeat(30_000)}`, { archiveDir: dir }), null);
 			assert.equal(reduceBulkyCodemodeOutput(raw, { archiveDir: dir, isError: true }), null);
-			assert.equal(reduceBulkyCodemodeOutput(`Script completed\nOutput:\n${"x".repeat(800)}`, { archiveDir: dir }), null);
-			// v6.13: 1KB-24KB outputs now also EPR'd (lowered threshold for 35% target)
+			assert.equal(reduceBulkyCodemodeOutput(`Script completed\nOutput:\n${"x".repeat(400)}`, { archiveDir: dir }), null);
+			// v6.14: 512B-24KB outputs now also EPR'd (lowered threshold for deeper savings)
 			const midRes = reduceBulkyCodemodeOutput(`Script completed\nOutput:\n${"x".repeat(12_000)}`, { archiveDir: dir });
-			assert.ok(midRes !== null, "12KB output must now be EPR'd at 1KB threshold");
+			assert.ok(midRes !== null, "12KB output must now be EPR'd at 512B threshold");
 
 			// v6.11: multi-line strings inside JSON objects expand to real unescaped sliceable lines (no single-line L5-5 bug)
 			assert.ok(archived.includes("=== [bigFile] (") || archived.includes("=== ["), "archive must render readable key section headers");

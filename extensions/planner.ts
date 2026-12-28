@@ -15,7 +15,7 @@ import {
 	computeBreakEvenTurns,
 } from "./economics.ts";
 
-const PROTECTED_TAIL_CHARS = 96_000; // ~24k tokens Hot Tail (CADOC T_hot) kept raw & untouched
+const PROTECTED_TAIL_CHARS = 64_000; // ~16k tokens Hot Tail (v6.14: tighter for deeper savings)
 const MIN_PROTECTED_TAIL_ENTRIES = 6;
 const MAX_PRESERVED_SUMMARY_TOKENS = 18_000; // AgentFold multi-scale rollup cap for stacked summaries
 const MAX_PRESERVED_SUMMARY_COUNT = 3; // Coalesce when >3 leading summaries stack up
