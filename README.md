@@ -47,6 +47,19 @@ Measured with `scripts/measure-vs-stock.ts` using exact per-turn billed pricing 
 | Native memory store | **100%** morphological & identifier recall, **5.29 ms** load+verify, **0** external binaries |
 | Test suite & typecheck | **242 / 242** passing, **0** TypeScript errors |
 
+### v6.18 / v6.19 — Deeper Fault-Free Savings
+
+**v6.18** deepened the sealed-holdout savings vs v5.0 by >=20% relative in every regime (gate-blind piggyback + fault-free assistant text folding): Claude **-32.84%** / OpenAI **-34.09%** / Qwen **-32.43%** / Gemini **-22.39%** / DeepSeek **-27.56%**, faults unchanged (7/7/7/6/3).
+
+**v6.19** decoupled the fault-free assistant **text** (hot=1 turn) and **thinking** (hot=4) hot windows from fault-bearing call-args/tool-results (hot=8). Their recall never faults, so the tighter windows ride existing sweeps as piggyback folds — no extra cache busts.
+
+| vs v6.18 (`ablate10`, $0 replay, 5 regimes) | Billed Δ | Recall Faults | Fault-increase sessions |
+|---|---:|---:|---:|
+| Dev (30 sessions) | **-1.60%** | 43 → 43 | 0 |
+| Holdout (30 sessions) | **-1.12%** | 30 → 30 | 0 |
+
+All 5 regimes improve; 100% prefix-monotonic, 0 new tool schemas, 0 startup bloat. The fault-free optimization space is now exhausted (remaining cost is rent-before-break-even + hot working set + necessary cache busts).
+
 ---
 
 ## Why Use It
