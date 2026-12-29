@@ -2044,7 +2044,13 @@ export class VirtualPagingEngine {
 		const supersededHotStartIdx = computeHotStartIndex(messages, supHotTurns, {
 			minHotTurns: supHotTurns,
 		});
-		const scanLimit = Math.max(hotStartIdx, supersededHotStartIdx);
+		// v6.19: decouple fault-free assistant text/thinking hot windows from args/TRs.
+		// Text/thinking recall via foldedTextBlocks/foldedThinkingKeys never faults; shrinking their
+		// hot window lets recent blocks piggyback on existing sweeps (no extra busts/faults).
+		const textHotStartIdx = computeHotStartIndex(messages, 1, { minHotTurns: 1 });
+		const thinkHotStartIdx = computeHotStartIndex(messages, 4, { minHotTurns: 2 });
+		const assistHotStartIdx = Math.max(textHotStartIdx, thinkHotStartIdx);
+		const scanLimit = Math.max(hotStartIdx, supersededHotStartIdx, assistHotStartIdx);
 
 		const candidates: ColdCandidate[] = [];
 		const piggybacks: ColdCandidate[] = [];
@@ -2054,8 +2060,8 @@ export class VirtualPagingEngine {
 		const minThinkingSavings = Math.min(this.config.minFoldableTokens, 160);
 		for (let i = 0; i < scanLimit; i++) {
 			const msg = messages[i]!;
-			if (msg.role === "assistant" && i < hotStartIdx && Array.isArray(msg.content)) {
-				if (thinkingBilled) {
+			if (msg.role === "assistant" && i < assistHotStartIdx && Array.isArray(msg.content)) {
+				if (thinkingBilled && i < thinkHotStartIdx) {
 					const thinkInfo = extractFoldableAssistantThinking(msg);
 					if (thinkInfo && !Object.prototype.hasOwnProperty.call(this.foldedThinkingKeys, thinkInfo.key)) {
 						const savingsTokens = Math.ceil(thinkInfo.thinkingChars / cpt);
@@ -2069,12 +2075,12 @@ export class VirtualPagingEngine {
 								savingsTokens,
 								retainedAfterTokens: 0,
 							};
-							if (thinkInfo.thinkingChars >= 600 && savingsTokens >= minThinkingSavings) candidates.push(tc);
+							if (thinkInfo.thinkingChars >= 600 && savingsTokens >= minThinkingSavings && i < hotStartIdx) candidates.push(tc);
 							else piggybacks.push(tc);
 						}
 					}
 				}
-				for (const item of msg.content) {
+				if (i < hotStartIdx) for (const item of msg.content) {
 					if (!item || typeof item !== "object") continue;
 					const blk = item as Record<string, unknown>;
 					if (blk.type !== "toolCall" || typeof blk.id !== "string" || !blk.id) continue;
@@ -2104,7 +2110,7 @@ export class VirtualPagingEngine {
 					if (gateEligible) candidates.push(cc);
 					else piggybacks.push(cc);
 				}
-				for (const item of msg.content) {
+				if (i < textHotStartIdx) for (const item of msg.content) {
 					if (!item || typeof item !== "object") continue;
 					const blk = item as Record<string, unknown>;
 					if (blk.type !== "text" || typeof blk.text !== "string" || blk.text.length < MIN_FOLDABLE_TEXT_CHARS) continue;
