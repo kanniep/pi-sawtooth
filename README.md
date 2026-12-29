@@ -54,6 +54,41 @@ If you prefer to edit settings yourself, add the package under `packages` in `~/
 
 Keep any existing entries, and do not put it under `extensions` — that field is for local extension paths, not package sources. Then start Pi or run `/reload`.
 
+### Set up the memory repository (optional)
+
+The native memory store at `~/.pi/agent/memory` works locally without setup. To sync memories across machines, give it a **private, standalone git remote** (for example an empty private GitHub repository). Keep it separate from dotfiles repositories such as yadm.
+
+1. Create an empty private git repository for memory and copy its SSH or HTTPS URL. Make sure `git` is authenticated for that remote on each machine.
+2. In Pi, run:
+
+   ```text
+   /memory init git@github.com:<you>/<private-memory-repo>.git
+   ```
+
+   Or, if you have the standalone CLI installed:
+
+   ```bash
+   sawtooth-memory init git@github.com:<you>/<private-memory-repo>.git
+   ```
+
+   On the first machine this creates `~/.pi/agent/memory/.git`, adds `origin`, commits any existing memories, and pushes them. If the remote already contains memories, it clones the existing history and syncs those memories too.
+
+3. On every additional machine, install `pi-sawtooth` first, then run the same `/memory init <url>` command. It clones the existing memory history and pulls your memories; a separate `git clone` is not required.
+4. Verify the setup:
+
+   ```text
+   /memory status
+   ```
+
+   Look for a line like `git-sync: <your-remote> (branch=main...)`. You can also check from a terminal with `sawtooth-memory status`.
+5. To sync manually, run `/memory sync` in Pi or `sawtooth-memory sync` from a terminal. Once initialized, background sync runs on session start, durable memory writes, and shutdown.
+
+Notes:
+
+- Running `/memory init` with no URL creates a local-only git repository. Running `/memory init <url>` later adds `origin` and pushes it.
+- Use a private repository: memories can contain project context. The store includes a secret scanner, but review what you sync.
+- If you prefer to clone manually, `git clone <url> ~/.pi/agent/memory` works too, but `/memory init <url>` also configures the git identity and `.gitignore` and performs an initial sync.
+
 ### Update
 
 ```bash
