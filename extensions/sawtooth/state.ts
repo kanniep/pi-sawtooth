@@ -14,6 +14,10 @@ import type { TranscriptManager } from "../transcript.ts";
 
 export type SawtoothBackend = NativeSessionBridge | TranscriptManager;
 
+export function isNativeBridge(b: SawtoothBackend): b is NativeSessionBridge {
+	return "isNativeV2" in b && b.isNativeV2 === true;
+}
+
 /** Shared mutable session state for the sawtooth extension (all clusters). */
 export interface SawtoothState {
 	memoryUiVerbosity: MemoryUiVerbosity;
@@ -25,6 +29,7 @@ export interface SawtoothState {
 	syncWatchCtx: ExtensionContext | null;
 	memFooterRefreshTimer: ReturnType<typeof setTimeout> | null;
 	manager: SawtoothBackend | null;
+	appendUiEntry: ((type: string, data?: unknown) => void) | null;
 	pagingEngine: VirtualPagingEngine | null;
 	footerEnabled: boolean;
 	observedFoldCount: number;
@@ -101,6 +106,7 @@ export function createSawtoothState(): SawtoothState {
 		syncWatchCtx: null,
 		memFooterRefreshTimer: null,
 		manager: null,
+		appendUiEntry: null,
 		pagingEngine: null,
 		footerEnabled: true,
 		observedFoldCount: 0,

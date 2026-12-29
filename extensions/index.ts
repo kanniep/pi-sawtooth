@@ -312,8 +312,12 @@ export {
 } from "./planner.ts";
 
 import { planAutoFrameFold, type AutoFrameOptions } from "./planner.ts";
-import { createSawtoothState, type SawtoothBackend } from "./sawtooth/state.ts";
+import { createSawtoothState, isNativeBridge, type SawtoothBackend } from "./sawtooth/state.ts";
 import { appendTelemetry, computeCacheWriteRatio, computeEffectiveBudget, remainingCalls } from "./sawtooth/budget.ts";
+import { stopSyncStampWatcher, emitMemoryUi, pollMemorySyncStampUi, refreshMemStoreIfChanged } from "./sawtooth/memory-sync.ts";
+import { getExistingTranscriptPath, loadMergedLedgerEntries, commitUnifiedLedgerEntries, ensurePagingEngine, refreshLedgerFooterCache, ensureRecordStore, recordRecentFiles, indexActiveDeltaEntries } from "./sawtooth/ledger-store.ts";
+import { useHeadSnapshotCache, resetGateState, recordObservedFold, recordSuccessfulCuration, recordModelSwitch, evaluateOverSoftState, evaluateTurnEndStatus, attemptAutoFrameFold } from "./sawtooth/gates.ts";
+import { compileHandoffBaton } from "./sawtooth/handoff.ts";
 export { planAutoFrameFold, type AutoFrameOptions } from "./planner.ts";
 
 const EDIT_ENTRY_TYPE = "sawtooth-edit";
@@ -323,7 +327,6 @@ const REVERT_ENTRY_TYPE = "sawtooth-revert";
 
 
 
-const POST_EDIT_GRACE_TURNS = 2;
 const MAX_CONSECUTIVE_BLOCKED_TURNS = 2;
 
 function getBranchMessages(ctx: ExtensionContext): AgentMessage[] {
@@ -397,94 +400,9 @@ export function buildTranscriptSection(transcriptPath: string): string {
 	].join("\n");
 }
 
-export interface FormatMeterOptions {
-	idSpan?: [number, number] | null;
-	landmarks?: string;
-	suggestedCallArg?: string;
-	suggestedSpan?: [number, number] | null;
-	turnsOverSoftBudget?: number;
-	nudge?: boolean;
-	escalationNote?: string;
-	/** Optional stale durable-memory count; decorates an already-emitted over-budget suggestion (0 new injection events). */
-	staleMemoryCount?: number;
-	/** Optional EOQ/ski-rental effective soft budget in tokens (defaults to SOFT_BUDGET_RATIO * contextWindow). */
-	effectiveBudgetTokens?: number;
-	/** Optional EOQ hard ceiling in tokens (defaults to HARD_GATE_RATIO * contextWindow). */
-	effectiveHardGateTokens?: number;
-	/** Optional EOQ target post-prune context in tokens (defaults to TARGET_POST_PRUNE_RATIO * contextWindow). */
-	effectiveTargetTokens?: number;
-	/** Force over-soft state when online ski-rental trigger fires below static threshold. */
-	forceOverSoft?: boolean;
-}
-
-/**
- * Meter line denominated against the 15% soft working budget, showing exact excess,
- * cache-optimal curation candidate, and the 3-turn countdown ("!" grace, "!!" active gate).
- */
-export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOptions | string): string {
-	const resolved: FormatMeterOptions =
-		typeof opts === "string" ? { nudge: true } : (opts ?? {});
-	let line = formatStatusLine(meta);
-	if (resolved.idSpan) {
-		line = line.replace(/^(\[m\] t\d+)/, `$1 #${resolved.idSpan[0]}..${resolved.idSpan[1]}`);
-	}
-	const ratio = getContextFillRatio(meta);
-	const pct = formatFillPercent(ratio);
-	if (!pct || !meta.contextWindow || meta.contextWindow <= 0) return line;
-
-	const ctxTok = meta.contextEstimate ?? meta.lastContextTokens;
-	const budTok = resolved.effectiveBudgetTokens ?? Math.round(meta.contextWindow * SOFT_BUDGET_RATIO);
-	const hardTok = resolved.effectiveHardGateTokens ?? Math.round(meta.contextWindow * HARD_GATE_RATIO);
-	const targetTok = resolved.effectiveTargetTokens ?? Math.round(meta.contextWindow * TARGET_POST_PRUNE_RATIO);
-	const overSoft = Boolean(resolved.forceOverSoft) || (ctxTok >= budTok);
-	const overHardCeiling = ctxTok >= hardTok;
-	const turnsOver = resolved.turnsOverSoftBudget ?? (overSoft ? 1 : 0);
-	const gateActive = overHardCeiling || (overSoft && turnsOver >= OVER_BUDGET_GRACE_TURNS);
-	const remainingGrace = Math.max(0, OVER_BUDGET_GRACE_TURNS - turnsOver);
-
-	const budStr = formatCompactTokens(budTok);
-	const winStr = formatCompactTokens(meta.contextWindow);
-	const excessTok = Math.max(0, ctxTok - targetTok);
-	const gateNote = gateActive
-		? "; CURATE GATE"
-		: overSoft
-			? `; curate in ${remainingGrace}t`
-			: "";
-	const bang = gateActive ? "!!" : overSoft ? "!" : "";
-
-	line = line.replace(
-		/ctx ([~\d.kM]+)\/[\d.kM]+/,
-		`ctx $1/${budStr}-bud (${pct} of ${winStr}${gateNote})${bang}`,
-	);
-
-	if (!overSoft || !resolved.nudge) return line;
-	const callArg =
-		resolved.suggestedCallArg ??
-		(resolved.suggestedSpan
-			? `{replaces:[${resolved.suggestedSpan[0]}, ${resolved.suggestedSpan[1]}], summary:"..."}`
-			: '{replaces:[start, end], summary:"..."}');
-	const suffix = resolved.landmarks ? ` (${resolved.landmarks})` : "";
-	const shaveStr = formatCompactTokens(excessTok);
-	const esc = resolved.escalationNote ? "\n" + resolved.escalationNote : "";
-	const staleHint =
-		resolved.staleMemoryCount && resolved.staleMemoryCount > 0
-			? `; optional: ${resolved.staleMemoryCount} stale mem via memoryAction`
-			: "";
-	if (gateActive) {
-		return `${line}\n[m] CURATE GATE (target <${SOFT_PCT_LABEL}, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) to your next codemode work call (0 extra turns; do not spend a standalone fold turn)${staleHint}${esc}`;
-	}
-	const softFloorTok = Math.round(meta.contextWindow * SOFT_BUDGET_RATIO);
-	const overLabel =
-		ctxTok >= budTok
-			? ctxTok >= softFloorTok
-				? `OVER ${SOFT_PCT_LABEL}`
-				: `OVER ${((budTok / Math.max(1, meta.contextWindow)) * 100).toFixed(1)}%`
-			: ctxTok >= softFloorTok
-				? `OVER ${SOFT_PCT_LABEL} (ski-rental)`
-				: "SKI-RENTAL";
-	return `${line}\n[m] ${overLabel} (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) to your next codemode work call (0 extra turns; avoid standalone fold turns)${staleHint}${esc}`;
-}
-
+import { formatMeterWithFill } from "./meter.ts";
+export { formatMeterWithFill } from "./meter.ts";
+export type { FormatMeterOptions } from "./meter.ts";
 const SingleEditSchema = Type.Object({
 	replaces: Type.Array(Type.Integer({ minimum: 0 }), {
 		minItems: 2,
@@ -594,10 +512,6 @@ const CompactContextParams = Type.Object({
 	),
 });
 
-function isNativeBridge(b: SawtoothBackend): b is NativeSessionBridge {
-	return "isNativeV2" in b && b.isNativeV2 === true;
-}
-
 function supportsNativeSessionBridge(ctx: ExtensionContext, sessionDir: string): boolean {
 	const sm = ctx.sessionManager as Partial<ReadonlySessionManager> | undefined;
 	if (!sm || typeof sm.getEntry !== "function" || typeof sm.getLeafId !== "function" || typeof sm.buildSessionProjection !== "function") {
@@ -640,20 +554,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		return new Text(lines.join("\n"), 0, 0);
 	});
 	const sst = createSawtoothState();
-
-	function stopSyncStampWatcher(): void {
-		if (sst.syncStampWatcher) {
-			try { sst.syncStampWatcher.close(); } catch { /* ignore */ }
-			sst.syncStampWatcher = null;
-		}
-		if (sst.memFooterRefreshTimer) {
-			clearTimeout(sst.memFooterRefreshTimer);
-			sst.memFooterRefreshTimer = null;
-		}
-		sst.syncWatchCtx = null;
-	}
+	sst.appendUiEntry = (type, data) => pi.appendEntry(type, data);
 	function startSyncStampWatcher(ctx: ExtensionContext, memHome: string): void {
-		stopSyncStampWatcher();
+		stopSyncStampWatcher(sst);
 		if (!ctx.hasUI || !existsSync(memHome)) return;
 		sst.syncWatchCtx = ctx;
 		try {
@@ -662,7 +565,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			const watcher = watch(memHome, { persistent: false, recursive: true }, (_ev, filename) => {
 				const name = filename ? String(filename) : "";
 				if (!name || name === ".sync.stamp") {
-					if (sst.syncWatchCtx) pollMemorySyncStampUi(sst.syncWatchCtx, memHome, true);
+					if (sst.syncWatchCtx) pollMemorySyncStampUi(sst, sst.syncWatchCtx, memHome, true);
 					return;
 				}
 				// .git/.gitignore/.sync.lock churn never changes counts; the debounced
@@ -676,10 +579,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					const wctx = sst.syncWatchCtx;
 					if (!wctx || !sst.memStore) return;
 					const before = sst.memStore.stamp;
-					refreshMemStoreIfChanged();
+					refreshMemStoreIfChanged(sst);
 					if (sst.memStore.stamp === before) return;
 					try {
-						refreshLedgerFooterCache(wctx.cwd, ensureRecordStore(wctx).projectDir);
+						refreshLedgerFooterCache(sst, wctx.cwd, ensureRecordStore(sst, wctx).projectDir);
 					} catch {
 						/* display-only: footer refresh must never fail a turn */
 					}
@@ -690,667 +593,6 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		} catch {
 			/* fallback to poll on tool_call/agent_end */
 		}
-	}
-	function emitMemoryUi(ctx: ExtensionContext, event: Omit<MemoryUiEvent, "ts"> & { ts?: number }): void {
-		if (!ctx.hasUI) return;
-		const full: MemoryUiEvent = { ...event, ts: event.ts ?? Date.now() };
-		if (!shouldEmitMemoryUiEvent(full, sst.memoryUiVerbosity)) return;
-		try {
-			pi.appendEntry<MemoryUiEvent>(MEM_UI_ENTRY_TYPE, full);
-		} catch {
-			/* display-only hook must never fail a turn */
-		}
-	}
-	function pollMemorySyncStampUi(ctx: ExtensionContext, memHome = memoryStoreHome(), emitChanges = true): void {
-		if (!sst.memStore) {
-			sst.memorySyncStateCache = "off";
-			sst.memorySyncCountCache = 0;
-			return;
-		}
-		const stampPath = join(memHome, ".sync.stamp");
-		let mtimeMs = -1;
-		try {
-			mtimeMs = statSync(stampPath).mtimeMs;
-		} catch {
-			return;
-		}
-		if (mtimeMs === sst.lastSeenSyncStampMtimeMs) return;
-		sst.lastSeenSyncStampMtimeMs = mtimeMs;
-		const stamp = readMemorySyncStamp(memHome);
-		if (!stamp) return;
-		const isNew = sst.lastSeenSyncStampTs >= 0 && stamp.ts > sst.lastSeenSyncStampTs;
-		sst.lastSeenSyncStampTs = stamp.ts;
-		if (!stamp.ok) {
-			sst.memorySyncStateCache = "error";
-			sst.memorySyncCountCache = 0;
-			if (emitChanges && isNew) {
-				emitMemoryUi(ctx, {
-					kind: "sync_error",
-					label: "✗ sync",
-					summary: stamp.error ? singleLine(stamp.error, 110) : "background git sync failed",
-					details: {
-						mode: stamp.mode ?? "bg",
-						...(stamp.error ? { stderr: stamp.error } : {}),
-						hint: "run /memory sync to retry",
-					},
-				});
-			}
-			return;
-		}
-		sst.memorySyncStateCache = "ok";
-		sst.memorySyncCountCache = 0;
-		if (emitChanges && isNew) {
-			const n = stamp.committed ?? 0;
-			const fileWord = `${n} ${n === 1 ? "file" : "files"}`;
-			const isBgSync = (stamp.mode ?? "bg") === "bg";
-			if (stamp.pushed) {
-				emitMemoryUi(ctx, {
-					kind: "sync",
-					label: "↻ pushed",
-					summary: n > 0 ? `${fileWord} → origin` : "up to date → origin",
-					details: { mode: stamp.mode ?? "bg", ...(stamp.pulled ? { pulled: "yes" } : {}) },
-					verboseOnly: isBgSync,
-				});
-			} else if (stamp.pulled) {
-				emitMemoryUi(ctx, {
-					kind: "sync",
-					label: "↻ pulled",
-					summary: n > 0 ? `updates (+${fileWord} local)` : "updates ← origin",
-					details: { mode: stamp.mode ?? "bg" },
-					verboseOnly: isBgSync,
-				});
-			} else if (n > 0) {
-				emitMemoryUi(ctx, {
-					kind: "sync",
-					label: "↻ sync",
-					summary: `saved ${fileWord} locally`,
-					details: { mode: stamp.mode ?? "bg" },
-					verboseOnly: isBgSync,
-				});
-			} else if (stamp.mode === "pull") {
-				emitMemoryUi(ctx, {
-					kind: "sync",
-					label: "↻ pull",
-					summary: "up to date",
-					verboseOnly: true,
-				});
-			}
-		}
-	}
-
-	/** Sub-10us mtime-gated live reload so mid-session writes & synced remote updates appear immediately. */
-	function refreshMemStoreIfChanged(force = false): void {
-		if (!sst.memStore) return;
-		const nextStamp = computeMemoryStoreStamp(sst.memStore.slug.slug);
-		if (force || nextStamp !== sst.memStore.stamp) {
-			const externalChange = !force && nextStamp !== sst.memStore.stamp;
-			sst.memStore.mems = loadProjectAndGlobalMemories(sst.memStore.slug.slug);
-			sst.memStore.stamp = computeMemoryStoreStamp(sst.memStore.slug.slug);
-			if (externalChange && Date.now() - sst.lastExternalMemSyncAt >= 30_000) {
-				try {
-					const st = getMemorySyncStatus();
-					if (st.gitInitialized && st.dirtyCount > 0) {
-						sst.lastExternalMemSyncAt = Date.now();
-						sst.memorySyncStateCache = "dirty";
-						sst.memorySyncCountCache = st.dirtyCount;
-						triggerBackgroundMemorySync("push");
-					}
-				} catch {
-					/* best effort */
-				}
-			}
-		}
-	}
-
-	function getExistingTranscriptPath(m: SawtoothBackend): string | undefined {
-		if (sst.transcriptPathChecked !== m.transcriptPath) {
-			sst.transcriptPathChecked = m.transcriptPath;
-			sst.transcriptPathExists = existsSync(m.transcriptPath);
-		} else if (!sst.transcriptPathExists) {
-			sst.transcriptPathExists = existsSync(m.transcriptPath);
-		}
-		return sst.transcriptPathExists ? m.transcriptPath : undefined;
-	}
-
-	/** Load durable facts from native memory store (+ optional read-only team .pi/sawtooth-ledger.md, or legacy LEDGER.md fallback). */
-	function loadMergedLedgerEntries(cwd: string, projectDir: string): LedgerEntry[] {
-		const teamPath = resolveTeamLedgerPath(cwd);
-		const localPath = teamPath ?? (!sst.memStore ? resolveLedgerPath(cwd, projectDir) : null);
-		const local = localPath && existsSync(localPath) ? parseLedger(readFileSync(localPath, "utf8")) : [];
-		refreshMemStoreIfChanged();
-		if (!sst.memStore || sst.memStore.mems.length === 0) return local;
-		const seen = new Set(local.map((e) => canonicalLedgerKey(e)));
-		const merged = [...local];
-		for (const mem of sst.memStore.mems) {
-			const entry = factToLedgerEntry(mem);
-			if (!entry) continue;
-			const key = canonicalLedgerKey(entry);
-			if (seen.has(key)) continue;
-			seen.add(key);
-			merged.push(entry);
-		}
-		return merged;
-	}
-
-	/** Write validated ledger entries to native memory store (fail-closed secret scanner, archive-on-supersede), falling back to LEDGER.md only if memory store is disabled. */
-	function commitUnifiedLedgerEntries(
-		ctx: ExtensionContext,
-		projectDir: string,
-		sessionId: string,
-		inputs: LedgerEntryInput[],
-	): { entries: LedgerEntry[]; written: number; archived: number; target: string } {
-		if (sst.memStore) {
-			const normalized = validateAndNormalizeLedgerEntries(ctx.cwd, inputs);
-			let archived = 0;
-			let savedCount = 0;
-			const keptEntries: LedgerEntry[] = [];
-			const blockedRules: string[] = [];
-			for (const entry of normalized) {
-				const fact = ledgerEntryToFact(entry, { project: sst.memStore.slug.name, session: sessionId });
-				const r = saveMemory(fact, sst.memStore.slug.slug, { archiveSuperseded: true });
-				if (r.outcome === "blocked_secret") {
-					blockedRules.push(...(r.secretRules ?? ["secret"]));
-					emitMemoryUi(ctx, {
-						kind: "skip",
-						label: "⚠ blocked",
-						summary: `secret scanner blocked ${entry.kind} (${(r.secretRules ?? []).join(", ")})`,
-						badge: "SECRET",
-					});
-					continue;
-				}
-				keptEntries.push(entry);
-				if (r.outcome === "saved") savedCount++;
-				archived += r.archived.length;
-				const head = entry.kind === "DECISION" ? entry.choice : entry.kind === "DEAD_END" ? entry.tried : entry.quote;
-				emitMemoryUi(ctx, {
-					kind: r.outcome === "saved" ? "save" : "dup",
-					label: r.outcome === "saved" ? "↑ saved" : "= dup",
-					summary: `${entry.kind} · "${singleLine(head ?? "", 72)}"`,
-					details: {
-						kind: entry.kind,
-						id: r.id,
-						slug: sst.memStore.slug.slug,
-						...(entry.why ? { why: entry.why } : {}),
-						...(entry.failedBecause ? { failed: entry.failedBecause } : {}),
-						...(entry.files?.length ? { files: entry.files.join(", ") } : {}),
-						...(entry.prov?.length ? { prov: entry.prov.join(", ") } : {}),
-						...(r.archived.length > 0 ? { archived: r.archived.join(", ") } : {}),
-					},
-				});
-			}
-			if (keptEntries.length === 0 && blockedRules.length > 0) {
-				throw new Error(`SECRET_DETECTED: refused to persist secret material (${Array.from(new Set(blockedRules)).join(", ")})`);
-			}
-			sst.memStore.durableWritesThisSession += savedCount;
-			refreshMemStoreIfChanged(true);
-			refreshLedgerFooterCache(ctx.cwd, projectDir);
-			if (savedCount > 0 || archived > 0) sst.memorySyncStateCache = "dirty";
-			triggerBackgroundMemorySync("push");
-			return {
-				entries: keptEntries,
-				written: Math.max(savedCount, keptEntries.length),
-				archived,
-				target: `memory:${sst.memStore.slug.slug}`,
-			};
-		}
-		const res = appendLedgerEntries(ctx.cwd, projectDir, inputs);
-		refreshLedgerFooterCache(ctx.cwd, projectDir);
-		return { entries: res.entries, written: res.written, archived: res.archived, target: res.path };
-	}
-
-	function ensurePagingEngine(sessionDir: string, cwd?: string): VirtualPagingEngine {
-		if (!sst.pagingEngine || sst.pagingSessionDir !== sessionDir) {
-			sst.pagingEngine = new VirtualPagingEngine(sessionDir, cwd ? { cwd } : {});
-			sst.pagingSessionDir = sessionDir;
-		} else if (cwd) {
-			sst.pagingEngine.setCwd(cwd);
-		}
-		return sst.pagingEngine;
-	}
-
-	function refreshLedgerFooterCache(cwd: string, projectDir: string): { total: number; stale: number } {
-		if (sst.memStore) {
-			refreshMemStoreIfChanged();
-			let total = 0;
-			let stale = 0;
-			for (const mem of sst.memStore.mems) {
-				if (mem.type === "session" && mem.tags.includes("handoff")) continue;
-				total += 1;
-				// Historical session snapshots (milestones/migrated) don't trip the live-invariant !stale badge.
-				if (mem.type !== "session" && verifyMemory(mem, cwd) === "STALE") stale += 1;
-			}
-			const teamPath = resolveTeamLedgerPath(cwd);
-			if (teamPath && existsSync(teamPath)) {
-				const teamEntries = parseLedger(readFileSync(teamPath, "utf8"));
-				total += teamEntries.length;
-				for (const e of teamEntries) if (verifyLedgerEntry(e, cwd).status === "STALE") stale += 1;
-			}
-			sst.ledgerCountCache = total;
-			sst.ledgerStaleCountCache = stale;
-			return { total, stale };
-		}
-		const ledgerPath = resolveLedgerPath(cwd, projectDir);
-		if (!existsSync(ledgerPath)) {
-			sst.ledgerCountCache = 0;
-			sst.ledgerStaleCountCache = 0;
-			return { total: 0, stale: 0 };
-		}
-		const entries = parseLedger(readFileSync(ledgerPath, "utf8"));
-		let stale = 0;
-		for (const e of entries) {
-			if (verifyLedgerEntry(e, cwd).status === "STALE") stale += 1;
-		}
-		sst.ledgerCountCache = entries.length;
-		sst.ledgerStaleCountCache = stale;
-		return { total: entries.length, stale };
-	}
-
-	function ensureRecordStore(ctx: ExtensionContext): { store: ProjectRecordStore; projectDir: string; sessionId: string } {
-		const sessionId = ctx.sessionManager.getSessionId() || "ephemeral";
-		const projectDir = resolveProjectStorageDir(ctx.cwd);
-		const key = `${projectDir}::${sessionId}`;
-		if (!sst.recordStore || sst.recordStoreKey !== key) {
-			if (sst.recordStore) sst.recordStore.flushIfDirty();
-			sst.recordStore = new ProjectRecordStore(projectDir, sessionId);
-			sst.recordStoreKey = key;
-			sst.lastIndexedEntryId = -1;
-		}
-		return { store: sst.recordStore, projectDir, sessionId };
-	}
-
-	function recordRecentFiles(turn: number, files: string[]): void {
-		if (files.length === 0) return;
-		const cur = sst.recentFilesWindow.find((w) => w.turn === turn);
-		if (cur) {
-			for (const f of files) if (!cur.files.includes(f)) cur.files.push(f);
-		} else {
-			sst.recentFilesWindow.push({ turn, files: [...new Set(files)] });
-			if (sst.recentFilesWindow.length > 16) sst.recentFilesWindow = sst.recentFilesWindow.slice(-16);
-		}
-	}
-
-	function indexActiveDeltaEntries(ctx: ExtensionContext, m: SawtoothBackend, includeFoldSummaries = false): void {
-		const { store, sessionId } = ensureRecordStore(ctx);
-		const active = m.getActiveEntries(ctx.model);
-		if (active.length === 0) return;
-		// O(log N) start index when only indexing newly appended delta entries
-		let startIdx = 0;
-		if (!includeFoldSummaries && sst.lastIndexedEntryId >= 0) {
-			let lo = 0;
-			let hi = active.length;
-			while (lo < hi) {
-				const mid = (lo + hi) >>> 1;
-				if (active[mid]!.id <= sst.lastIndexedEntryId) lo = mid + 1;
-				else hi = mid;
-			}
-			startIdx = lo;
-			if (startIdx >= active.length) return;
-		}
-		const sessionPath = getExistingTranscriptPath(m);
-		for (let idx = startIdx; idx < active.length; idx++) {
-			const entry = active[idx]!;
-			const isFold = isCondensedSummaryEntry(entry);
-			if (!includeFoldSummaries && entry.id <= sst.lastIndexedEntryId) continue;
-			if (includeFoldSummaries && !isFold && entry.id <= sst.lastIndexedEntryId) continue;
-			const { text } = entryTextPreview(entry);
-			if (!text.trim()) continue;
-			if (isFold) {
-				const files = extractRepoFileTokens(text);
-				for (const f of files) sst.foldedPrefixFiles.add(f.split("#")[0]!);
-				store.upsertDoc({
-					docId: `${sessionId}:fold:${entry.id}`,
-					sessionId,
-					sessionPath,
-					entryId: entry.id,
-					kind: "fold_summary",
-					timestamp: Date.now(),
-					files,
-					snippet: text,
-				});
-				const l2Match = /^\[L2 files\]\s*(.+)$/m.exec(text);
-				if (l2Match?.[1]) {
-					const l2Files = extractRepoFileTokens(l2Match[1]);
-					for (const f of l2Files) sst.foldedPrefixFiles.add(f.split("#")[0]!);
-					store.upsertDoc({
-						docId: `${sessionId}:l2:${entry.id}`,
-						sessionId,
-						sessionPath,
-						entryId: entry.id,
-						kind: "l2_manifest",
-						timestamp: Date.now(),
-						files: l2Files,
-						snippet: `[L2 files] ${l2Match[1]}`,
-					});
-				}
-			} else if (entry.record.role === "user") {
-				const files = extractRepoFileTokens(text);
-				recordRecentFiles(m.meta.turn, files.map((f) => f.split("#")[0]!));
-				store.upsertDoc({
-					docId: `${sessionId}#${entry.id}`,
-					sessionId,
-					sessionPath,
-					entryId: entry.id,
-					kind: "user_prompt",
-					timestamp: Date.now(),
-					files,
-					snippet: text,
-				});
-			} else if (entry.record.role === "assistant") {
-				const hasToolCalls =
-					entry.message.role === "assistant" &&
-					Array.isArray((entry.message as AssistantMessage).content) &&
-					(entry.message as AssistantMessage).content.some((b) => b.type === "toolCall");
-				if (!hasToolCalls || text.trim().length >= 80) {
-					const files = extractRepoFileTokens(text);
-					store.upsertDoc({
-						docId: `${sessionId}#${entry.id}`,
-						sessionId,
-						sessionPath,
-						entryId: entry.id,
-						kind: "assistant_conclusion",
-						timestamp: Date.now(),
-						files,
-						snippet: text,
-					});
-				}
-			}
-			if (entry.id > sst.lastIndexedEntryId) sst.lastIndexedEntryId = entry.id;
-		}
-	}
-
-	function useHeadSnapshotCache(model?: ModelCostLike | null): boolean {
-		const persisted = sst.manager !== null && isNativeBridge(sst.manager) && sst.manager.observedHeadSnapshotCache;
-		return sst.observedHeadSnapshotCache || persisted || isHeadSnapshotCacheModel(model);
-	}
-
-	function resetGateState(): void {
-		sst.stagedThisTurn = false;
-		sst.turnsOverSoftBudget = 0;
-		sst.graceUntilTurn = null;
-		sst.consecutiveBlockedTurns = 0;
-		sst.lastBlockedTurn = null;
-		sst.lastGateRecovery = null;
-		sst.lastCuratedTurn = null;
-		sst.consecutiveColdMissTurns = 0;
-		sst.justSwitchedModel = false;
-		sst.observedHeadSnapshotCache = false;
-		sst.observedBilledCacheWrite = false;
-		sst.pendingLivelockNote = null;
-		sst.livelockMonitor.reset();
-		sst.stagedPreservedPrefixToks = 0;
-		sst.stagedPreservedPrefixCount = 0;
-		sst.checkPostEditCacheToks = 0;
-		sst.lastAssistantTs = 0;
-		sst.idleSweepEvaluatedTurn = null;
-		sst.pendingPostCompactSweep = null;
-		sst.growthEmaTokens = 3_500;
-		sst.growthSumTokens = 3_500 * 3;
-		sst.growthSamples = 3;
-		sst.prevWarmCtxTokens = 0;
-		sst.accumulatedExcessRentTokens = 0;
-		sst.observedLandingEmaTokens = null;
-		sst.lastSoftBudgetTokens = null;
-		sst.budgetCacheKey = "";
-		sst.budgetCacheVal = null;
-		sst.lastBudgetWindow = null;
-		sst.lastNudgeTurn = null;
-		sst.lastNudgeReason = "voluntary";
-		sst.lastFoldSummaryChars = 0;
-		sst.singleCodemodeRun = 0;
-		sst.observedFoldCount = 0;
-		sst.lastIndexedEntryId = -1;
-		sst.recentCommands = [];
-		sst.recentFilesWindow = [];
-		sst.foldedPrefixFiles = new Set<string>();
-		sst.lastResetSignalTurn = undefined;
-		sst.resetAdvised = false;
-	}
-
-	function recordObservedFold(turn: number, applied: TranscriptEditEvent, assistantOutputTokens: number): void {
-		sst.observedFoldCount += 1;
-		if (applied.tokensAfterEst != null && applied.tokensAfterEst > 0) {
-			sst.observedLandingEmaTokens =
-				sst.observedLandingEmaTokens == null
-					? applied.tokensAfterEst
-					: Math.round(0.5 * sst.observedLandingEmaTokens + 0.5 * applied.tokensAfterEst);
-		}
-		const trigger = sst.lastNudgeTurn != null && turn - sst.lastNudgeTurn <= 3 ? sst.lastNudgeReason : "voluntary";
-		appendTelemetry(sst, {
-			type: "fold",
-			turn,
-			trigger,
-			tokensBefore: applied.tokensBefore,
-			landingTokens: applied.tokensAfterEst,
-			itemsBefore: applied.itemsBefore,
-			itemsAfter: applied.itemsAfter,
-			ranges: applied.ranges,
-			summaryChars: sst.lastFoldSummaryChars,
-			summaryOutputTokensEst: Math.ceil(sst.lastFoldSummaryChars / 3.8),
-			assistantOutputTokens,
-			observedLandingEma: sst.observedLandingEmaTokens,
-		});
-		sst.lastFoldSummaryChars = 0;
-	}
-
-	function recordSuccessfulCuration(currentTurn: number): void {
-		sst.turnsOverSoftBudget = 0;
-		sst.consecutiveBlockedTurns = 0;
-		sst.lastBlockedTurn = null;
-		sst.lastCuratedTurn = currentTurn;
-		sst.graceUntilTurn = currentTurn + POST_EDIT_GRACE_TURNS;
-		sst.accumulatedExcessRentTokens = 0;
-		sst.prevWarmCtxTokens = 0;
-		sst.lastSoftBudgetTokens = null;
-		sst.lastBudgetWindow = null;
-		sst.lastNudgeTurn = null;
-		sst.lastNudgeReason = "voluntary";
-	}
-
-	function recordModelSwitch(currentTurn: number, nativeBridge: boolean): void {
-		// Mark the upcoming turn as a model-switch prime so its expected 0-cacheRead prefill
-		// is not misclassified in turn_end as a user-idle TTL expiry.
-		sst.justSwitchedModel = true;
-		// Clear prior-model excess rent, cache-mode probe, and EOQ hysteresis so stale state
-		// from another provider/window cannot trigger false ski-rental nudges on turn 1.
-		sst.accumulatedExcessRentTokens = 0;
-		sst.prevWarmCtxTokens = 0;
-		sst.observedHeadSnapshotCache = false;
-		sst.observedBilledCacheWrite = false;
-		sst.lastSoftBudgetTokens = null;
-		sst.lastBudgetWindow = null;
-		// Grant 1 turn of grace on model downsize (e.g. 1M -> 200k) so the agent receives
-		// an updated [m] meter & suggestedCallArg before CURATE GATE blocks tool calls.
-		// On NativeSessionBridge, syncFromSession() increments meta.turn when the next
-		// assistant message is appended (before tool_call), so 1 grace turn needs turn + 2.
-		const graceOffset = nativeBridge ? 2 : 1;
-		sst.graceUntilTurn = Math.max(sst.graceUntilTurn ?? 0, currentTurn + graceOffset);
-	}
-
-	function evaluateOverSoftState(
-		meta: SawtoothMeta,
-		ctxTok: number,
-		bud: ReturnType<typeof computeEffectiveBudget>,
-		model?: ModelCostLike | null,
-	): { skiTriggered: boolean; overSoft: boolean } {
-		const win = meta.contextWindow ?? 0;
-		const softFloorTokens = Math.round(win * SOFT_BUDGET_RATIO);
-		const skiTriggered =
-			SOFT_OVERRIDE == null &&
-			win >= 400_000 &&
-			ctxTok >= softFloorTokens &&
-			!useHeadSnapshotCache(model) &&
-			shouldTriggerSkiRental({
-				accumulatedExcessRentTokens: sst.accumulatedExcessRentTokens,
-				currentCtxTokens: ctxTok,
-				landingTokens: bud.landingTokens,
-				cacheDiscount: bud.cacheDiscount,
-				foldRewriteCostTokens: bud.foldRewriteCostTokens,
-				expectedRemainingCalls: remainingCalls(sst, meta),
-			});
-		const overSoft = win > 0 && (ctxTok >= bud.softBudgetTokens || skiTriggered);
-		return { skiTriggered, overSoft };
-	}
-
-	function evaluateTurnEndStatus(
-		meta: SawtoothMeta,
-		entries: ActiveEntry[],
-		idSpan: [number, number],
-		didEdit: boolean,
-		hadStagedEdit: boolean,
-		assistant: AssistantMessage,
-		model?: ModelCostLike | null,
-	): string {
-		const ratio = getContextFillRatio(meta);
-		const ctxTok = meta.contextEstimate ?? meta.lastContextTokens;
-		const bud = computeEffectiveBudget(sst, meta, entries, model);
-
-		// Update running-mean per-turn growth & online ski-rental excess-rent accumulator on warm non-edit turns
-		if (!didEdit && !hadStagedEdit && ctxTok > 0) {
-			if (sst.prevWarmCtxTokens > 0 && ctxTok > sst.prevWarmCtxTokens) {
-				const delta = ctxTok - sst.prevWarmCtxTokens;
-				sst.growthSumTokens += delta;
-				sst.growthSamples += 1;
-				sst.growthEmaTokens = Math.round(sst.growthSumTokens / sst.growthSamples);
-			}
-			sst.prevWarmCtxTokens = ctxTok;
-			if (!useHeadSnapshotCache(model) && ctxTok > bud.landingTokens) {
-				sst.accumulatedExcessRentTokens += ctxTok - bud.landingTokens;
-			}
-		}
-
-		const { skiTriggered, overSoft } = evaluateOverSoftState(meta, ctxTok, bud, model);
-		if (overSoft) {
-			sst.lastNudgeTurn = meta.turn;
-			sst.lastNudgeReason = skiTriggered ? "ski-rental" : "nudge";
-		}
-		if (!overSoft) {
-			sst.turnsOverSoftBudget = 0;
-		} else if (!didEdit && !hadStagedEdit) {
-			sst.turnsOverSoftBudget += 1;
-		}
-
-		const targetTok = bud.targetPostPruneTokens;
-		const excessTok = Math.max(4_000, ctxTok - targetTok);
-		const penaltyFactor = computeCachePenaltyFactor(model, sst.observedBilledCacheWrite);
-		const headSnapshotCache = useHeadSnapshotCache(model);
-		const postEditCooldown = sst.lastCuratedTurn !== null && meta.turn - sst.lastCuratedTurn <= 3;
-		const isModelSwitchPrime = sst.justSwitchedModel;
-		sst.justSwitchedModel = false;
-		const promptToks = (assistant.usage?.input ?? 0) + (assistant.usage?.cacheRead ?? 0);
-		const turnWasUncached =
-			!isModelSwitchPrime &&
-			!didEdit &&
-			!hadStagedEdit &&
-			!postEditCooldown &&
-			promptToks >= 40_000 &&
-			(assistant.usage?.cacheRead ?? 0) < promptToks * 0.25;
-		sst.consecutiveColdMissTurns = turnWasUncached ? sst.consecutiveColdMissTurns + 1 : 0;
-		// ContextPilot Proposition 6 (w-aware cold-cache rule):
-		// - On explicit write-premium caches (w > 1, e.g. Anthropic), a single post-idle cold miss can
-		//   profitably fold immediately when (w-1)*ctx > w*s + overhead.
-		// - On implicit caches (w <= 1: Gemini/Qwen/OpenAI), a single cold miss ALREADY re-primed the
-		//   prefix cache (sunk cost), so only >=2 consecutive misses get coldCache = true.
-		const writePremiumColdFold =
-			turnWasUncached &&
-			shouldFoldOnColdCacheWritePremium({
-				ctxTokens: ctxTok,
-				landingTokens: bud.landingTokens,
-				cacheWriteRatio: bud.cacheWriteRatio,
-			});
-		const coldCache = sst.consecutiveColdMissTurns >= 2 || writePremiumColdFold;
-		appendTelemetry(sst, {
-			type: "turn",
-			turn: meta.turn,
-			ctxTokens: ctxTok,
-			softBudgetTokens: bud.softBudgetTokens,
-			landingTokens: bud.landingTokens,
-			growthPerTurn: sst.growthEmaTokens,
-			cacheDiscount: bud.cacheDiscount,
-			cacheWriteRatio: bud.cacheWriteRatio,
-			foldRewriteCostTokens: bud.foldRewriteCostTokens,
-			breakEvenCalls: bud.breakEvenCalls,
-			foldDeferred: bud.foldDeferred,
-			overSoft,
-			skiTriggered,
-			coldCache,
-			observedLandingEma: sst.observedLandingEmaTokens,
-		});
-		const allowBelowGateCheck = !headSnapshotCache || coldCache || turnWasUncached;
-		const inPostEditCooldown = !coldCache && postEditCooldown;
-		const supersededToolCallIds = sst.pagingEngine?.getSupersededToolCallIds();
-		const plan = overSoft
-			? planSurgicalCuration(entries, excessTok, { penaltyFactor, headSnapshotCache, supersededToolCallIds })
-			: null;
-		let statusLine = formatMeterWithFill(meta, {
-			idSpan,
-			nudge: overSoft,
-			turnsOverSoftBudget: sst.turnsOverSoftBudget,
-			landmarks: plan?.landmarks,
-			suggestedCallArg: plan?.suggestedCallArg,
-			escalationNote: overSoft ? (buildGateEscalationNote(sst.lastGateRecovery, meta.turn) ?? undefined) : undefined,
-			staleMemoryCount: sst.ledgerStaleCountCache,
-			effectiveBudgetTokens: bud.softBudgetTokens,
-			effectiveHardGateTokens: bud.hardGateTokens,
-			effectiveTargetTokens: bud.targetPostPruneTokens,
-			forceOverSoft: skiTriggered,
-		});
-		if (
-			!overSoft &&
-			!inPostEditCooldown &&
-			allowBelowGateCheck &&
-			ctxTok >= bud.softBudgetTokens * 0.5
-		) {
-			const surgicalOppPlan = planSurgicalCuration(entries, 6_000, {
-				penaltyFactor,
-				headSnapshotCache,
-				supersededToolCallIds,
-			});
-			const oppPlan =
-				!coldCache && surgicalOppPlan.regime === "tail-surgical"
-					? surgicalOppPlan
-					: planSurgicalCuration(entries, excessTok, {
-							penaltyFactor: coldCache ? 0 : penaltyFactor,
-							headSnapshotCache,
-							supersededToolCallIds,
-						});
-			const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
-			const note = buildOpportunisticNote(oppPlan, bulkyTotal, sst.opportunisticNotices + 1, {
-				coldCache,
-				cacheDiscount: computeEffectiveCacheDiscount(model, sst.observedBilledCacheWrite),
-			});
-			if (note) {
-				sst.opportunisticNotices += 1;
-				statusLine += "\n" + note;
-			}
-		} else if (overSoft || ctxTok < bud.softBudgetTokens * 0.5) {
-			sst.opportunisticNotices = 0;
-		}
-		const recentTouchFiles = [
-			...new Set(
-				sst.recentFilesWindow
-					.filter((w) => w.turn >= meta.turn - 8)
-					.flatMap((w) => w.files),
-			),
-		];
-		const resetAdvice = evaluateSessionResetSignal({
-			turn: meta.turn,
-			transcriptEdits: meta.transcriptEdits,
-			fillRatio: ratio ?? 0,
-			recentCommands: sst.recentCommands,
-			recentFiles: recentTouchFiles,
-			foldedPrefixFiles: [...sst.foldedPrefixFiles],
-			lastSignalTurn: sst.lastResetSignalTurn,
-		});
-		if (resetAdvice.signal && resetAdvice.tip) {
-			sst.lastResetSignalTurn = meta.turn;
-			sst.resetAdvised = true;
-			statusLine += "\n" + resetAdvice.tip;
-		}
-		if (sst.pendingLivelockNote) {
-			statusLine += "\n" + sst.pendingLivelockNote;
-			sst.pendingLivelockNote = null;
-		}
-		return statusLine;
 	}
 
 	function ensureManager(ctx: ExtensionContext, loadFromDisk = false): SawtoothBackend {
@@ -1423,7 +665,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			const hasLedgerWrites = Array.isArray(params.ledger) && params.ledger.length > 0;
 			const commitLedgerWrites = (): string => {
 				if (!hasLedgerWrites) return "";
-				const { projectDir, sessionId } = ensureRecordStore(ctx);
+				const { projectDir, sessionId } = ensureRecordStore(sst, ctx);
 				const activeEntries = m.getActiveEntries(ctx.model);
 				const prepared: LedgerEntryInput[] = params.ledger!.map((item) => {
 					let sourceText: string | undefined;
@@ -1456,7 +698,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 						tags: item.tags,
 					};
 				});
-				const res = commitUnifiedLedgerEntries(ctx, projectDir, sessionId, prepared);
+				const res = commitUnifiedLedgerEntries(sst, ctx, projectDir, sessionId, prepared);
 				return `Appended ${res.written} ledger entr${res.written === 1 ? "y" : "ies"} to ${res.target}${res.archived > 0 ? ` (archived ${res.archived})` : ""}.`;
 			};
 
@@ -1494,9 +736,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					msgs.push(res.message);
 				}
 				if (changed) {
-					refreshMemStoreIfChanged(true);
-					const { projectDir } = ensureRecordStore(ctx);
-					refreshLedgerFooterCache(ctx.cwd, projectDir);
+					refreshMemStoreIfChanged(sst, true);
+					const { projectDir } = ensureRecordStore(sst, ctx);
+					refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
 				}
@@ -1567,7 +809,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					...inp,
 					summary: enrichSummaryWithFolioL2(inp.summary, entriesBeforeStage, [inp.start, inp.end]),
 				}));
-				const { store: foldStore, sessionId: foldSessionId } = ensureRecordStore(ctx);
+				const { store: foldStore, sessionId: foldSessionId } = ensureRecordStore(sst, ctx);
 				const foldSessionPath = existsSync(m.transcriptPath) ? m.transcriptPath : undefined;
 				for (const inp of enrichedInputs) {
 					if (inp.summary?.trim()) {
@@ -1596,7 +838,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					0,
 				);
 				sst.stagedThisTurn = true;
-				recordSuccessfulCuration(m.meta.turn);
+				recordSuccessfulCuration(sst, m.meta.turn);
 				const rangeDesc = staged.edits
 					.map((e) => {
 						const snapped =
@@ -1616,17 +858,17 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				// memory store. Anything else is a no-op — never best-effort prose extraction.
 				const harvested = enrichedInputs.flatMap((inp) => strictAnchorHarvest(inp.summary ?? ""));
 				if (harvested.length > 0) {
-					const { projectDir: pd, sessionId } = ensureRecordStore(ctx);
+					const { projectDir: pd, sessionId } = ensureRecordStore(sst, ctx);
 					let committedCount = 0;
 					const rejectedMsgs: string[] = [];
 					try {
-						const hres = commitUnifiedLedgerEntries(ctx, pd, sessionId, harvested);
+						const hres = commitUnifiedLedgerEntries(sst, ctx, pd, sessionId, harvested);
 						committedCount = hres.entries.length;
 					} catch {
 						// Fault-isolate per anchor so one malformed/oversized line never drops valid siblings.
 						for (const item of harvested) {
 							try {
-								const one = commitUnifiedLedgerEntries(ctx, pd, sessionId, [item]);
+								const one = commitUnifiedLedgerEntries(sst, ctx, pd, sessionId, [item]);
 								committedCount += one.entries.length;
 							} catch (err) {
 								rejectedMsgs.push(String(err instanceof Error ? err.message : err).slice(0, 140));
@@ -1638,7 +880,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					}
 					if (rejectedMsgs.length > 0) {
 						m.queueNote(`[m] ledger anchor harvest skipped ${rejectedMsgs.length} invalid entry: ${rejectedMsgs[0]}`);
-						emitMemoryUi(ctx, {
+						emitMemoryUi(sst, ctx, {
 							kind: "skip",
 							label: "⚠ skipped",
 							summary: `${rejectedMsgs.length} anchor${rejectedMsgs.length === 1 ? "" : "s"} · ${rejectedMsgs[0] ?? "invalid"}`,
@@ -1670,7 +912,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					const earliestId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
 					const netSavedTok = estimateTokensFromChars(Math.max(0, staged.charsBefore - staged.charsAfter));
 					const penaltyFactor = computeCachePenaltyFactor(ctx.model, sst.observedBilledCacheWrite);
-					const headSnapshotCache = useHeadSnapshotCache(ctx.model);
+					const headSnapshotCache = useHeadSnapshotCache(sst, ctx.model);
 					const facts = computeStagedFoldFacts(entriesBeforeStage, earliestId, netSavedTok, penaltyFactor, {
 						headSnapshotCache,
 					});
@@ -1711,8 +953,8 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				if (memoryActionAck) responseText += `\n${memoryActionAck}`;
 				// Piggyback stale-memory suggestion on an already-scheduled fold result (0 new injection events).
 				if (sst.memStore) {
-					const { projectDir } = ensureRecordStore(ctx);
-					refreshLedgerFooterCache(ctx.cwd, projectDir);
+					const { projectDir } = ensureRecordStore(sst, ctx);
+					refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 					if (sst.ledgerStaleCountCache > 0) {
 						responseText += `\n[m] suggest: ${sst.ledgerStaleCountCache} stale memory anchor(s) — optional compact_context({memoryAction:{verify:"all"}}); skip if mid-task`;
 					}
@@ -1750,7 +992,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		parameters: ReadRefParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const m = ensureManager(ctx);
-			const pe = ensurePagingEngine(m.sessionDir, ctx.cwd);
+			const pe = ensurePagingEngine(sst, m.sessionDir, ctx.cwd);
 			const rawId = typeof params.id === "string" ? params.id.trim() : "";
 			const rawQuery = typeof params.query === "string" ? params.query.trim() : "";
 			const targetSessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
@@ -1758,7 +1000,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 			// 0) L2 full memory detail drill-down (read_ref({id:"mem:<id>"}))
 			if (/^mem:/i.test(rawId) && !targetSessionId) {
-				refreshMemStoreIfChanged();
+				refreshMemStoreIfChanged(sst);
 				const allMems = sst.memStore ? loadProjectAndGlobalMemories(sst.memStore.slug.slug, undefined, true) : [];
 				const found = findMemoryById(allMems, rawId);
 				if (found.ambiguous) {
@@ -1778,7 +1020,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				recordMemoryUsage([found.mem.id]);
 				const detail = formatMemoryDetail(found.mem, ctx.cwd);
 				const status = verifyMemory(found.mem, ctx.cwd);
-				emitMemoryUi(ctx, {
+				emitMemoryUi(sst, ctx, {
 					kind: "recall",
 					label: "↓ mem",
 					summary: `${found.mem.id} · ${singleLine(found.mem.title, 70)}`,
@@ -1793,12 +1035,12 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 			// 1) Repo-verified Project Ledger read (native memory store + optional team .pi/sawtooth-ledger.md)
 			if (rawId === "ledger" && !targetSessionId) {
-				const { projectDir } = ensureRecordStore(ctx);
+				const { projectDir } = ensureRecordStore(sst, ctx);
 				const sourceLabel = sst.memStore ? `memory:${sst.memStore.slug.slug}` : resolveLedgerPath(ctx.cwd, projectDir);
-				const entries = loadMergedLedgerEntries(ctx.cwd, projectDir);
+				const entries = loadMergedLedgerEntries(sst, ctx.cwd, projectDir);
 				if (entries.length === 0) {
-					refreshLedgerFooterCache(ctx.cwd, projectDir);
-					emitMemoryUi(ctx, {
+					refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
+					emitMemoryUi(sst, ctx, {
 						kind: "recall",
 						label: "↓ ledger",
 						summary: formatLedgerSummary(0, 0),
@@ -1826,13 +1068,13 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 						`### [$1] [${v.status}]`,
 					);
 				});
-				refreshLedgerFooterCache(ctx.cwd, projectDir);
+				refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 				const allLines = blocks.join("\n\n").split("\n");
 				const total = allLines.length;
 				const s = Math.max(1, Math.floor(params.startLine ?? 1));
 				const e = Math.min(total, Math.floor(params.endLine ?? total));
 				const body = allLines.slice(s - 1, e).join("\n");
-				emitMemoryUi(ctx, {
+				emitMemoryUi(sst, ctx, {
 					kind: "recall",
 					label: "↓ ledger",
 					summary: formatLedgerSummary(entries.length, staleCount),
@@ -1856,13 +1098,13 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 			// 2) Explicit /handoff baton read (from in-memory native session record, 0 extra disk reads)
 			if (rawId === "handoff" && !targetSessionId) {
-				const { projectDir } = ensureRecordStore(ctx);
-				refreshMemStoreIfChanged();
+				const { projectDir } = ensureRecordStore(sst, ctx);
+				refreshMemStoreIfChanged(sst);
 				let handoff = sst.memStore ? readHandoffMemory(sst.memStore.mems, ctx.cwd) : readHandoffPacket(projectDir, ctx.cwd);
 				if (!handoff.found && sst.memStore) handoff = readHandoffPacket(projectDir, ctx.cwd);
 				sst.handoffPending = false;
 				if (!handoff.found) {
-					emitMemoryUi(ctx, {
+					emitMemoryUi(sst, ctx, {
 						kind: "recall",
 						label: "↓ handoff",
 						summary: "none",
@@ -1878,7 +1120,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 						: handoff.repoFreshness === "MOVED"
 							? ` | git=MOVED (handoff=${handoff.gitHead} now=${handoff.currentGitHead})`
 							: "";
-				emitMemoryUi(ctx, {
+				emitMemoryUi(sst, ctx, {
 					kind: "recall",
 					label: "↓ handoff",
 					summary: `from ${(handoff.previousSessionId ?? "unknown").slice(0, 8)}`,
@@ -1901,7 +1143,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 			// 3) Cross-session BM25 + repo-verified LEDGER search
 			if (rawQuery) {
-				const { store, projectDir } = ensureRecordStore(ctx);
+				const { store, projectDir } = ensureRecordStore(sst, ctx);
 				store.flushIfDirty();
 				const scope = params.scope ?? "all";
 				const sections: string[] = [];
@@ -1933,7 +1175,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					}
 				}
 				if (sst.memStore && (scope === "all" || scope === "ledger")) {
-					refreshMemStoreIfChanged();
+					refreshMemStoreIfChanged(sst);
 					const memHits = searchMemories(sst.memStore.mems, ctx.cwd, rawQuery, limit * 2, { trackUsage: true });
 					const conflicts = detectSearchConflicts(memHits);
 					if (conflicts.length > 0) {
@@ -1998,7 +1240,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					sessionHitCount,
 					memHitCount,
 				});
-				emitMemoryUi(ctx, {
+				emitMemoryUi(sst, ctx, {
 					kind: "recall",
 					label: "↓ search",
 					summary: formatSearchSummary(rawQuery, {
@@ -2016,7 +1258,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 			// 4) Prior-session drill-down (#obs_NNN or archived JSONL line span)
 			if (targetSessionId) {
-				const { store } = ensureRecordStore(ctx);
+				const { store } = ensureRecordStore(sst, ctx);
 				const prior = store.readPriorSessionSpan({
 					sessionId: targetSessionId,
 					id: rawId || undefined,
@@ -2024,7 +1266,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					endLine: params.endLine,
 					agentDir: getAgentDir(),
 				});
-				emitMemoryUi(ctx, {
+				emitMemoryUi(sst, ctx, {
 					kind: prior.found ? "recall" : "skip",
 					label: "↓ session",
 					summary: `${targetSessionId.slice(0, 8)}${rawId ? ` #${rawId}` : ""}${prior.found ? "" : " (not found)"}`,
@@ -2060,7 +1302,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				artifactKey: res.artifactKey ?? null,
 			});
 			const rangePart = params.startLine ? ` L${params.startLine}-${params.endLine ?? ""}` : "";
-			emitMemoryUi(ctx, {
+			emitMemoryUi(sst, ctx, {
 				kind: res.found ? "recall" : "skip",
 				label: "↓ page",
 				summary: `${rawId === "manifest" ? "manifest" : "#" + res.refId}${rangePart}${res.found ? "" : " (not found)"}`,
@@ -2080,7 +1322,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	// ---- Pre-Insertion HSA Empty-Result Hygiene + EPR-lite + L3 Paging Recorder -------- //
 	pi.on("tool_result", (event, ctx) => {
 		const m = ensureManager(ctx);
-		const pe = ensurePagingEngine(m.sessionDir, ctx.cwd);
+		const pe = ensurePagingEngine(sst, m.sessionDir, ctx.cwd);
 		const evAny = event as {
 			toolCallId?: string;
 			toolName: string;
@@ -2094,7 +1336,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		let replacedContent: Array<{ type: "text"; text: string }> | undefined;
 		const tcId = typeof evAny.toolCallId === "string" && evAny.toolCallId ? evAny.toolCallId : `tc_${Date.now()}`;
 		if (typeof evAny.input?.path === "string" && evAny.input.path.trim()) {
-			recordRecentFiles(m.meta.turn, extractRepoFileTokens(evAny.input.path).map((f) => f.split("#")[0]!));
+			recordRecentFiles(sst, m.meta.turn, extractRepoFileTokens(evAny.input.path).map((f) => f.split("#")[0]!));
 		}
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const cmdStr = typeof evAny.input?.command === "string" ? evAny.input.command.trim() : event.toolName;
@@ -2113,7 +1355,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			sst.recentCommands.push({ command: cmdStr, failed, turn: m.meta.turn });
 			if (sst.recentCommands.length > 12) sst.recentCommands = sst.recentCommands.slice(-12);
 			if (failed && cmdStr) {
-				const { store, sessionId } = ensureRecordStore(ctx);
+				const { store, sessionId } = ensureRecordStore(sst, ctx);
 				const snippet = `${cmdStr}\n${outBlocks}`;
 				store.upsertDoc({
 					docId: `${sessionId}:cmd:${tcId}`,
@@ -2266,13 +1508,13 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				if (isFailedAction) {
 					sst.memStore.consecutiveToolErrors++;
 					if (sst.memStore.consecutiveToolErrors >= 2 && sst.memStore.struggleNotesSent < 2) {
-						refreshMemStoreIfChanged();
+						refreshMemStoreIfChanged(sst);
 						const touched = extractTouchedPathsFromToolCall(event.toolName, evAny.input);
 						const sNotes = struggleRecall(sst.memStore.mems, ctx.cwd, touched, resultRawText, sst.memStore.shownIds, 2, { trackUsage: true });
 						if (sNotes.length > 0) {
 							sst.memStore.struggleNotesSent += sNotes.length;
 							m.queueNote(sNotes.join("\n"));
-							emitMemoryUi(ctx, {
+							emitMemoryUi(sst, ctx, {
 								kind: "fault_in",
 								label: "⚡ struggle",
 								summary: `${sNotes.length} hint(s) after ${sst.memStore.consecutiveToolErrors} errors`,
@@ -2322,7 +1564,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		if (sst.memStore && sst.memStore.notesSent < 4) {
 			const paths = extractTouchedPathsFromToolCall(event.toolName, event.input);
 			if (paths.length > 0) {
-				refreshMemStoreIfChanged();
+				refreshMemStoreIfChanged(sst);
 				if (sst.memStore.mems.length > 0) {
 					const budgetLeft = Math.min(2, 4 - sst.memStore.notesSent);
 					const notes = memoryFaultIn(sst.memStore.mems, ctx.cwd, paths, sst.memStore.shownIds, budgetLeft, { trackUsage: true });
@@ -2336,7 +1578,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 								? "UNVERIFIED"
 								: "VERIFIED-CURRENT";
 						const displayNote = firstNote.replace(/^\[mem(?:\s+(?:~sym|unverified))?\]\s*/, "");
-						emitMemoryUi(ctx, {
+						emitMemoryUi(sst, ctx, {
 							kind: "fault_in",
 							label: "⚡ hint",
 							summary: `${paths.slice(0, 2).join(", ")} (${notes.length} ${notes.length === 1 ? "note" : "notes"})`,
@@ -2348,7 +1590,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 							},
 						});
 					} else {
-						emitMemoryUi(ctx, {
+						emitMemoryUi(sst, ctx, {
 							kind: "fault_in",
 							label: "⚡ hint",
 							summary: `${paths.slice(0, 2).join(", ")} (0 hits)`,
@@ -2365,12 +1607,12 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				}
 			}
 		}
-		pollMemorySyncStampUi(ctx);
+		pollMemorySyncStampUi(sst, ctx);
 		const ratio = getContextFillRatio(m.meta);
 		const activeForGate = m.getActiveEntries(ctx.model);
 		const bud = computeEffectiveBudget(sst, m.meta, activeForGate, ctx.model);
 		const ctxTokGate = m.meta.contextEstimate ?? m.meta.lastContextTokens;
-		const { overSoft } = evaluateOverSoftState(m.meta, ctxTokGate, bud, ctx.model);
+		const { overSoft } = evaluateOverSoftState(sst, m.meta, ctxTokGate, bud, ctx.model);
 		const overCeiling = (m.meta.contextWindow ?? 0) > 0 && ctxTokGate >= bud.hardGateTokens;
 		const stallTriggered = overSoft && sst.turnsOverSoftBudget >= OVER_BUDGET_GRACE_TURNS;
 		if (overCeiling || stallTriggered) {
@@ -2425,7 +1667,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
 		const plan = planSurgicalCuration(entries, excessTok, {
 			penaltyFactor: computeCachePenaltyFactor(ctx.model, sst.observedBilledCacheWrite),
-			headSnapshotCache: useHeadSnapshotCache(ctx.model),
+			headSnapshotCache: useHeadSnapshotCache(sst, ctx.model),
 			supersededToolCallIds: sst.pagingEngine?.getSupersededToolCallIds(),
 		});
 		const escalation = buildGateEscalationNote(sst.lastGateRecovery, m.meta.turn);
@@ -2514,7 +1756,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		sst.recordStore = null;
 		sst.recordStoreKey = null;
 		sst.lcpMeter.reset();
-		resetGateState();
+		resetGateState(sst);
 		// Always attempt the persisted-state load: a fresh process continuing a session
 		// fires reason "startup" (not "resume"/"reload"), and skipping the disk load there
 		// silently wiped folded transcripts and re-materialized the full raw history
@@ -2523,7 +1765,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		// false for genuinely new sessions (no state.json), so resetFromMessages remains
 		// the correct fallback there.
 		const m = ensureManager(ctx, true);
-		const { projectDir, sessionId } = ensureRecordStore(ctx);
+		const { projectDir, sessionId } = ensureRecordStore(sst, ctx);
 		sst.emergencySweepCount = 0;
 		sst.handoffPending = false;
 		sst.lastAutoFrameTurn = undefined;
@@ -2552,10 +1794,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		sst.lastSeenSyncStampMtimeMs = -1;
 		sst.lastSeenSyncStampTs = -1;
 		if (!isMemoryStoreEnabled()) {
-			stopSyncStampWatcher();
+			stopSyncStampWatcher(sst);
 			sst.memorySyncStateCache = "off";
 			sst.memorySyncCountCache = 0;
-			emitMemoryUi(ctx, {
+			emitMemoryUi(sst, ctx, {
 				kind: "disabled",
 				label: "○ off",
 				summary: "memory store disabled via PI_SAWTOOTH_MEMORY_DISABLE=1",
@@ -2579,9 +1821,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				const stamp = readMemorySyncStamp(memHome);
 				sst.memorySyncStateCache = stamp ? (stamp.ok ? "ok" : "error") : undefined;
 				sst.memorySyncCountCache = 0;
-				pollMemorySyncStampUi(ctx, memHome, false);
+				pollMemorySyncStampUi(sst, ctx, memHome, false);
 				const syncLabel = sst.memorySyncStateCache === "error" ? "sync error" : sst.memorySyncStateCache === "ok" ? "sync ok" : "local";
-				emitMemoryUi(ctx, {
+				emitMemoryUi(sst, ctx, {
 					kind: sst.memorySyncStateCache === "error" ? "sync_error" : "startup",
 					label: sst.memorySyncStateCache === "error" ? "✗ sync" : "● ready",
 					summary: `${slug.slug} · ${sst.memStore.mems.length} ${sst.memStore.mems.length === 1 ? "memory" : "memories"} · ${syncLabel}`,
@@ -2602,7 +1844,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				}
 			}
 		}
-		refreshLedgerFooterCache(ctx.cwd, projectDir);
+		refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 		const handoff = sst.memStore ? readHandoffMemory(sst.memStore.mems, ctx.cwd) : readHandoffPacket(projectDir, ctx.cwd);
 		if (
 			handoff.found &&
@@ -2617,48 +1859,23 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		if (sst.footerEnabled) installSawtoothFooter(ctx);
 	});
 
-	function attemptAutoFrameFold(ctx: ExtensionContext, m: SawtoothBackend): void {
-		const entries = m.getActiveEntries(ctx.model);
-		const effBudget = computeEffectiveBudget(sst, m.meta, entries, ctx.model);
-		const plan = planAutoFrameFold(entries, computeAdaptiveMinBatchTokens(m.meta.contextWindow ?? 0), {
-			resetAdvised: sst.resetAdvised,
-			stagedThisTurn: sst.stagedThisTurn,
-			turn: m.meta.turn,
-			lastAutoFrameTurn: sst.lastAutoFrameTurn,
-			penaltyFactor: computeCachePenaltyFactor(ctx.model, sst.observedBilledCacheWrite),
-			headSnapshotCache: useHeadSnapshotCache(ctx.model),
-			softBudgetTokens: effBudget.softBudgetTokens,
-		});
-		if (!plan) return;
-		const summary = enrichSummaryWithFolioL2("[Auto-frame] topic shift; cold exploration span folded (lossless recall via read_ref)", entries, [plan.start, plan.end]);
-		const staged = m.stageCompactionPatches([{ start: plan.start, end: plan.end, summary }], ctx.model);
-		if (staged.edits.length === 0) return;
-		const autoEarliestId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
-		sst.stagedPreservedPrefixCount = entries.filter((e) => e.id < autoEarliestId).length;
-		sst.stagedThisTurn = true;
-		sst.lastAutoFrameTurn = m.meta.turn;
-		sst.resetAdvised = false;
-		recordSuccessfulCuration(m.meta.turn);
-		m.queueNote("[m] auto-frame folded cold exploration #" + plan.start + "..#" + plan.end + " (topic shift; " + staged.entriesBefore + "->" + staged.entriesAfter + " entries)");
-	}
-
 	pi.on("agent_end", (_event, ctx) => {
 		sst.pagingEngine?.flushCheckpointIfDirty();
 		sst.recordStore?.flushIfDirty();
-		pollMemorySyncStampUi(ctx);
+		pollMemorySyncStampUi(sst, ctx);
 		if (sst.manager) {
-			try { attemptAutoFrameFold(ctx, sst.manager); } catch { /* automation must never break a turn */ }
+			try { attemptAutoFrameFold(sst, ctx, sst.manager); } catch { /* automation must never break a turn */ }
 		}
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
-		stopSyncStampWatcher();
+		stopSyncStampWatcher(sst);
 		if (ctx.hasUI && typeof ctx.ui.setFooter === "function") ctx.ui.setFooter(undefined);
 		if (sst.manager && !isNativeBridge(sst.manager)) sst.manager.saveState();
 		if (sst.pagingEngine) sst.pagingEngine.saveCheckpoint();
 		if (sst.recordStore) sst.recordStore.flushIfDirty();
 		if (sst.manager && sst.manager.meta.turn >= 2) {
-			try { compileHandoffBaton(ctx, sst.manager); } catch { /* shutdown must never throw */ }
+			try { compileHandoffBaton(sst, ctx, sst.manager); } catch { /* shutdown must never throw */ }
 			if (sst.memStore && sst.memStore.repoEditsThisSession >= 2 && sst.manager.meta.turn >= 4) {
 				try {
 					const active = sst.manager.getActiveEntries(ctx.model);
@@ -2706,11 +1923,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		sst.pendingFrame = null;
 		sst.lastAutoFrameTurn = undefined;
 		sst.lcpMeter.reset();
-		resetGateState();
+		resetGateState(sst);
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
-		resetGateState();
+		resetGateState(sst);
 		sst.lcpMeter.reset();
 		sst.livelockMonitor.reset();
 		sst.emergencySweepCount = 0;
@@ -2728,7 +1945,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	pi.on("model_select", (event) => {
 		if (sst.manager) {
-			recordModelSwitch(sst.manager.meta.turn, isNativeBridge(sst.manager));
+			recordModelSwitch(sst, sst.manager.meta.turn, isNativeBridge(sst.manager));
 		} else {
 			sst.justSwitchedModel = true;
 			sst.accumulatedExcessRentTokens = 0;
@@ -2749,7 +1966,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_compact", (_event, ctx) => {
 		if (!sst.manager) return;
-		resetGateState();
+		resetGateState(sst);
 		sst.lcpMeter.reset();
 		const compactWin = sst.manager.meta.contextWindow ?? 0;
 		sst.livelockMonitor.onCompactionEpoch({
@@ -2787,8 +2004,8 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	pi.on("context", (event, ctx) => {
 		const m = ensureManager(ctx);
-		const pe = ensurePagingEngine(m.sessionDir, ctx.cwd);
-		const headSnapshotCache = useHeadSnapshotCache(ctx.model);
+		const pe = ensurePagingEngine(sst, m.sessionDir, ctx.cwd);
+		const headSnapshotCache = useHeadSnapshotCache(sst, ctx.model);
 		const cachePriceRatio = computeEffectiveCacheDiscount(ctx.model, sst.observedBilledCacheWrite);
 		const cacheWriteMultiplier = computeCacheWriteRatio(sst, ctx.model);
 		const remTurns = remainingCalls(sst, m.meta);
@@ -2916,11 +2133,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const editCheck = m.detectAndApplyEdits(ctx.model);
 		if (editCheck.applied) {
 			sst.pendingPostCompactSweep = {
-				minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : sst.stagedPreservedPrefixCount,
+				minCandidateIndex: useHeadSnapshotCache(sst, ctx.model) ? 0 : sst.stagedPreservedPrefixCount,
 			};
 			sst.stagedPreservedPrefixCount = 0;
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
-			recordSuccessfulCuration(m.meta.turn);
+			recordSuccessfulCuration(sst, m.meta.turn);
 			const ratioAfter = getContextFillRatio(m.meta);
 			sst.lastGateRecovery = ratioAfter !== null ? { turn: m.meta.turn, ratioAfter } : null;
 			sst.opportunisticNotices = 0;
@@ -2991,11 +2208,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				sst.checkPostEditCacheToks = sst.stagedPreservedPrefixToks;
 				sst.stagedPreservedPrefixToks = 0;
 				sst.pendingPostCompactSweep = {
-					minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : sst.stagedPreservedPrefixCount,
+					minCandidateIndex: useHeadSnapshotCache(sst, ctx.model) ? 0 : sst.stagedPreservedPrefixCount,
 				};
 				sst.stagedPreservedPrefixCount = 0;
-				recordObservedFold(currentManager.meta.turn, appliedEdit, assistant.usage?.output ?? 0);
-				recordSuccessfulCuration(currentManager.meta.turn);
+				recordObservedFold(sst, currentManager.meta.turn, appliedEdit, assistant.usage?.output ?? 0);
+				recordSuccessfulCuration(sst, currentManager.meta.turn);
 				if (getContextFillRatio(currentManager.meta) !== null && getContextFillRatio(currentManager.meta)! < SOFT_BUDGET_RATIO) {
 					sst.resetAdvised = false;
 				}
@@ -3024,7 +2241,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			}
 
 			const statusLine = evaluateTurnEndStatus(
-				currentManager.meta,
+				sst, currentManager.meta,
 				activeEntries,
 				[activeEntries[0]?.id ?? 0, activeEntries[activeEntries.length - 1]?.id ?? (activeEntries[0]?.id ?? 0)],
 				Boolean(appliedEdit),
@@ -3033,7 +2250,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				ctx.model,
 			);
 
-			indexActiveDeltaEntries(ctx, currentManager, Boolean(appliedEdit));
+			indexActiveDeltaEntries(sst, ctx, currentManager, Boolean(appliedEdit));
 			if (appliedEdit) sst.recordStore?.flushIfDirty();
 			const drafts = currentManager.finalizeTurnEnd(event, statusLine, appliedEdit);
 			if (canEmitBoundary && drafts.length > 0) {
@@ -3063,7 +2280,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			const editCheck = legacy.detectAndApplyEdits(ctx.model);
 			if (editCheck.applied) {
 				pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
-				recordSuccessfulCuration(legacy.meta.turn);
+				recordSuccessfulCuration(sst, legacy.meta.turn);
 			}
 			legacy.markSourceMessageSkipped(assistant);
 			for (const tr of event.toolResults) legacy.markSourceMessageSkipped(tr);
@@ -3089,12 +2306,12 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			sst.checkPostEditCacheToks = sst.stagedPreservedPrefixToks;
 			sst.stagedPreservedPrefixToks = 0;
 			sst.pendingPostCompactSweep = {
-				minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : sst.stagedPreservedPrefixCount,
+				minCandidateIndex: useHeadSnapshotCache(sst, ctx.model) ? 0 : sst.stagedPreservedPrefixCount,
 			};
 			sst.stagedPreservedPrefixCount = 0;
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
-			recordObservedFold(legacy.meta.turn, editCheck.applied, assistant.usage?.output ?? 0);
-			recordSuccessfulCuration(legacy.meta.turn);
+			recordObservedFold(sst, legacy.meta.turn, editCheck.applied, assistant.usage?.output ?? 0);
+			recordSuccessfulCuration(sst, legacy.meta.turn);
 			if (getContextFillRatio(legacy.meta) !== null && getContextFillRatio(legacy.meta)! < SOFT_BUDGET_RATIO) {
 				sst.resetAdvised = false;
 			}
@@ -3126,7 +2343,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		const firstId = activeBeforeTurn[0]?.id ?? legacy.meta.nextEntryId;
 		const lastId = legacy.meta.nextEntryId + event.toolResults.length;
 		const statusLine = evaluateTurnEndStatus(
-			legacy.meta,
+			sst, legacy.meta,
 			activeBeforeTurn,
 			[firstId, lastId],
 			Boolean(editCheck.applied),
@@ -3135,87 +2352,17 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			ctx.model,
 		);
 		legacy.appendTurn(assistant, event.toolResults, statusLine);
-		indexActiveDeltaEntries(ctx, legacy, Boolean(editCheck.applied));
+		indexActiveDeltaEntries(sst, ctx, legacy, Boolean(editCheck.applied));
 		if (editCheck.applied) sst.recordStore?.flushIfDirty();
 
 		if (!legacy.meta.editedPending) legacy.markAccepted();
 		legacy.saveState();
 	});
-
-	// ---- Command ------------------------------------------------------------------------ //
-
-	function compileHandoffBaton(ctx: ExtensionContext, m: SawtoothBackend, nextStep?: string): string {
-		indexActiveDeltaEntries(ctx, m, true);
-		const { store, projectDir, sessionId } = ensureRecordStore(ctx);
-		store.flushIfDirty();
-		sst.pagingEngine?.flushCheckpointIfDirty();
-		const entries = loadMergedLedgerEntries(ctx.cwd, projectDir);
-		const musts = entries.filter((e) => e.kind === "MUST");
-		const deadEnds = entries.filter(
-			(e) => e.kind === "DEAD_END" && verifyLedgerEntry(e, ctx.cwd).status === "VERIFIED-CURRENT",
-		);
-		const active = m.getActiveEntries(ctx.model);
-		let latestSummaryIdx = -1;
-		for (let i = active.length - 1; i >= 0; i--) {
-			if (isCondensedSummaryEntry(active[i]!)) {
-				latestSummaryIdx = i;
-				break;
-			}
-		}
-		const latestSummary = latestSummaryIdx >= 0 ? active[latestSummaryIdx] : undefined;
-		const state =
-			latestSummary != null
-				? sanitizeHandoffState(entryTextPreview(latestSummary).text, 10, 160)
-				: `Active entries: ${active.length}; turns: ${m.meta.turn}; folds: ${m.meta.transcriptEdits}`;
-		const tailSlice = latestSummaryIdx >= 0 ? active.slice(latestSummaryIdx + 1) : active;
-		const recentActivity: string[] = [];
-		for (const entry of tailSlice) {
-			const role = entry.record.role;
-			if (role !== "user" && role !== "assistant") continue;
-			if (isCondensedSummaryEntry(entry)) continue;
-			const rawText = entryTextPreview(entry).text;
-			const cleanedLines = rawText
-				.split("\n")
-				.map((l) => l.trim())
-				.filter((l) => l.length > 0 && !l.startsWith("[m] t") && !l.startsWith("[sawtooth"));
-			if (cleanedLines.length === 0) continue;
-			const firstLine = cleanedLines[0]!;
-			if (role === "user" && /^\/(?:handoff|memory\s+handoff)\b/i.test(firstLine)) continue;
-			const snippet = truncateHandoffLine(cleanedLines.slice(0, 2).join(" "), 140);
-			if (snippet) recentActivity.push(`[${role} #${entry.id}] ${snippet}`);
-		}
-		const repo = collectRepoSnapshot(ctx.cwd);
-		const packetInput = {
-			sessionId,
-			createdAt: new Date().toISOString().slice(0, 19) + "Z",
-			repo,
-			musts,
-			state,
-			stateIsPriorFold: latestSummary != null && recentActivity.length > 0,
-			recentActivity: recentActivity.slice(-6),
-			deadEnds,
-			nextStep,
-		};
-		if (sst.memStore) {
-			const saved = saveHandoffMemory(sst.memStore.slug.slug, sst.memStore.slug.name, packetInput, ctx.cwd);
-			refreshMemStoreIfChanged(true);
-			sst.memorySyncStateCache = "dirty";
-			triggerBackgroundMemorySync("push");
-			emitMemoryUi(ctx, {
-				kind: "handoff",
-				label: saved.outcome === "saved" ? "↑ handoff" : "= dup",
-				summary: "saved session baton",
-				details: { ...(saved.path ? { path: saved.path } : {}), ...(saved.archived.length > 0 ? { archived: saved.archived.join(", ") } : {}) },
-			});
-			return saved.path ?? `memory:${sst.memStore.slug.slug}/${saved.id}`;
-		}
-		return writeHandoffPacket(projectDir, packetInput);
-	}
 	pi.registerCommand("handoff", {
 		description: "Compile <=40-line repo-verified handoff baton into memory store (also written automatically on shutdown)",
 		handler: async (args, ctx) => {
 			const m = ensureManager(ctx);
-			const handoffPath = compileHandoffBaton(ctx, m, args.trim() || undefined);
+			const handoffPath = compileHandoffBaton(sst, ctx, m, args.trim() || undefined);
 			sst.resetAdvised = false;
 			if (ctx.hasUI) ctx.ui.notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`, "info");
 		},
@@ -3223,10 +2370,10 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("ledger", {
 		description: "Inspect or search repo-verified project facts (status|search <query>)",
 		handler: async (args, ctx) => {
-			const { projectDir } = ensureRecordStore(ctx);
+			const { projectDir } = ensureRecordStore(sst, ctx);
 			const sourceLabel = sst.memStore ? `memory:${sst.memStore.slug.slug}` : resolveLedgerPath(ctx.cwd, projectDir);
 			const trimmed = args.trim();
-			const merged = loadMergedLedgerEntries(ctx.cwd, projectDir);
+			const merged = loadMergedLedgerEntries(sst, ctx.cwd, projectDir);
 			if (trimmed.toLowerCase().startsWith("search ")) {
 				const q = trimmed.slice(7).trim();
 				const hits = searchLedgerEntries(merged, ctx.cwd, q, 5);
@@ -3237,7 +2384,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				if (ctx.hasUI) ctx.ui.notify(msg, "info");
 				return;
 			}
-			refreshLedgerFooterCache(ctx.cwd, projectDir);
+			refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 			if (merged.length === 0) {
 				if (ctx.hasUI) ctx.ui.notify(`Project ledger (${sourceLabel}): 0 entries.`, "info");
 				return;
@@ -3271,11 +2418,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			if (/^init(?:\s|$)/i.test(trimmed)) {
 				const remoteUrl = trimmed.slice(4).trim() || undefined;
 				const res = initMemoryGitSync(remoteUrl);
-				refreshMemStoreIfChanged(true);
+				refreshMemStoreIfChanged(sst, true);
 				sst.memorySyncStateCache = res.ok ? "ok" : "error";
 				sst.memorySyncCountCache = 0;
-				pollMemorySyncStampUi(ctx, memoryStoreHome(), false);
-				emitMemoryUi(ctx, {
+				pollMemorySyncStampUi(sst, ctx, memoryStoreHome(), false);
+				emitMemoryUi(sst, ctx, {
 					kind: res.ok ? "sync" : "sync_error",
 					label: res.ok ? "↻ init" : "✗ sync",
 					summary: res.message,
@@ -3286,11 +2433,11 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			}
 			if (/^sync(?:\s|$)/i.test(trimmed)) {
 				const res = syncMemoryNow();
-				refreshMemStoreIfChanged(true);
+				refreshMemStoreIfChanged(sst, true);
 				sst.memorySyncStateCache = res.ok ? "ok" : "error";
 				sst.memorySyncCountCache = 0;
-				pollMemorySyncStampUi(ctx, memoryStoreHome(), false);
-				emitMemoryUi(ctx, {
+				pollMemorySyncStampUi(sst, ctx, memoryStoreHome(), false);
+				emitMemoryUi(sst, ctx, {
 					kind: res.ok ? "sync" : "sync_error",
 					label: res.ok ? "↻ sync" : "✗ sync",
 					summary: res.message,
@@ -3301,7 +2448,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			}
 			if (/^handoff(?:\s|$)/i.test(trimmed)) {
 				const m = ensureManager(ctx);
-				const handoffPath = compileHandoffBaton(ctx, m, trimmed.slice(7).trim() || undefined);
+				const handoffPath = compileHandoffBaton(sst, ctx, m, trimmed.slice(7).trim() || undefined);
 				sst.resetAdvised = false;
 				notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`);
 				return;
@@ -3353,14 +2500,14 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					notify(`Failed to save memory: ${res.error ?? "unknown error"}`, "warning");
 					return;
 				}
-				refreshMemStoreIfChanged(true);
-				const { projectDir } = ensureRecordStore(ctx);
-				refreshLedgerFooterCache(ctx.cwd, projectDir);
+				refreshMemStoreIfChanged(sst, true);
+				const { projectDir } = ensureRecordStore(sst, ctx);
+				refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 				if (res.outcome === "saved") {
 					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
 				}
-				emitMemoryUi(ctx, {
+				emitMemoryUi(sst, ctx, {
 					kind: res.outcome === "saved" ? "save" : "dup",
 					label: res.outcome === "saved" ? "↑ saved" : "= dup",
 					summary: `${isGlobal ? "GLOBAL" : "NOTE"} · "${singleLine(text, 72)}"`,
@@ -3395,9 +2542,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				const res = archiveMemoryById(needle, sst.memStore.slug.slug);
-				refreshMemStoreIfChanged(true);
-				const { projectDir } = ensureRecordStore(ctx);
-				refreshLedgerFooterCache(ctx.cwd, projectDir);
+				refreshMemStoreIfChanged(sst, true);
+				const { projectDir } = ensureRecordStore(sst, ctx);
+				refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 				if (res.ok) {
 					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
@@ -3412,9 +2559,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				const res = restoreMemoryById(needle, sst.memStore.slug.slug);
-				refreshMemStoreIfChanged(true);
-				const { projectDir } = ensureRecordStore(ctx);
-				refreshLedgerFooterCache(ctx.cwd, projectDir);
+				refreshMemStoreIfChanged(sst, true);
+				const { projectDir } = ensureRecordStore(sst, ctx);
+				refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 				if (res.ok) {
 					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
@@ -3432,9 +2579,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					const cid = sub.slice(7).trim();
 					const pr = promoteMemoryCandidate(sst.memStore.slug.slug, cid, ctx.cwd);
 					if (pr.ok) {
-						refreshMemStoreIfChanged(true);
-						const { projectDir } = ensureRecordStore(ctx);
-						refreshLedgerFooterCache(ctx.cwd, projectDir);
+						refreshMemStoreIfChanged(sst, true);
+						const { projectDir } = ensureRecordStore(sst, ctx);
+						refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 						sst.memorySyncStateCache = "dirty";
 						triggerBackgroundMemorySync("push");
 					}
@@ -3490,9 +2637,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				const results = targets.map((m) => refreshMemoryProvenance(m, ctx.cwd, { force, overrideFiles }));
-				refreshMemStoreIfChanged(true);
-				const { projectDir } = ensureRecordStore(ctx);
-				refreshLedgerFooterCache(ctx.cwd, projectDir);
+				refreshMemStoreIfChanged(sst, true);
+				const { projectDir } = ensureRecordStore(sst, ctx);
+				refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 				if (results.some((r) => r.ok && r.action !== "unchanged" && r.action !== "skipped")) {
 					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
@@ -3510,9 +2657,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				const unverifiedDays = unvMatch ? Number.parseInt(unvMatch[1]!, 10) : undefined;
 				const rep = auditAndPruneMemories(sst.memStore.slug.slug, ctx.cwd, { apply, unverifiedDays });
 				if (apply && rep.archivedIds.length > 0) {
-					refreshMemStoreIfChanged(true);
-					const { projectDir } = ensureRecordStore(ctx);
-					refreshLedgerFooterCache(ctx.cwd, projectDir);
+					refreshMemStoreIfChanged(sst, true);
+					const { projectDir } = ensureRecordStore(sst, ctx);
+					refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
 				}
@@ -3533,9 +2680,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					agentDir: getAgentDir(),
 					cwd: targetSid === ctx.sessionManager.getSessionId() ? ctx.cwd : undefined,
 				});
-				refreshMemStoreIfChanged(true);
-				const { projectDir } = ensureRecordStore(ctx);
-				refreshLedgerFooterCache(ctx.cwd, projectDir);
+				refreshMemStoreIfChanged(sst, true);
+				const { projectDir } = ensureRecordStore(sst, ctx);
+				refreshLedgerFooterCache(sst, ctx.cwd, projectDir);
 				if (res.ok && (res.handoffSaved > 0 || res.factsSaved > 0 || res.milestonesSaved > 0)) {
 					triggerBackgroundMemorySync("push");
 				}
@@ -3543,7 +2690,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			if (/^list(?:\s|$)/i.test(trimmed)) {
-				refreshMemStoreIfChanged();
+				refreshMemStoreIfChanged(sst);
 				const showArchive = /--archive\b/i.test(trimmed);
 				const onlyStale = /--stale\b/i.test(trimmed);
 				const onlyGlobal = /--global\b/i.test(trimmed);
@@ -3568,7 +2715,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				notify(lines.join("\n"));
 				return;
 			}
-			refreshMemStoreIfChanged();
+			refreshMemStoreIfChanged(sst);
 			const st = getMemorySyncStatus();
 			const slugLabel = sst.memStore ? `${sst.memStore.slug.slug} (${sst.memStore.slug.how})` : "disabled";
 			let verified = 0;
@@ -3660,7 +2807,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					const frameEarliestId = staged.edits.length > 0 ? Math.min(...staged.edits.map((e) => e.appliedRange[0]!)) : startId;
 					sst.stagedPreservedPrefixCount = entries.filter((e) => e.id < frameEarliestId).length;
 					sst.stagedThisTurn = true;
-					recordSuccessfulCuration(m.meta.turn);
+					recordSuccessfulCuration(sst, m.meta.turn);
 					notify(
 						`frame "${label}" folded #${startId}..#${endId} (${staged.entriesBefore}->${staged.entriesAfter} entries); applies next turn`,
 						);
@@ -3724,7 +2871,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					const res = m.detectAndApplyEdits(ctx.model);
 					if (res.applied) {
 						pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheckApplied(res.applied));
-						recordSuccessfulCuration(m.meta.turn);
+						recordSuccessfulCuration(sst, m.meta.turn);
 						m.saveState();
 						ctx.ui.notify(`Applied edit (${res.applied.itemsBefore} → ${res.applied.itemsAfter} items).`, "info");
 					} else if (res.errorNote) {
@@ -3752,13 +2899,13 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					if (isNativeBridge(m)) {
 						m.discardStaged();
 						m.syncFromSession(ctx.sessionManager, ctx.model);
-						resetGateState();
+						resetGateState(sst);
 						ctx.ui.notify(`Resynced native v2 projection (${m.getActiveEntries(ctx.model).length} active entries).`, "info");
 						return;
 					}
 					const branch = getBranchMessages(ctx);
 					m.resetFromMessages(branch);
-					resetGateState();
+					resetGateState(sst);
 					ctx.ui.notify(`Reset transcript.jsonl (${branch.length} messages).`, "info");
 					return;
 				}

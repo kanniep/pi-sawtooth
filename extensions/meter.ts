@@ -3,6 +3,7 @@
  */
 
 import type { Usage } from "@earendil-works/pi-ai";
+import { SOFT_BUDGET_RATIO, HARD_GATE_RATIO, TARGET_POST_PRUNE_RATIO, OVER_BUDGET_GRACE_TURNS, SOFT_PCT_LABEL } from "./economics.ts";
 
 export type AutoCompactionMode = "off" | "overflow" | "on";
 
@@ -186,4 +187,87 @@ export function buildMeterBar(ratio: number | null, width = 14): string {
 	const rem = full < w ? eighths % 8 : 0;
 	const partial = rem > 0 ? SUB_BLOCKS[rem]! : "";
 	return "█".repeat(full) + partial + "░".repeat(Math.max(0, w - full - (partial ? 1 : 0)));
+}
+
+export interface FormatMeterOptions {
+	idSpan?: [number, number] | null;
+	landmarks?: string;
+	suggestedCallArg?: string;
+	suggestedSpan?: [number, number] | null;
+	turnsOverSoftBudget?: number;
+	nudge?: boolean;
+	escalationNote?: string;
+	/** Optional stale durable-memory count; decorates an already-emitted over-budget suggestion (0 new injection events). */
+	staleMemoryCount?: number;
+	/** Optional EOQ/ski-rental effective soft budget in tokens (defaults to SOFT_BUDGET_RATIO * contextWindow). */
+	effectiveBudgetTokens?: number;
+	/** Optional EOQ hard ceiling in tokens (defaults to HARD_GATE_RATIO * contextWindow). */
+	effectiveHardGateTokens?: number;
+	/** Optional EOQ target post-prune context in tokens (defaults to TARGET_POST_PRUNE_RATIO * contextWindow). */
+	effectiveTargetTokens?: number;
+	/** Force over-soft state when online ski-rental trigger fires below static threshold. */
+	forceOverSoft?: boolean;
+}
+export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOptions | string): string {
+	const resolved: FormatMeterOptions =
+		typeof opts === "string" ? { nudge: true } : (opts ?? {});
+	let line = formatStatusLine(meta);
+	if (resolved.idSpan) {
+		line = line.replace(/^(\[m\] t\d+)/, `$1 #${resolved.idSpan[0]}..${resolved.idSpan[1]}`);
+	}
+	const ratio = getContextFillRatio(meta);
+	const pct = formatFillPercent(ratio);
+	if (!pct || !meta.contextWindow || meta.contextWindow <= 0) return line;
+
+	const ctxTok = meta.contextEstimate ?? meta.lastContextTokens;
+	const budTok = resolved.effectiveBudgetTokens ?? Math.round(meta.contextWindow * SOFT_BUDGET_RATIO);
+	const hardTok = resolved.effectiveHardGateTokens ?? Math.round(meta.contextWindow * HARD_GATE_RATIO);
+	const targetTok = resolved.effectiveTargetTokens ?? Math.round(meta.contextWindow * TARGET_POST_PRUNE_RATIO);
+	const overSoft = Boolean(resolved.forceOverSoft) || (ctxTok >= budTok);
+	const overHardCeiling = ctxTok >= hardTok;
+	const turnsOver = resolved.turnsOverSoftBudget ?? (overSoft ? 1 : 0);
+	const gateActive = overHardCeiling || (overSoft && turnsOver >= OVER_BUDGET_GRACE_TURNS);
+	const remainingGrace = Math.max(0, OVER_BUDGET_GRACE_TURNS - turnsOver);
+
+	const budStr = formatCompactTokens(budTok);
+	const winStr = formatCompactTokens(meta.contextWindow);
+	const excessTok = Math.max(0, ctxTok - targetTok);
+	const gateNote = gateActive
+		? "; CURATE GATE"
+		: overSoft
+			? `; curate in ${remainingGrace}t`
+			: "";
+	const bang = gateActive ? "!!" : overSoft ? "!" : "";
+
+	line = line.replace(
+		/ctx ([~\d.kM]+)\/[\d.kM]+/,
+		`ctx $1/${budStr}-bud (${pct} of ${winStr}${gateNote})${bang}`,
+	);
+
+	if (!overSoft || !resolved.nudge) return line;
+	const callArg =
+		resolved.suggestedCallArg ??
+		(resolved.suggestedSpan
+			? `{replaces:[${resolved.suggestedSpan[0]}, ${resolved.suggestedSpan[1]}], summary:"..."}`
+			: '{replaces:[start, end], summary:"..."}');
+	const suffix = resolved.landmarks ? ` (${resolved.landmarks})` : "";
+	const shaveStr = formatCompactTokens(excessTok);
+	const esc = resolved.escalationNote ? "\n" + resolved.escalationNote : "";
+	const staleHint =
+		resolved.staleMemoryCount && resolved.staleMemoryCount > 0
+			? `; optional: ${resolved.staleMemoryCount} stale mem via memoryAction`
+			: "";
+	if (gateActive) {
+		return `${line}\n[m] CURATE GATE (target <${SOFT_PCT_LABEL}, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) to your next codemode work call (0 extra turns; do not spend a standalone fold turn)${staleHint}${esc}`;
+	}
+	const softFloorTok = Math.round(meta.contextWindow * SOFT_BUDGET_RATIO);
+	const overLabel =
+		ctxTok >= budTok
+			? ctxTok >= softFloorTok
+				? `OVER ${SOFT_PCT_LABEL}`
+				: `OVER ${((budTok / Math.max(1, meta.contextWindow)) * 100).toFixed(1)}%`
+			: ctxTok >= softFloorTok
+				? `OVER ${SOFT_PCT_LABEL} (ski-rental)`
+				: "SKI-RENTAL";
+	return `${line}\n[m] ${overLabel} (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) to your next codemode work call (0 extra turns; avoid standalone fold turns)${staleHint}${esc}`;
 }
