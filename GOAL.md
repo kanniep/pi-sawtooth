@@ -32,3 +32,21 @@ Instrument residual token accounting on the holdout replay → rank levers by bi
 - **D3 (2026-12-29): v6.18 targets REACHED.** Mechanism (extensions/v4-paging.ts): V26 gate-blind piggyback — gate candidates only if v6.17-eligible (callArg rawText≥1200 && savings≥120 && tool∉{bash,powershell}; thinking chars≥600 && savings≥minThinkingSavings), all else piggybacks; `gateTokensPerMessage` adds back `pbFoldedSavings` (keyed tcId/thinkingKey/txt:key) so Tier-1 flush timing & faults stay identical to v6.17. V27 fault-free assistant text folding (`foldedTextBlocks` outside `foldedMap`/`foldedCallArgsMap`, so `pageInAndPin` never faults on text refs). pb-max thresholds: callArg 40 chars, thinking 40 chars, text 100 chars, savings floor 2. `maxPaybackTurns` 50 (DeepSeek-optimal; 40≈same, 60 worse), `hardCeilingRatio` 0.80 (0.65/0.70 regress holdout).
   Verified REAL harness vs `c9990bf` (60 sessions ≥40KB ≥15t cap120t, dev=oldest30 / holdout=newest30): holdout abs Claude **−32.84%** / OpenAI **−34.09%** / Qwen **−32.43%** / Gemini **−22.39%** / DeepSeek **−27.56%** — all ≤ targets (−26.80/−27.26/−25.07/−14.68/−26.98). Holdout faults **7/7/7/6/3** == v6.17. Dev abs −36.66/−40.30/−39.40/−26.79/−32.66, faults reduced (14→8/19→9/18→9/9→9/11→8), worst dev regression 0.01pp (<0.5pp). Guardrails: `tsc --noEmit` clean; **264/264 tests** (`ℹ fail 0`; quiet-renderer 'Test Results: FAIL' lines are fixture prints, not failures); `bench:hotpath` 200t warm **0.670 ms** (≤1.48); `bench:lifecycle` **0** mid-turn ref/checkpoint writes; $0 API, 0 new tool schemas, 0 startup bloat, prefix-monotonic.
   Dead ends: gate relaxation/pool splitting (V14 Claude fault 8>7); ceiling lowering alone (V18 ceil60 DeepSeek holdout worse); maxPayback 60 worse than 40/50; text threshold <100 marginal (text pool ~4% of DeepSeek tokens; TR 63%/args 22%/thinking 10%); pb-only Tier-2 sweeps uneconomic on DeepSeek (c=.02 too cheap, w=1 busts too expensive — rent/break-even gates never fire for pb-only).
+- **D4 (2026-12-29): consolidate & stop — v6.18 released.** Targets REACHED, all guardrails green; further optimization declined. Remaining headroom is constraint-locked or marginal: the CoordEcon lower bound (~25–28% below actual) requires coordinated batch folding, incompatible with live turn-by-turn + 100% prefix-monotonic + $0 API; dev cost parity vs stock-optimal (−4.4%) is a deliberate tradeoff (fault-free, fully recoverable folds vs lossy summary compactions); residual dev faults == v6.17 (near the fault-free floor). Tag `v6.18`. Quiet-renderer WIP (`extensions/index.ts` + untracked compact-codemode/round-summary/experiment scaffolding) intentionally excluded from the release.
+
+## Final performance comparison (v6.18, $0-API replay/counterfactual)
+Selection: newest 60 qualifying sessions (≥40KB, ≥15 turns, cap 120); holdout = newest 30, dev = oldest 30. Live sessions dir drifts slightly run-to-run.
+
+**vs Stock Pi** — `scripts/measure-vs-stock.ts`, calibrated counterfactual (expands sawtooth stubs/EPR to original bytes, real per-turn pricing, replays observed cache misses), grouped by model-correct window (Gemini/Qwen 1M, DeepSeek 128k). Actual sawtooth cost: holdout $273.91 (30 sess / 11,272 turns / 198 folds), dev $269.94 (30 sess / 6,969 turns / 191 folds).
+| Stock baseline | Holdout savings | Dev savings | Stock compactions H/D |
+|---|---|---|---|
+| Default (90%) — as shipped | 57.7% | 59.2% | 87 / 25 |
+| Tuned (20%) | 16.2% | 12.7% | 595 / 184 |
+| Matched (15%) | 8.7% | 1.5% | 866 / 266 |
+| Optimal (10%) | 2.8% | −4.4% | 1444 / 467 |
+
+~58–59% cheaper than stock-as-shipped; cost-parity vs an aggressively tuned stock compaction, but sawtooth uses fault-free fully-recoverable folds + prefix-monotonic cache where stock needs 467–1444 lossy summary compactions. CoordEcon theoretical floor ~25–28% below actual (constraint-locked).
+
+**vs v6.17 (`e1ea6d7`, latest release)** — `/dev/shm/sawdbg/compare-all.ts`, relative billed-eq: holdout Claude −12.69 / OpenAI −13.56 / Qwen −13.56 / Gemini −11.22 / DeepSeek −8.17%; dev −13.21 / −14.64 / −14.64 / −11.37 / −8.56%. Faults identical (holdout 7/7/7/6/3, dev 8/9/9/9/8). 8–15% cheaper, zero fault regression.
+
+**vs v5.0 (`c9990bf`)** — see D3 (binding real harness, absolute; all holdout targets pass, faults cut ~10–20×).
