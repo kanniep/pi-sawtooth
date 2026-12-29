@@ -8,6 +8,89 @@
 
 > See [VERSIONS.md](./VERSIONS.md) and [GitHub Releases](https://github.com/kanniep/pi-sawtooth/releases) for release history.
 
+## Install
+
+### Requirements
+
+- [Pi](https://github.com/earendil-works/pi-mono) or Pi-Bolt installed and working (`pi --version`).
+- `git` available on your `PATH` (the package is installed from GitHub).
+- Node.js `>=22.19.0` only for the standalone `sawtooth-memory` CLI and running tests from a checkout. Pi loads the extension with its own runtime.
+
+### Install the package (recommended)
+
+1. Run:
+
+   ```bash
+   pi install git:github.com/kanniep/pi-sawtooth
+   ```
+
+   This installs the package and adds it to the `packages` array in `~/.pi/agent/settings.json`. Add `--local` to install it into the current project's `.pi/settings.json` instead (loaded after project trust is granted).
+
+2. Confirm Pi sees the package:
+
+   ```bash
+   pi list
+   ```
+
+3. Start Pi (or run `/reload` in a running session), then verify the extension loaded:
+
+   ```text
+   /memory status
+   ```
+
+   You can also run `/transcript` to inspect the active session, or `/footer` to toggle the sawtooth footer.
+
+### Manual configuration
+
+If you prefer to edit settings yourself, add the package under `packages` in `~/.pi/agent/settings.json`:
+
+```json
+{
+  "packages": [
+    "git:github.com/kanniep/pi-sawtooth"
+  ]
+}
+```
+
+Keep any existing entries, and do not put it under `extensions` — that field is for local extension paths, not package sources. Then start Pi or run `/reload`.
+
+### Update
+
+```bash
+pi update --extensions
+```
+
+Then run `/reload` inside Pi, or restart Pi. If you use Pi-Bolt with compiled-in extensions, recompile and restart instead:
+
+```bash
+pi update --extensions
+pi-bolt compile
+```
+
+Restart Pi-Bolt after the compile finishes. A `/reload` alone cannot load edited code for a compiled-in extension.
+
+### Uninstall
+
+```bash
+pi remove git:github.com/kanniep/pi-sawtooth
+```
+
+Then run `/reload` or restart Pi. If it was compiled into Pi-Bolt, run `pi-bolt compile` again and restart.
+
+### Install from a local checkout (development)
+
+```bash
+git clone https://github.com/kanniep/pi-sawtooth.git
+cd pi-sawtooth
+npm install
+npm run check
+pi install .
+```
+
+`npm run check` runs the TypeScript check and test suite. With a local install, extension changes can be picked up with `/reload`; compiled-in Pi-Bolt builds still require `pi-bolt compile` and a restart.
+
+---
+
 ## Compared to Stock Pi
 
 ### 60-Session Real-World Benchmark (17,972 turns)
@@ -97,25 +180,6 @@ Standard compaction on long sessions falls into one of three traps: **no compact
 - **Zero-bloat runtime fast path** — content-verified `WeakMap` caches, deferred disk writes (**0** mid-turn I/O), and `O(1)/O(Δ)` session sync keep per-turn overhead near ~1 ms.
 - **Scoped exploration & handoffs** — `/frame open|return` and automatic topic-shift consolidation fold finished exploration spans cleanly; `/handoff` compiles a repo-verified baton for the next session with zero new tool schemas.
 - **Native cross-session memory (`~/.pi/agent/memory`)** — zero-dependency markdown+YAML store with **0** startup prompt bloat and **0** external binaries: 4 durable categories (`user`, `feedback`, `project`, `reference`), 12-rule secret scanner, SHA-256/`#symbol` staleness verification & `git mv` tracking, BM25F + MMR/AMIE retrieval, struggle-gate recall, GovMem candidate review, and background multi-machine git sync with rewrite-safe and bounded push-race retry. v6.21 adds worktree-canonical repo identity + read-only layered base store, suggestion-only stale-memory maintenance (`memoryAction` verify/archive), session-audit fixes (first-parent HEAD root, exact-name slug matching, nested edit/write counting, bounded ledger caps), and sanitized footer/Quiet TUI rendering.
-
----
-
-## Install
-
-Add `pi-sawtooth` to `~/.pi/agent/settings.json`:
-
-```json
-{
-  "extensions": ["git:github.com/kanniep/pi-sawtooth"]
-}
-```
-
-Update or reload inside Pi:
-
-```bash
-pi update --extensions
-/reload
-```
 
 ---
 
