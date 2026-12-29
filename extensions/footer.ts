@@ -13,6 +13,7 @@
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { safeRenderLines, sanitizeTerminalInlineText } from "./tui-safe.ts";
 import type { SawtoothMeta } from "./meter.ts";
 
 export type FooterPaintKind = "dim" | "ok" | "warn" | "bad";
@@ -104,9 +105,9 @@ function formatBudgetPercent(fill: number): string {
 	return pct < 10 ? pct.toFixed(1) + "%" : Math.round(pct) + "%";
 }
 
-/** Sanitize extension status text for a single-line display (stock semantics). */
+/** Sanitize extension status text for a single-line display (stock semantics + ANSI/OSC/bidi strip). */
 function sanitizeStatusText(text: string): string {
-	return text.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim();
+	return sanitizeTerminalInlineText(text).replace(/ +/g, " ").trim();
 }
 
 /** Right-align right against left within width; truncate left first, then right (stock rules). */
@@ -138,6 +139,10 @@ function joinLeftRight(left: string, right: string, width: number, ellipsis: str
 }
 
 export function renderSawtoothFooter(input: SawtoothFooterInput): string[] {
+	return safeRenderLines(() => renderSawtoothFooterInner(input), `🪚 ${input.modelId ?? "pi"}`, input.width);
+}
+
+function renderSawtoothFooterInner(input: SawtoothFooterInput): string[] {
 	const paint: FooterPaint = input.paint ?? ((_kind, text) => text);
 	const { meta, width } = input;
 	const ellipsis = paint("dim", "...");

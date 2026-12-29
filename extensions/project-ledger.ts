@@ -317,9 +317,22 @@ export function validateAndNormalizeLedgerEntries(cwd: string, inputs: LedgerEnt
 		if (lineCount > 10) {
 			throw new Error(`Ledger ${entry.kind} entry exceeds the 10-line cap (${lineCount} lines). Trim it before writing.`);
 		}
-		const charCap = files.length > 4 ? 1000 : 600;
-		if (block.length > charCap) {
-			throw new Error(`Ledger ${entry.kind} entry exceeds the ${charCap}-char cap (${block.length} chars). Trim it before writing.`);
+		// Apply the 600-char firewall to authored payload fields only — auto-generated
+		// header, files, and SHA prov lines should not steal budget unpredictably.
+		const payloadParts =
+			entry.kind === "MUST"
+				? [entry.quote]
+				: entry.kind === "DECISION"
+					? [entry.choice, entry.why]
+					: [entry.tried, entry.failedBecause, entry.revisitOnlyIf];
+		const payloadLen = payloadParts.filter((s): s is string => Boolean(s)).join("\n").length;
+		const charCap = 600;
+		if (payloadLen > charCap) {
+			throw new Error(`Ledger ${entry.kind} entry exceeds the ${charCap}-char cap (${payloadLen} payload chars). Trim it before writing.`);
+		}
+		const maxBlockCap = 1600;
+		if (block.length > maxBlockCap) {
+			throw new Error(`Ledger ${entry.kind} entry exceeds the ${maxBlockCap}-char total block cap (${block.length} chars). Trim file anchors before writing.`);
 		}
 		normalized.push(entry);
 	}

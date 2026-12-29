@@ -381,7 +381,21 @@ export function syncMemoryNow(home = memoryStoreHome()): MemorySyncResult {
 			}
 		}
 		const targetRef = remoteBranch ?? branch;
-		const pushRes = runGit(home, ["push", "--quiet", "-u", "origin", "HEAD:" + targetRef], 20_000);
+		let pushRes = runGit(home, ["push", "--quiet", "-u", "origin", "HEAD:" + targetRef], 20_000);
+		if (!pushRes.ok && remoteBranch && /non-fast-forward|fetch first/i.test(pushRes.stderr)) {
+			// v6.22: another machine pushed between our fetch and push. One bounded
+			// fetch+rebase+push retry so a benign multi-machine race self-heals now
+			// instead of surfacing a ✗ sync footer until the next trigger.
+			if (runGit(home, ["fetch", "--quiet", "origin"], 20_000).ok) {
+				const rb = runGit(home, ["rebase", "-X", "ours", "origin/" + remoteBranch]);
+				if (rb.ok) {
+					pulled = true;
+					pushRes = runGit(home, ["push", "--quiet", "-u", "origin", "HEAD:" + targetRef], 20_000);
+				} else {
+					runGit(home, ["rebase", "--abort"]);
+				}
+			}
+		}
 		if (!pushRes.ok) {
 			writeSyncStamp(home, { ok: false, mode: "manual", committed, pulled, error: pushRes.stderr });
 			return { ok: false, home, committed, pulled, pushed: false, remote, message: "push failed: " + pushRes.stderr.slice(0, 160) };
@@ -414,9 +428,23 @@ export function triggerBackgroundMemorySync(mode: "pull" | "push", home = memory
 		} catch { /* vanished */ }
 	}
 	const host = (hostname() || "local").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 32) || "local";
+	// v6.22: one bounded fetch+rebase+push retry on non-fast-forward (multi-machine
+	// race between fetch and push); other push errors (auth, network) fail as before.
 	const pushStep =
 		mode === "push"
-			? 'if git push --quiet -u origin "HEAD:$BR" >/dev/null 2>.sync.err; then PUSHED=true; else OK=false; fi'
+			? [
+					'if git push --quiet -u origin "HEAD:$BR" >/dev/null 2>.sync.err; then',
+					"  PUSHED=true",
+					"elif grep -Eq 'non-fast-forward|fetch first' .sync.err 2>/dev/null \\",
+					"  && git fetch --quiet origin 2>>.sync.err \\",
+					'  && git -c commit.gpgsign=false rebase -X ours "origin/$BR" >/dev/null 2>>.sync.err \\',
+					'  && git push --quiet -u origin "HEAD:$BR" >/dev/null 2>.sync.err; then',
+					"  PUSHED=true; PULLED=true",
+					"else",
+					"  git rebase --abort >/dev/null 2>&1 || true",
+					"  OK=false",
+					"fi",
+				].join("\n")
 			: "";
 	const script = [
 		'mkdir ".sync.lock" 2>/dev/null || exit 0',

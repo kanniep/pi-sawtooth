@@ -1,6 +1,6 @@
 {
   "name": "pi-sawtooth",
-  "version": "0.6.17",
+  "version": "0.6.21",
   "description": "Cache-optimal working & persistent long-term memory for Pi: append-only editable transcript, sawtooth compaction planner, lossless recall, native zero-dependency provenance-verified memory store & CLI.",
   "type": "module",
   "license": "MIT",
@@ -57,7 +57,8 @@
     "bench:hotpath": "node scripts/bench-hotpath.ts",
     "bench:lifecycle": "node scripts/bench-lifecycle.ts",
     "bench:memory": "node scripts/bench-memory.ts",
-    "bench:holdout": "node scripts/replay-v51-holdout.ts"
+    "bench:holdout": "node scripts/replay-v51-holdout.ts",
+    "check:pin": "node scripts/check-install-pin.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",

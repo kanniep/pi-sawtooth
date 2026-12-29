@@ -14,6 +14,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { safeTuiComponent } from "../tui-safe.ts";
 
 interface RoundData {
 	turns: number;
@@ -119,7 +120,10 @@ export default function (pi: ExtensionAPI) {
 		const right = ts !== undefined ? `${theme.fg("muted", fmtTimestamp(ts))} ` : "";
 
 		// Shaded block so it reads as a status strip, not agent prose.
-		return new SummaryStrip(` ${parts.join(sep)}`, right, (text) => theme.bg("customMessageBg", text));
+		return safeTuiComponent(
+			() => new SummaryStrip(` ${parts.join(sep)}`, right, (text) => theme.bg("customMessageBg", text)),
+			`⟲ ${d.turns} turns · ${fmtCost(d.cost)}`,
+		);
 	});
 
 	pi.on("agent_start", async (_event: any, _ctx: any) => {

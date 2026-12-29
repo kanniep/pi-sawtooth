@@ -206,13 +206,13 @@ describe("native memory engine (sim & extension end-to-end)", () => {
 			assert.equal(qRes.details.ledgerHitCount, 1);
 			assert.equal(qRes.details.memHitCount, 0);
 
-			// 3) Fault-isolated fold harvest: 1 valid DECISION + 1 oversized (>600 chars) DECISION -> valid one still commits!
-			const longFiles = ["d1/" + "f".repeat(60) + ".ts", "d2/" + "g".repeat(60) + ".ts", "d3/" + "h".repeat(60) + ".ts", "d4/" + "k".repeat(60) + ".ts"].join(", ");
+			// 3) Fault-isolated fold harvest: 1 valid DECISION + 1 oversized (>1600 total block chars) DECISION -> valid one still commits!
+			const longFiles = ["d1/" + "f".repeat(160) + ".ts", "d2/" + "g".repeat(160) + ".ts", "d3/" + "h".repeat(160) + ".ts", "d4/" + "k".repeat(160) + ".ts"].join(", ");
 			const foldSummary = [
 				"1) FILES: a.ts",
 				"2) DECISIONS",
 				"- LEDGER DECISION: use O_EXCL atomic writes | why: zero lock contention | files: a.ts",
-				`- LEDGER DECISION: ${"oversized ".repeat(25)} | why: ${"too long ".repeat(25)} | files: ${longFiles}`,
+				`- LEDGER DECISION: ${"oversized ".repeat(35)} | why: ${"too long ".repeat(35)} | files: ${longFiles}`,
 				"3) VERIFIED: ok",
 				"4) NEXT: continue",
 			].join("\n");

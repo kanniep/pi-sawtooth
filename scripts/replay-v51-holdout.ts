@@ -43,6 +43,8 @@ const maxSessions = Math.max(0, Number.parseInt(argVal("--max-sessions", isFull 
 const holdoutCount = Math.max(1, Number.parseInt(argVal("--holdout", isFull ? "100" : "30"), 10) || (isFull ? 100 : 30));
 const maxTurns = Math.max(15, Number.parseInt(argVal("--max-turns", isFull ? "250" : "120"), 10) || (isFull ? 250 : 120));
 const minBytes = Math.max(0, Number.parseInt(argVal("--min-bytes", "40000"), 10) || 40_000);
+const splitMode = argVal("--split", "all").toLowerCase();
+const billingMode = argVal("--mode", "std").toLowerCase();
 const asJson = process.argv.includes("--json");
 
 if (!existsSync(sessionsDir)) {
@@ -52,8 +54,16 @@ if (!existsSync(sessionsDir)) {
 
 const ramTmp = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
 const baseTmpDir = mkdtempSync(join(ramTmp, "sawtooth-base-"));
-const baseFile = join(baseTmpDir, "base-v4-paging.ts");
-writeFileSync(baseFile, execFileSync("git", ["show", `${baseRef}:extensions/v4-paging.ts`], { encoding: "utf8" }));
+let baseFile = join(baseTmpDir, "extensions", "v4-paging.ts");
+try {
+	execFileSync("sh", ["-c", `git archive "${baseRef}" extensions | tar -x -C "${baseTmpDir}"`], { stdio: "ignore" });
+	if (!existsSync(baseFile)) throw new Error("missing archived v4-paging.ts");
+} catch {
+	baseFile = join(baseTmpDir, "base-v4-paging.ts");
+	writeFileSync(baseFile, execFileSync("git", ["show", `${baseRef}:extensions/v4-paging.ts`], { encoding: "utf8" }));
+}
+const baseSourceText = readFileSync(baseFile, "utf8");
+const baseSupportsNestedCalls = /parentToolCallId/.test(baseSourceText);
 const { VirtualPagingEngine: BaseEngine } = (await import(pathToFileURL(baseFile).href)) as {
 	VirtualPagingEngine: typeof HeadEngine;
 };
@@ -176,6 +186,8 @@ const dev = selected.slice(0, Math.max(0, selected.length - holdout.length));
 
 const tokCache = new WeakMap<object, number>();
 const fpCache = new WeakMap<object, string>();
+const prodTokCache = new WeakMap<object, number>();
+const prodFpCache = new WeakMap<object, string>();
 const estTok = (m: any): number => {
 	let v = tokCache.get(m);
 	if (v === undefined) {
@@ -193,19 +205,45 @@ const fastFp = (m: any): string => {
 	}
 	return v;
 };
+const stripGoogleThinking = (m: any): any => {
+	if (m?.role !== "assistant" || !Array.isArray(m.content)) return m;
+	const hasThinking = m.content.some((b: any) => b && typeof b === "object" && b.type === "thinking");
+	if (!hasThinking) return m;
+	const filtered = m.content.filter((b: any) => !b || typeof b !== "object" || b.type !== "thinking");
+	return { ...m, content: filtered.length > 0 ? filtered : m.content };
+};
+const estProdTok = (m: any): number => {
+	let v = prodTokCache.get(m);
+	if (v === undefined) {
+		v = estTok(stripGoogleThinking(m));
+		prodTokCache.set(m, v);
+	}
+	return v;
+};
+const fastProdFp = (m: any): string => {
+	let v = prodFpCache.get(m);
+	if (v === undefined) {
+		v = getMessageFingerprint(stripGoogleThinking(m));
+		prodFpCache.set(m, v);
+	}
+	return v;
+};
 
 function replayOne(EngineCtor: typeof HeadEngine, sess: ParsedSession, regime: Regime, isHead: boolean) {
 	const dir = mkdtempSync(join(ramTmp, "saw-rep-"));
 	try {
-		const engine = new EngineCtor(dir, isHead ? { cwd: sess.cwd } : {});
+		const useNested = isHead || baseSupportsNestedCalls;
+		const engine = new EngineCtor(dir, useNested ? { cwd: sess.cwd } : {});
 		let prevFps: string[] = [];
+		let prevProdFps: string[] = [];
 		let eq = 0;
+		let prodEq = 0;
 		let peak = 0;
 		let area = 0;
 		for (let t = 0; t < sess.turns.length; t++) {
 			const turn = sess.turns[t]!;
 			for (const tr of turn.toolResults) {
-				if (isHead && tr.nestedCalls.length) {
+				if (useNested && tr.nestedCalls.length) {
 					for (let ci = 0; ci < tr.nestedCalls.length; ci++) {
 						const c = tr.nestedCalls[ci]!;
 						engine.recordAndWrapToolResult({
@@ -215,7 +253,7 @@ function replayOne(EngineCtor: typeof HeadEngine, sess: ParsedSession, regime: R
 							input: c.input,
 							content: [{ type: "text", text: "" }],
 							isError: c.isError,
-							...(isHead ? { deferCheckpoint: true } : {}),
+							...(useNested ? { deferCheckpoint: true } : {}),
 						});
 					}
 				}
@@ -225,7 +263,7 @@ function replayOne(EngineCtor: typeof HeadEngine, sess: ParsedSession, regime: R
 					input: tr.input,
 					content: tr.content,
 					isError: tr.isError,
-					...(isHead ? { deferCheckpoint: true } : {}),
+					...(useNested ? { deferCheckpoint: true } : {}),
 				});
 			}
 			const proj = engine.projectMessages(turn.messages, {
@@ -233,6 +271,7 @@ function replayOne(EngineCtor: typeof HeadEngine, sess: ParsedSession, regime: R
 				cachePriceRatio: regime.c,
 				cacheWriteMultiplier: regime.w,
 				headSnapshotCache: regime.headSnap,
+				...(billingMode === "prod" && regime.headSnap ? { thinkingBilledInPrompt: false } : {}),
 				turn: t + 1,
 				deferRentCheckpoint: true,
 			});
@@ -252,9 +291,25 @@ function replayOne(EngineCtor: typeof HeadEngine, sess: ParsedSession, regime: R
 			area += total;
 			eq += cached * regime.c + Math.max(0, total - cached) * regime.w;
 			prevFps = curFps;
+
+			// Google production wire accounting: thinking blocks stripped before wire serialization on headSnap
+			if (regime.headSnap) {
+				const pFps = proj.messages.map(fastProdFp);
+				const pToks = proj.messages.map(estProdTok);
+				let pLcp = 0;
+				const pMin = Math.min(prevProdFps.length, pFps.length);
+				while (pLcp < pMin && prevProdFps[pLcp] === pFps[pLcp]) pLcp++;
+				let pCached = 0;
+				if (pLcp === prevProdFps.length) for (let i = 0; i < pLcp; i++) pCached += pToks[i]!;
+				const pTotal = pToks.reduce((a, b) => a + b, 0);
+				prodEq += pCached * regime.c + Math.max(0, pTotal - pCached) * regime.w;
+				prevProdFps = pFps;
+			} else {
+				prodEq = eq;
+			}
 		}
 		const st = engine.getStats();
-		return { eq, faults: st.faultCount, pinned: st.pinnedCount, peak, area };
+		return { eq: billingMode === "prod" ? prodEq : eq, stdEq: eq, prodEq, faults: st.faultCount, pinned: st.pinnedCount, peak, area };
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -275,12 +330,13 @@ function signTestP(w: number, l: number): number {
 
 function evalSplit(label: string, subset: ParsedSession[]) {
 	const rows = REGIMES.map((regime) => {
-		let bEq = 0, cEq = 0, bFaults = 0, cFaults = 0, bPin = 0, cPin = 0, bArea = 0, cArea = 0, bPeak = 0, cPeak = 0;
+		let bEq = 0, cEq = 0, bProdEq = 0, cProdEq = 0, bFaults = 0, cFaults = 0, bPin = 0, cPin = 0, bArea = 0, cArea = 0, bPeak = 0, cPeak = 0;
 		let wSig = 0, lSig = 0;
 		for (const s of subset) {
 			const b = replayOne(BaseEngine, s, regime, false);
 			const c = replayOne(HeadEngine, s, regime, true);
 			bEq += b.eq; cEq += c.eq;
+			bProdEq += b.prodEq; cProdEq += c.prodEq;
 			bFaults += b.faults; cFaults += c.faults;
 			bPin += b.pinned; cPin += c.pinned;
 			bArea += b.area; cArea += c.area;
@@ -291,6 +347,7 @@ function evalSplit(label: string, subset: ParsedSession[]) {
 		return {
 			regime: regime.name,
 			deltaPct: bEq > 0 ? Number((((cEq / bEq) - 1) * 100).toFixed(2)) : 0,
+			prodDeltaPct: bProdEq > 0 ? Number((((cProdEq / bProdEq) - 1) * 100).toFixed(2)) : 0,
 			areaDeltaPct: bArea > 0 ? Number((((cArea / bArea) - 1) * 100).toFixed(2)) : 0,
 			peakDeltaPct: bPeak > 0 ? Number((((cPeak / bPeak) - 1) * 100).toFixed(2)) : 0,
 			wins: wSig,
@@ -312,8 +369,9 @@ try {
 		sessionsDir,
 		totalQualifying: selected.length,
 		maxTurns,
-		dev: dev.length > 0 ? evalSplit("Dev (oldest)", dev) : null,
-		holdout: evalSplit(`Sealed Holdout (newest ${holdout.length})`, holdout),
+		mode: billingMode,
+		dev: splitMode !== "holdout" && dev.length > 0 ? evalSplit("Dev (oldest)", dev) : null,
+		holdout: splitMode !== "dev" ? evalSplit(`Sealed Holdout (newest ${holdout.length})`, holdout) : null,
 	};
 	if (asJson) {
 		console.log(JSON.stringify(report, null, 2));
@@ -322,10 +380,10 @@ try {
 		for (const split of [report.dev, report.holdout]) {
 			if (!split) continue;
 			console.log(`\n=== ${split.label} (n=${split.n}) ===`);
-			console.log("Regime | BilledEq Δ | Area Δ | Peak Δ | W/L (>0.1%) | p(2s) | Faults | Pins");
+			console.log(`Regime | BilledEq Δ (${billingMode}) | ProdEq Δ | Area Δ | Peak Δ | W/L (>0.1%) | p(2s) | Faults | Pins`);
 			for (const r of split.rows) {
 				console.log(
-					`${r.regime} | ${r.deltaPct >= 0 ? "+" : ""}${r.deltaPct}% | ${r.areaDeltaPct >= 0 ? "+" : ""}${r.areaDeltaPct}% | ${r.peakDeltaPct >= 0 ? "+" : ""}${r.peakDeltaPct}% | ${r.wins}W/${r.losses}L | ${r.pTwoSided} | ${r.baseFaults}->${r.headFaults} (${r.faultDeltaPct}%) | ${r.basePins}->${r.headPins}`,
+					`${r.regime} | ${r.deltaPct >= 0 ? "+" : ""}${r.deltaPct}% | ${r.prodDeltaPct >= 0 ? "+" : ""}${r.prodDeltaPct}% | ${r.areaDeltaPct >= 0 ? "+" : ""}${r.areaDeltaPct}% | ${r.peakDeltaPct >= 0 ? "+" : ""}${r.peakDeltaPct}% | ${r.wins}W/${r.losses}L | ${r.pTwoSided} | ${r.baseFaults}->${r.headFaults} (${r.faultDeltaPct}%) | ${r.basePins}->${r.headPins}`,
 				);
 			}
 		}

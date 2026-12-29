@@ -10,11 +10,11 @@
  * - LLM sawtooth folds (compact_context) remain available for assistant prose / decisions.
  */
 
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isMutatingShellCommand } from "./livelock.ts";
 import { redactSecrets } from "./secret-scan.ts";
+import { reduceBulkyCodemodeOutput, reduceBulkyShellOutput } from "./v3-mechanisms.ts";
 
 // ---- Message / Content Contracts (Pi-agnostic) ---- //
 
@@ -106,74 +106,54 @@ export const DEFAULT_PAGING_CONFIG: PagingConfig = {
 	enableHsaEmptyWrap: true,
 };
 
-export interface BatchGateInput {
-	coldTokensB: number;
-	suffixTokensS: number;
-	totalTokens: number;
-	contextWindow: number;
-	/** Effective cache read ratio c = cacheRead / bustRate (implicit-cache aware). */
-	cachePriceRatio: number;
-	/** Effective cache write ratio w = cacheWrite / input (>=1.0; 1.0 on implicit caches). */
-	cacheWriteMultiplier: number;
-	estimatedRemainingTurns: number;
-	minBatchTokens: number;
-	hardCeilingRatio: number;
-}
-
-export interface FreeSweepSpec {
-	/** Probability in (0, 1] that the provider cache is already cold from minCandidateIndex onward. */
-	coldProbability: number;
-	/** Lowest message index eligible for free sweep (0 when entire cache is cold; >= edit index on partial LCP fold). */
-	minCandidateIndex?: number;
-	/** Gate reason emitted when the free sweep fires. */
-	reason: "idle_ttl_free_sweep" | "post_compact_piggyback";
-	/** Optional tighter hot window (in turns) used exclusively for the free sweep pass. */
-	hotTurnsOverride?: number;
-}
-
-export interface BatchGateDecision {
-	shouldFlush: boolean;
-	reason: "no_candidates" | "below_min_batch" | "hard_ceiling" | "break_even" | "not_profitable" | "lazysweep_rent" | "rent_accruing" | "deferred_near_fold" | "idle_ttl_free_sweep" | "post_compact_piggyback";
-	coldTokensB: number;
-	suffixTokensS: number;
-	totalTokens: number;
-	contextWindow: number;
-	expectedSavings: number;
-	recomputePenalty: number;
-	/** Index into ordered candidates where LazySweep cuts (undefined unless lazysweep_rent/hard_ceiling/freeSweep). */
-	sweepStartCandidateIdx?: number;
-}
-
-export interface LazySweepCandidateInput {
-	toolCallId: string;
-	savingsTokens: number;
-	/** Accumulated cache-read rent p_i already paid by this unswept dead segment on prior calls. */
-	paidRentTokens: number;
-	/** Retained tokens A_t(c) after this candidate (full retained prompt on head-snapshot caches). */
-	retainedAfterTokens: number;
-	/** Message index in the projected transcript (used to enforce prefix-monotonic minCandidateIndex). */
-	messageIndex?: number;
-}
-
-export interface LazySweepGateInput {
-	candidates: readonly LazySweepCandidateInput[];
-	totalTokens: number;
-	contextWindow: number;
-	/** Effective cache read ratio r = cacheRead / input. */
-	cachePriceRatio: number;
-	/** Effective cache write multiplier w = cacheWrite / input (>= 1.0). */
-	cacheWriteMultiplier: number;
-	hardCeilingRatio: number;
-	maxPaybackTurns?: number;
-	/** Optional active Sawtooth soft budget for fold-coordinated deferral (avoids double cache-bust). */
-	softBudgetTokens?: number;
-	/** Optional EMA prompt growth per turn used to estimate turns until next Sawtooth fold. */
-	growthPerTurn?: number;
-	/** True on head-snapshot cache models where standalone LazySweep pays a full prompt rebuild. */
-	headSnapshotCache?: boolean;
-	/** Optional zero/reduced-penalty free sweep when provider cache is already cold (idle TTL or post-compact). */
-	freeSweep?: FreeSweepSpec;
-}
+export {
+	type BatchGateDecision,
+	type BatchGateInput,
+	type FreeSweepSpec,
+	type LazySweepCandidateInput,
+	type LazySweepGateInput,
+	computeAdaptiveMinBatchTokens,
+	computeHotStartIndex,
+	estimateIdleColdCacheProbability,
+	evaluateBatchPagingGate,
+	evaluateLazySweepGate,
+} from "./paging-gate.ts";
+import {
+	type BatchGateDecision,
+	type FreeSweepSpec,
+	computeAdaptiveMinBatchTokens,
+	computeHotStartIndex,
+	evaluateBatchPagingGate,
+	evaluateLazySweepGate,
+} from "./paging-gate.ts";
+export {
+	applyHsaEmptyWrapper,
+	extractArtifactInfo,
+	extractFoldableAssistantThinking,
+	extractFoldableCallArg,
+	extractShellMutationPaths,
+	formatPagedOutHandle,
+	isGenericFallbackArtifactKey,
+	isShellErrorOutput,
+	normalizeRepoPath,
+} from "./paging-provenance.ts";
+import {
+	type FoldableCallArgInfo,
+	applyFoldedCallArgToBlock,
+	applyHsaEmptyWrapper,
+	atomicWriteText,
+	extractArtifactInfo,
+	extractFoldableAssistantThinking,
+	extractFoldableCallArg,
+	extractShellMutationPaths,
+	formatCallRefId,
+	formatPagedOutHandle,
+	formatRefId,
+	isGenericFallbackArtifactKey,
+	isShellErrorOutput,
+	normalizeRepoPath,
+	textBlockKey,
+} from "./paging-provenance.ts";
 
 export interface PagingRuntimeInfo {
 	contextWindow: number;
@@ -271,6 +251,10 @@ export interface PagingCheckpoint {
 	pbSavings?: Record<string, number>;
 	/** Piggyback-folded assistant text blocks (key -> handle). */
 	foldedTextBlocks?: Record<string, string>;
+	/** Monotonic head-snapshot first-projection EPR previews (toolCallId -> receipt text). */
+	inlinePreviewMap?: Record<string, string>;
+	/** ToolResult IDs already projected at least once (preserves 100% prefix monotonicity). */
+	seenToolResultIds?: string[];
 	/** Last mutation sequence number per canonical workspace path. */
 	lastMutationSeq?: Record<string, number>;
 	/** Monotonic workspace mutation epoch (bumped on successful edit/write). */
@@ -408,699 +392,6 @@ export function getMessageFingerprint(msg: PagingMessageLike): string {
 	return fp;
 }
 
-export function isShellErrorOutput(toolName: string, text: string): boolean {
-	if (!SHELL_TOOLS.has(toolName.trim().toLowerCase())) return false;
-	return SHELL_ERROR_RE.test(text);
-}
-
-// ---- HSA Explicit Empty-Result Envelopes ---- //
-
-export function applyHsaEmptyWrapper(
-	toolName: string,
-	content: unknown,
-	isError?: boolean,
-): { wrapped: boolean; content?: PagingTextBlock[] } {
-	if (isError) return { wrapped: false };
-	const normalizedTool = toolName.trim().toLowerCase();
-	if (!HSA_TARGET_TOOLS.has(normalizedTool)) return { wrapped: false };
-	const { text, hasNonText } = extractTextAndMedia(content);
-	if (hasNonText) return { wrapped: false };
-	const trimmed = text.trim();
-	const isSilentEmpty = trimmed === "" || trimmed === "[]" || trimmed === "{}";
-	if (!isSilentEmpty) return { wrapped: false };
-	const rawLabel = trimmed === "" ? "empty string" : trimmed;
-	return {
-		wrapped: true,
-		content: [
-			{
-				type: "text",
-				text: `[EMPTY_RESULT tool=${toolName} status=ok] Tool succeeded with no output (${rawLabel}).`,
-			},
-		],
-	};
-}
-
-// ---- Batch Break-Even Gate (R * c * B > (w - c) * S) ---- //
-
-export function computeAdaptiveMinBatchTokens(contextWindow: number, capTokens = DEFAULT_PAGING_CONFIG.minBatchTokens): number {
-	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return capTokens;
-	const scaled = contextWindow <= 60_000
-		? Math.floor(contextWindow * 0.35)
-		: Math.floor(contextWindow * 0.04);
-	return Math.min(capTokens, Math.max(4_000, scaled));
-}
-
-export function evaluateBatchPagingGate(input: BatchGateInput): BatchGateDecision {
-	const c = Math.max(0.005, Math.min(1, Number.isFinite(input.cachePriceRatio) ? input.cachePriceRatio : 0.05));
-	const w = Math.max(1.0, Number.isFinite(input.cacheWriteMultiplier) ? input.cacheWriteMultiplier : 1.0);
-	const r = Math.max(0, Number.isFinite(input.estimatedRemainingTurns) ? input.estimatedRemainingTurns : 12);
-	const expectedSavings = r * c * input.coldTokensB;
-	const recomputePenalty = Math.max(0, w - c) * input.suffixTokensS;
-
-	if (input.coldTokensB <= 0) {
-		return {
-			shouldFlush: false,
-			reason: "no_candidates",
-			coldTokensB: input.coldTokensB,
-			suffixTokensS: input.suffixTokensS,
-			totalTokens: input.totalTokens,
-			contextWindow: input.contextWindow,
-			expectedSavings,
-			recomputePenalty,
-		};
-	}
-
-	// Imminent overflow (>= 95% of window): flush any available cold tokens to prevent hard API failure.
-	if (input.contextWindow > 0 && input.totalTokens >= input.contextWindow * 0.95) {
-		return {
-			shouldFlush: true,
-			reason: "hard_ceiling",
-			coldTokensB: input.coldTokensB,
-			suffixTokensS: input.suffixTokensS,
-			totalTokens: input.totalTokens,
-			contextWindow: input.contextWindow,
-			expectedSavings,
-			recomputePenalty,
-		};
-	}
-
-	if (input.coldTokensB < input.minBatchTokens) {
-		return {
-			shouldFlush: false,
-			reason: "below_min_batch",
-			coldTokensB: input.coldTokensB,
-			suffixTokensS: input.suffixTokensS,
-			totalTokens: input.totalTokens,
-			contextWindow: input.contextWindow,
-			expectedSavings,
-			recomputePenalty,
-		};
-	}
-
-	if (input.contextWindow > 0 && input.totalTokens >= input.contextWindow * input.hardCeilingRatio) {
-		return {
-			shouldFlush: true,
-			reason: "hard_ceiling",
-			coldTokensB: input.coldTokensB,
-			suffixTokensS: input.suffixTokensS,
-			totalTokens: input.totalTokens,
-			contextWindow: input.contextWindow,
-			expectedSavings,
-			recomputePenalty,
-		};
-	}
-
-	const tol = Math.max(1e-9, recomputePenalty * 1e-9);
-	if (expectedSavings - recomputePenalty > tol) {
-		return {
-			shouldFlush: true,
-			reason: "break_even",
-			coldTokensB: input.coldTokensB,
-			suffixTokensS: input.suffixTokensS,
-			totalTokens: input.totalTokens,
-			contextWindow: input.contextWindow,
-			expectedSavings,
-			recomputePenalty,
-		};
-	}
-
-	return {
-		shouldFlush: false,
-		reason: "not_profitable",
-		coldTokensB: input.coldTokensB,
-		suffixTokensS: input.suffixTokensS,
-		totalTokens: input.totalTokens,
-		contextWindow: input.contextWindow,
-		expectedSavings,
-		recomputePenalty,
-	};
-}
-
-/**
- * Parameter-free LazySweep scheduler (Jia, Yang, Liu & Luo, arXiv:2612.28038 Algorithm 1).
- * Scans ordered unswept dead segments c_1 < ... < c_k deepest-first and sweeps the deepest
- * suffix c_j satisfying R_t(c_j) = sum_{i>=j}(p_i + r*g_i) >= K_t(c_j) = (w - r) * A_t(c_j).
- * On head-snapshot caches, callers pass A_t(c_j) = A_t(0) (all retained tokens), collapsing
- * cleanly to full-batch sweeping.
- */
-export function evaluateLazySweepGate(input: LazySweepGateInput): BatchGateDecision {
-	const cands = input.candidates;
-	if (cands.length === 0) {
-		return {
-			shouldFlush: false,
-			reason: "no_candidates",
-			coldTokensB: 0,
-			suffixTokensS: 0,
-			totalTokens: input.totalTokens,
-			contextWindow: input.contextWindow,
-			expectedSavings: 0,
-			recomputePenalty: 0,
-		};
-	}
-
-	const r = Math.max(0.005, Math.min(1, Number.isFinite(input.cachePriceRatio) ? input.cachePriceRatio : 0.05));
-	const w = Math.max(1.0, Number.isFinite(input.cacheWriteMultiplier) ? input.cacheWriteMultiplier : 1.0);
-	const rewriteRate = Math.max(0, w - r);
-
-	const n = cands.length;
-	const suffixRent = new Array<number>(n);
-	const suffixCold = new Array<number>(n);
-	let accRent = 0;
-	let accCold = 0;
-	for (let i = n - 1; i >= 0; i--) {
-		const cand = cands[i]!;
-		const g = Math.max(0, cand.savingsTokens);
-		const p = Math.max(0, cand.paidRentTokens);
-		accRent += p + r * g;
-		accCold += g;
-		suffixRent[i] = accRent;
-		suffixCold[i] = accCold;
-	}
-
-	const fullPenalty = rewriteRate * Math.max(0, cands[0]!.retainedAfterTokens);
-	if (input.contextWindow > 0 && input.totalTokens >= input.contextWindow * Math.min(0.95, input.hardCeilingRatio)) {
-		return {
-			shouldFlush: true,
-			reason: "hard_ceiling",
-			coldTokensB: suffixCold[0]!,
-			suffixTokensS: Math.max(0, cands[0]!.retainedAfterTokens),
-			totalTokens: input.totalTokens,
-			contextWindow: input.contextWindow,
-			expectedSavings: suffixRent[0]!,
-			recomputePenalty: fullPenalty,
-			sweepStartCandidateIdx: 0,
-		};
-	}
-
-	// Zero/reduced-penalty free sweep when provider cache is already cold (post-compact piggyback or idle TTL expiry).
-	// Uses strict 1-turn Bayesian EV: pCold * w * B >= (1 - pCold) * (w - r) * A (positive EV even with 0 future turns).
-	if (input.freeSweep && Number.isFinite(input.freeSweep.coldProbability) && input.freeSweep.coldProbability > 0) {
-		const pCold = Math.max(0, Math.min(1, input.freeSweep.coldProbability));
-		const minIdx = input.freeSweep.minCandidateIndex ?? 0;
-		let startJ = -1;
-		for (let j = 0; j < n; j++) {
-			if ((cands[j]!.messageIndex ?? 0) >= minIdx) {
-				startJ = j;
-				break;
-			}
-		}
-		if (startJ >= 0) {
-			const B = suffixCold[startJ]!;
-			const A = Math.max(0, cands[startJ]!.retainedAfterTokens);
-			const immediateSave = pCold * w * B;
-			const expectedBust = (1 - pCold) * rewriteRate * A;
-			if (B >= 400 && immediateSave + 1e-9 >= expectedBust) {
-				return {
-					shouldFlush: true,
-					reason: input.freeSweep.reason,
-					coldTokensB: B,
-					suffixTokensS: A,
-					totalTokens: input.totalTokens,
-					contextWindow: input.contextWindow,
-					expectedSavings: immediateSave,
-					recomputePenalty: expectedBust,
-					sweepStartCandidateIdx: startJ,
-				};
-			}
-		}
-	}
-
-	// Fold-coordinated deferral: avoid paying a standalone LazySweep cache bust right before
-	// an imminent Sawtooth compact_context fold (eliminates double cache-bust on head-snapshot caches).
-	let effectiveMaxPayback = input.maxPaybackTurns;
-	if (input.softBudgetTokens != null && input.softBudgetTokens > 0) {
-		if (input.headSnapshotCache && input.totalTokens >= input.softBudgetTokens * 0.65) {
-			return {
-				shouldFlush: false,
-				reason: "deferred_near_fold",
-				coldTokensB: suffixCold[0]!,
-				suffixTokensS: Math.max(0, cands[0]!.retainedAfterTokens),
-				totalTokens: input.totalTokens,
-				contextWindow: input.contextWindow,
-				expectedSavings: suffixRent[0]!,
-				recomputePenalty: fullPenalty,
-			};
-		}
-		const headroom = Math.max(0, input.softBudgetTokens - input.totalTokens);
-		const growth = Math.max(1_000, input.growthPerTurn ?? 2_500);
-		const estTurnsToFold = headroom / growth;
-		const horizonCap = Math.max(2, Math.floor(estTurnsToFold * 0.75));
-		effectiveMaxPayback =
-			effectiveMaxPayback != null && effectiveMaxPayback > 0
-				? Math.min(effectiveMaxPayback, horizonCap)
-				: horizonCap;
-	}
-
-	for (let j = 0; j < n; j++) {
-		const R = suffixRent[j]!;
-		const B = suffixCold[j]!;
-		const A = Math.max(0, cands[j]!.retainedAfterTokens);
-		const K = rewriteRate * A;
-		const tol = Math.max(1e-9, K * 1e-9);
-		const paybackOk =
-			effectiveMaxPayback == null || effectiveMaxPayback <= 0
-				? true
-				: r * B > 0 && K <= effectiveMaxPayback * r * B + tol;
-		if (R + tol >= K && paybackOk) {
-			return {
-				shouldFlush: true,
-				reason: "lazysweep_rent",
-				coldTokensB: suffixCold[j]!,
-				suffixTokensS: A,
-				totalTokens: input.totalTokens,
-				contextWindow: input.contextWindow,
-				expectedSavings: R,
-				recomputePenalty: K,
-				sweepStartCandidateIdx: j,
-			};
-		}
-	}
-
-	return {
-		shouldFlush: false,
-		reason: "rent_accruing",
-		coldTokensB: suffixCold[0]!,
-		suffixTokensS: Math.max(0, cands[0]!.retainedAfterTokens),
-		totalTokens: input.totalTokens,
-		contextWindow: input.contextWindow,
-		expectedSavings: suffixRent[0]!,
-		recomputePenalty: fullPenalty,
-	};
-}
-
-/**
- * Empirically calibrated probability in [0, 1] that the provider's prompt cache has expired
- * after an idle gap of idleGapMs (calibrated across 60 real Pi sessions; conservative thresholds
- * so warm caches are not disturbed).
- */
-export function estimateIdleColdCacheProbability(input: {
-	idleGapMs: number;
-	modelId?: string;
-	provider?: string;
-	cacheWriteMultiplier?: number;
-}): number {
-	const gapMin = Number.isFinite(input.idleGapMs) && input.idleGapMs > 0 ? input.idleGapMs / 60_000 : 0;
-	if (gapMin < 5.5) return 0;
-	const id = (input.modelId ?? "").toLowerCase();
-	const prov = (input.provider ?? "").toLowerCase();
-	// DeepSeek implicit cache stays 87.5%+ hot even past 60 min — never idle-sweep.
-	if (id.includes("deepseek") || prov.includes("deepseek")) return 0;
-	const w = Number.isFinite(input.cacheWriteMultiplier) ? input.cacheWriteMultiplier! : 1.0;
-	// Explicit 1-hour extended cache-write tier (e.g. Anthropic 2.0x write).
-	if (w >= 1.75) return gapMin >= 61 ? 0.95 : 0;
-	// Explicit 5-minute ephemeral cache-write tier (e.g. Anthropic 1.25x write) or Claude.
-	if (w >= 1.05 || id.includes("claude") || prov.includes("anthropic")) return gapMin >= 5.5 ? 0.95 : 0;
-	// Gemini implicit cache: 71.1% cold at 30-60m, 86.5% cold at 60m+.
-	if (prov === "google" || id.includes("gemini")) {
-		if (gapMin >= 60) return 0.86;
-		if (gapMin >= 35) return 0.72;
-		return 0;
-	}
-	// Qwen, GLM, OpenAI, and other implicit-cache providers: ~100% cold at 60m+.
-	return gapMin >= 60 ? 0.95 : 0;
-}
-
-// ---- Hot Recency Window ---- //
-
-export function computeHotStartIndex(
-	messages: readonly PagingMessageLike[],
-	hotWindowTurns: number,
-	options: { projectedTokensPerMessage?: readonly number[]; maxHotTokens?: number; minHotTurns?: number } = {},
-): number {
-	if (hotWindowTurns <= 0) return messages.length;
-	const minHotTurns = Math.min(hotWindowTurns, Math.max(1, options.minHotTurns ?? 2));
-	const maxHotTokens =
-		options.maxHotTokens !== undefined && Number.isFinite(options.maxHotTokens) && options.maxHotTokens > 0
-			? options.maxHotTokens
-			: undefined;
-
-	let turnsSeen = 0;
-	let hotTokens = 0;
-	let lastTurnStartIndex = messages.length;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const msg = messages[i];
-		hotTokens += options.projectedTokensPerMessage?.[i] ?? 0;
-		if (msg && msg.role === "assistant") {
-			if (
-				maxHotTokens !== undefined &&
-				turnsSeen >= minHotTurns &&
-				hotTokens > maxHotTokens &&
-				lastTurnStartIndex < messages.length
-			) {
-				return lastTurnStartIndex;
-			}
-			turnsSeen += 1;
-			lastTurnStartIndex = i;
-			if (turnsSeen >= hotWindowTurns) return i;
-		}
-	}
-	return 0;
-}
-
-// ---- Artifact Key + Handle Formatting ---- //
-
-function extractCodeSummaryTarget(code: string): string {
-	for (const rawLine of code.split("\n")) {
-		const line = rawLine.trim();
-		if (!line || line.startsWith("//")) continue;
-		return line.replace(/\s+/g, " ").slice(0, 48);
-	}
-	return "script";
-}
-
-function shortStableHash(text: string): string {
-	return createHash("sha256").update(text).digest("hex").slice(0, 12);
-}
-
-const SHELL_PATH_TOKEN_RE =
-	/^[A-Za-z0-9_.@/-]+\.[A-Za-z0-9]{1,10}$|^[A-Za-z0-9_.@-]+\/[A-Za-z0-9_./@-]*$/;
-
-/**
- * Deterministically extract file paths targeted by common mutating shell forms
- * (sed -i / perl -i, rm/mv/cp/touch/truncate/patch/install, > / >> / tee redirects).
- * Conservative: only path-like tokens; unknown forms fall back to epoch-only advance.
- */
-export function extractShellMutationPaths(command: string): string[] {
-	const paths = new Set<string>();
-	const addToken = (tok: string): void => {
-		const t = tok.replace(/^["']|["']$/g, "");
-		if (!t || t.startsWith("-") || t.startsWith("$") || /[*|;&<>]/.test(t)) return;
-		if (SHELL_PATH_TOKEN_RE.test(t)) paths.add(t);
-	};
-	for (const m of command.matchAll(/(?:^|[\s;|])>{1,2}\s*([^\s;|&]+)/g)) addToken(m[1]!);
-	for (const m of command.matchAll(/\btee\s+(?:-a\s+)?([^\s;|&]+)/g)) addToken(m[1]!);
-	const sedMatch = command.match(/\b(?:sed|perl)\s+((?:-[^\s]+\s+)+)(?:'[^']*'|"[^"]*"|\S+)\s+([^;|&]+)/i);
-	if (sedMatch && /i/.test(sedMatch[1]!)) for (const tok of sedMatch[2]!.trim().split(/\s+/)) addToken(tok);
-	const fileOpMatch = command.match(/\b(?:rm|mv|cp|touch|truncate|patch|install)\s+([^;|&]+)/i);
-	if (fileOpMatch) for (const tok of fileOpMatch[1]!.trim().split(/\s+/)) addToken(tok);
-	return [...paths];
-}
-
-export function normalizeRepoPath(rawPath: string, cwd?: string): string {
-	let norm = rawPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-	if (cwd) {
-		const normCwd = cwd.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-		if (normCwd && norm.startsWith(normCwd + "/")) {
-			norm = norm.slice(normCwd.length + 1);
-		}
-	}
-	return norm;
-}
-
-export function extractArtifactInfo(
-	toolName: string,
-	input?: Record<string, unknown>,
-	toolCallId?: string,
-	cwd?: string,
-): {
-	artifactKey: string;
-	summaryTarget: string;
-	readPaths: string[];
-	writePaths: string[];
-	isFullFileRead: boolean;
-} {
-	const t = toolName.trim().toLowerCase();
-	if (input && typeof input === "object") {
-		const rawPath =
-			typeof input.path === "string"
-				? input.path
-				: typeof input.file_path === "string"
-					? input.file_path
-					: undefined;
-		if (rawPath && rawPath.trim().length > 0) {
-			const norm = normalizeRepoPath(rawPath, cwd);
-			if (t === "edit" || t === "write") {
-				const unique = toolCallId || shortStableHash(JSON.stringify(input));
-				return {
-					artifactKey: `write:${t}:${norm}:${unique}`,
-					summaryTarget: norm,
-					readPaths: [],
-					writePaths: [norm],
-					isFullFileRead: false,
-				};
-			}
-			const offset = input.offset !== undefined ? `:${String(input.offset)}` : "";
-			const isFullFileRead = t === "read" && input.offset === undefined && input.limit === undefined;
-			return {
-				artifactKey: `file:${norm}`,
-				summaryTarget: `${norm}${offset}`,
-				readPaths: t === "read" ? [norm] : [],
-				writePaths: [],
-				isFullFileRead,
-			};
-		}
-		if (typeof input.command === "string") {
-			const fullCmd = input.command.trim();
-			const firstLine = redactSecrets(fullCmd.split("\n")[0]!).text.slice(0, 64);
-			return {
-				artifactKey: `cmd:${shortStableHash(fullCmd)}`,
-				summaryTarget: firstLine,
-				readPaths: [],
-				writePaths: [],
-				isFullFileRead: false,
-			};
-		}
-		if (typeof input.pattern === "string") {
-			const pat = input.pattern.slice(0, 48);
-			const keys = Object.keys(input).sort();
-			let serialized = pat;
-			try {
-				serialized = JSON.stringify(input, keys);
-			} catch {
-				serialized = pat;
-			}
-			return {
-				artifactKey: `search:${t}:${shortStableHash(serialized)}`,
-				summaryTarget: pat,
-				readPaths: [],
-				writePaths: [],
-				isFullFileRead: false,
-			};
-		}
-		if (typeof input.code === "string" && input.code.trim().length > 0) {
-			const normCode = input.code.trim();
-			const readPaths: string[] = [];
-			const writePaths: string[] = [];
-			if (t === "codemode") {
-				const writeSet = new Set<string>();
-				for (const m of normCode.matchAll(/\btools\.(?:edit|write)\s*\(\s*\{[^}]*?\b(?:path|file_path)\s*:\s*["'`]([^"'`\n]+)["'`]/g)) {
-					const norm = normalizeRepoPath(m[1]!, cwd);
-					if (norm) writeSet.add(norm);
-				}
-				for (const p of writeSet) writePaths.push(p);
-				const hasSideEffect = /\btools\.(?:edit|write|bash|powershell|compact_context)\s*\(/.test(normCode);
-				if (!hasSideEffect && writePaths.length === 0) {
-					const readSet = new Set<string>();
-					for (const m of normCode.matchAll(/\btools\.read\s*\(\s*\{[^}]*?\b(?:path|file_path)\s*:\s*["'`]([^"'`\n]+)["'`]/g)) {
-						const norm = normalizeRepoPath(m[1]!, cwd);
-						if (norm) readSet.add(norm);
-					}
-					// Only bind single-file pure-read scripts so editing one file in a multi-file batch never prematurely supersedes sibling reads.
-					if (readSet.size === 1) {
-						for (const p of readSet) readPaths.push(p);
-					}
-				}
-			}
-			return {
-				artifactKey: `${t}:${shortStableHash(normCode)}`,
-				summaryTarget: extractCodeSummaryTarget(redactSecrets(normCode).text),
-				readPaths,
-				writePaths,
-				isFullFileRead: false,
-			};
-		}
-		const keys = Object.keys(input).sort();
-		if (keys.length > 0) {
-			let serialized = "";
-			try {
-				serialized = JSON.stringify(input, keys);
-			} catch {
-				serialized = keys.join(",");
-			}
-			return {
-				artifactKey: `${t}:${shortStableHash(serialized)}`,
-				summaryTarget: t,
-				readPaths: [],
-				writePaths: [],
-				isFullFileRead: false,
-			};
-		}
-	}
-	if (toolCallId) {
-		return {
-			artifactKey: `call:${t}:${toolCallId}`,
-			summaryTarget: t,
-			readPaths: [],
-			writePaths: [],
-			isFullFileRead: false,
-		};
-	}
-	return {
-		artifactKey: `tool:${t}`,
-		summaryTarget: t,
-		readPaths: [],
-		writePaths: [],
-		isFullFileRead: false,
-	};
-}
-
-/** Generic fallback artifact keys (tool:<name>) must never be pinned globally. */
-export function isGenericFallbackArtifactKey(artifactKey: string): boolean {
-	return artifactKey.startsWith("tool:");
-}
-
-function formatRefId(seq: number): string {
-	return `obs_${String(seq).padStart(3, "0")}`;
-}
-
-function formatCallRefId(seq: number): string {
-	return `call_${String(seq).padStart(3, "0")}`;
-}
-
-function formatPagedOutHandle(
-	refId: string,
-	toolName: string,
-	target: string,
-	lines: number,
-	bytes: number,
-	supersededTag?: string,
-	imageCount?: number,
-): string {
-	const kb = (bytes / 1024).toFixed(1);
-	const tag = supersededTag ? ` (${supersededTag})` : "";
-	const img = imageCount && imageCount > 0 ? ` | ${imageCount} image(s)` : "";
-	return `[Paged out #${refId}${tag} | ${toolName} ${target} | ${lines} lines, ${kb}KB${img} | read_ref({id:"${refId}"})]`;
-}
-
-interface FoldableCallArgInfo {
-	toolCallId: string;
-	toolName: string;
-	field: FoldedCallArgField;
-	rawText: string;
-	summaryTarget: string;
-	lines: number;
-	bytes: number;
-}
-
-function extractFoldableCallArg(block: Record<string, unknown>, cwd?: string): FoldableCallArgInfo | null {
-	if (block.type !== "toolCall") return null;
-	const toolCallId = typeof block.id === "string" && block.id.length > 0 ? block.id : "";
-	const toolName = typeof block.name === "string" ? block.name.trim().toLowerCase() : "";
-	const args = block.arguments && typeof block.arguments === "object" ? (block.arguments as Record<string, unknown>) : null;
-	if (!toolCallId || !toolName || !args) return null;
-
-	let field: FoldedCallArgField | null = null;
-	let rawText = "";
-	let summaryTarget = toolName;
-
-	if (toolName === "codemode" && typeof args.code === "string" && args.code.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
-		field = "code";
-		rawText = args.code;
-		summaryTarget = extractCodeSummaryTarget(redactSecrets(args.code).text);
-	} else if ((toolName === "bash" || toolName === "powershell") && typeof args.command === "string" && args.command.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
-		field = "command";
-		rawText = args.command;
-		summaryTarget = args.command.trim().split("\n")[0]!.replace(/\s+/g, " ").slice(0, 48) || "shell";
-	} else if (toolName === "write" && typeof args.content === "string" && args.content.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
-		field = "content";
-		rawText = args.content;
-		const p = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : "file";
-		summaryTarget = normalizeRepoPath(p, cwd) || "file";
-	} else if (toolName === "edit") {
-		const p = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : "file";
-		summaryTarget = normalizeRepoPath(p, cwd) || "file";
-		if (Array.isArray(args.edits)) {
-			const serialized = JSON.stringify(args.edits, null, 2);
-			if (serialized.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
-				field = "edits";
-				rawText = serialized;
-			}
-		} else if (typeof args.oldText === "string" || typeof args.newText === "string") {
-			const serialized = JSON.stringify({ oldText: args.oldText, newText: args.newText }, null, 2);
-			if (serialized.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
-				field = "edit_flat";
-				rawText = serialized;
-			}
-		}
-	}
-	if (!field || !rawText) return null;
-	const lines = rawText.split("\n").length;
-	const bytes = Buffer.byteLength(rawText, "utf8");
-	return { toolCallId, toolName, field, rawText, summaryTarget, lines, bytes };
-}
-
-function applyFoldedCallArgToBlock(block: Record<string, unknown>, entry: FoldedCallArgEntry): Record<string, unknown> {
-	const args = block.arguments && typeof block.arguments === "object" ? (block.arguments as Record<string, unknown>) : {};
-	let nextArgs: Record<string, unknown>;
-	if (entry.field === "code") {
-		nextArgs = { ...args, code: `// ${entry.handle}` };
-	} else if (entry.field === "command") {
-		nextArgs = { ...args, command: entry.handle };
-	} else if (entry.field === "content") {
-		nextArgs = { ...args, content: entry.handle };
-	} else if (entry.field === "edits") {
-		nextArgs = { ...args, edits: [{ oldText: `[Paged out #${entry.refId}]`, newText: entry.handle }] };
-	} else {
-		nextArgs = { ...args, oldText: `[Paged out #${entry.refId}]`, newText: entry.handle };
-	}
-	// Strip thoughtSignature when folding cold toolCall args so Gemini 3/4 uses Pi-AI's
-	// skip_thought_signature_validator sentinel and drops multi-KB stale signature blobs.
-	const { thoughtSignature: _droppedSig, ...rest } = block;
-	return { ...rest, arguments: nextArgs };
-}
-
-function atomicWriteText(filePath: string, content: string): void {
-	const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-	writeFileSync(tmp, content, "utf8");
-	renameSync(tmp, filePath);
-}
-
-// ---- VirtualPagingEngine (L3 Store + L2 Manifest + Monotonic foldedMap) ---- //
-
-const MIN_FOLDABLE_THINKING_CHARS = 40;
-
-interface FoldableThinkingInfo {
-	key: string;
-	thinkingChars: number;
-}
-
-/**
- * Compute a deterministic, prefix-cache-stable identity key for an assistant message that
- * carries historical thinking blocks alongside at least one non-thinking block (text or toolCall).
- * Never returns a key if stripping thinking would leave the assistant message with empty content.
- */
-function extractFoldableAssistantThinking(msg: PagingMessageLike): FoldableThinkingInfo | null {
-	if (msg.role !== "assistant" || !Array.isArray(msg.content)) return null;
-	let thinkingChars = 0;
-	let hasNonThinking = false;
-	let firstToolCallId = "";
-	const hashSamples: string[] = [];
-	for (const item of msg.content) {
-		if (!item || typeof item !== "object") continue;
-		const blk = item as Record<string, unknown>;
-		if (blk.type === "thinking" && typeof blk.thinking === "string") {
-			thinkingChars += blk.thinking.length;
-			if (hashSamples.length < 2 && blk.thinking.length > 0) hashSamples.push(blk.thinking.slice(0, 256));
-		} else {
-			hasNonThinking = true;
-			if (blk.type === "toolCall" && typeof blk.id === "string" && blk.id && !firstToolCallId) {
-				firstToolCallId = blk.id;
-			} else if (blk.type === "text" && typeof blk.text === "string" && hashSamples.length < 3 && blk.text.length > 0) {
-				hashSamples.push(blk.text.slice(0, 256));
-			}
-		}
-	}
-	if (!hasNonThinking || thinkingChars < MIN_FOLDABLE_THINKING_CHARS) return null;
-	const key = firstToolCallId
-		? `tc:${firstToolCallId}`
-		: `msg:${createHash("sha256").update(hashSamples.join("|")).digest("hex").slice(0, 16)}`;
-	return { key, thinkingChars };
-}
-
-function textBlockKey(text: string): string {
-	return `txt:${createHash("sha256").update(text.slice(0, 256) + ":" + text.length).digest("hex").slice(0, 16)}`;
-}
-
 interface ColdCandidate {
 	kind: "toolResult" | "toolCall" | "thinking" | "text";
 	index: number;
@@ -1126,6 +417,9 @@ export class VirtualPagingEngine {
 	private foldedThinkingKeys: Record<string, true> = {};
 	/** Monotonic map of piggyback-folded long assistant text blocks (key -> lossless stub handle). */
 	private foldedTextBlocks: Record<string, string> = {};
+	private inlinePreviewMap: Record<string, string> = {};
+	private seenToolResultIds = new Set<string>();
+	private pendingHeadSnapPreview = new Map<string, string>();
 	private pinnedArtifacts = new Set<string>();
 	private refs: Record<string, RefRecord> = {};
 	private toolCallToRef: Record<string, string> = {};
@@ -1276,6 +570,11 @@ export class VirtualPagingEngine {
 				raw.pbSavings && typeof raw.pbSavings === "object" ? new Map(Object.entries(raw.pbSavings as Record<string, number>)) : new Map();
 			this.foldedTextBlocks =
 				raw.foldedTextBlocks && typeof raw.foldedTextBlocks === "object" ? { ...raw.foldedTextBlocks } : {};
+			this.inlinePreviewMap =
+				raw.inlinePreviewMap && typeof raw.inlinePreviewMap === "object" ? { ...raw.inlinePreviewMap } : {};
+			this.seenToolResultIds = new Set(
+				Array.isArray(raw.seenToolResultIds) ? raw.seenToolResultIds.filter((x): x is string => typeof x === "string") : [],
+			);
 			this.lastMutationSeq = raw.lastMutationSeq && typeof raw.lastMutationSeq === "object" ? { ...raw.lastMutationSeq } : {};
 			this.workspaceEpoch = typeof raw.workspaceEpoch === "number" ? raw.workspaceEpoch : 0;
 			this.rebuildLookupIndices();
@@ -1311,6 +610,8 @@ export class VirtualPagingEngine {
 			...(Object.keys(this.paidThinkingRent).length > 0 ? { paidThinkingRent: { ...this.paidThinkingRent } } : {}),
 			...(this.pbFoldedSavings.size > 0 ? { pbSavings: Object.fromEntries(this.pbFoldedSavings) } : {}),
 			...(Object.keys(this.foldedTextBlocks).length > 0 ? { foldedTextBlocks: { ...this.foldedTextBlocks } } : {}),
+			...(Object.keys(this.inlinePreviewMap).length > 0 ? { inlinePreviewMap: { ...this.inlinePreviewMap } } : {}),
+			...(this.seenToolResultIds.size > 0 ? { seenToolResultIds: [...this.seenToolResultIds] } : {}),
 			lastMutationSeq: { ...this.lastMutationSeq },
 			workspaceEpoch: this.workspaceEpoch,
 		};
@@ -1671,11 +972,43 @@ export class VirtualPagingEngine {
 			estimateTextTokens(rawText) + (imageArchive ? IMAGE_ESTIMATED_TOKENS * imageInfo.count : 0);
 		const handle = formatPagedOutHandle(refId, input.toolName, summaryTarget, lines, bytes, undefined, imageArchive?.count);
 		const handleTokens = estimateTextTokens(handle);
+		const normalizedTool = input.toolName.trim().toLowerCase();
+		const isProtectedUserDecision = normalizedTool === "ask_user_question";
 		const foldable =
+			!isProtectedUserDecision &&
 			!isErrorPayload &&
 			(!hasNonText || imageArchive != null) &&
 			estimatedTokens >= this.config.minFoldableTokens &&
 			estimatedTokens > handleTokens;
+
+		if (
+			foldable &&
+			!hasNonText &&
+			bytes >= 3_072 &&
+			!rawText.startsWith("[EPR receipt") &&
+			!rawText.startsWith("[Ref #") &&
+			!rawText.startsWith("[Paged out")
+		) {
+			const recallHandle = `recall: read_ref({id:"${refId}"}) (slice with startLine/endLine)`;
+			if (normalizedTool === "bash" || normalizedTool === "powershell") {
+				const epr = reduceBulkyShellOutput(normalizedTool, safeRawText, {
+					minBytes: 3_072,
+					headSnapshotCache: true,
+					archiveHandle: recallHandle,
+				});
+				if (epr) this.pendingHeadSnapPreview.set(input.toolCallId, epr.receiptText);
+			} else if (normalizedTool === "codemode" && bytes >= 4_096) {
+				const codeStr = typeof input.input?.code === "string" ? input.input.code : "";
+				if (!/\bread_ref\s*\(/.test(codeStr)) {
+					const epr = reduceBulkyCodemodeOutput(safeRawText, {
+						minBytes: 4_096,
+						headSnapshotCache: true,
+						archiveHandle: recallHandle,
+					});
+					if (epr) this.pendingHeadSnapPreview.set(input.toolCallId, epr.receiptText);
+				}
+			}
+		}
 
 		if (foldable) {
 			if (input.deferCheckpoint) {
@@ -2004,6 +1337,8 @@ export class VirtualPagingEngine {
 			let gateAdd = 0;
 			if (m.role === "toolResult" && m.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, m.toolCallId)) {
 				tok = MESSAGE_FRAMING_TOKENS + estimateTextTokens(this.foldedMap[m.toolCallId]!, cpt);
+			} else if (m.role === "toolResult" && m.toolCallId && Object.prototype.hasOwnProperty.call(this.inlinePreviewMap, m.toolCallId)) {
+				tok = MESSAGE_FRAMING_TOKENS + estimateTextTokens(this.inlinePreviewMap[m.toolCallId]!, cpt);
 			} else if (m.role === "assistant") {
 				const proj = this.projectAssistantMessage(m);
 				tok = estimateMessageTokens(proj.projected, cpt);
@@ -2048,7 +1383,9 @@ export class VirtualPagingEngine {
 		// Text/thinking recall via foldedTextBlocks/foldedThinkingKeys never faults; shrinking their
 		// hot window lets recent blocks piggyback on existing sweeps (no extra busts/faults).
 		const textHotStartIdx = computeHotStartIndex(messages, 1, { minHotTurns: 1 });
-		const thinkHotStartIdx = computeHotStartIndex(messages, 4, { minHotTurns: 2 });
+		const thinkHotTurns = hotTurnsOverride !== undefined ? (runtime.headSnapshotCache ? 1 : 2) : 4;
+		const thinkMinHot = hotTurnsOverride !== undefined && runtime.headSnapshotCache ? 1 : 2;
+		const thinkHotStartIdx = computeHotStartIndex(messages, thinkHotTurns, { minHotTurns: thinkMinHot });
 		const assistHotStartIdx = Math.max(textHotStartIdx, thinkHotStartIdx);
 		const scanLimit = Math.max(hotStartIdx, supersededHotStartIdx, assistHotStartIdx);
 
@@ -2133,6 +1470,7 @@ export class VirtualPagingEngine {
 			} else {
 				if (i >= hotStartIdx) continue;
 				if (this.pinnedArtifacts.has(ref.artifactKey)) continue;
+				if (ref.bytes < 650 && ref.artifactKey.startsWith("cmd:")) continue;
 			}
 
 			const curTok = projectedTokensPerMessage[i]!;
@@ -2209,6 +1547,22 @@ export class VirtualPagingEngine {
 		messages: readonly T[],
 		runtime: PagingRuntimeInfo,
 	): ProjectMessagesResult<T> {
+		for (let i = 0; i < messages.length; i++) {
+			const m = messages[i]!;
+			if (m.role !== "toolResult" || !m.toolCallId) continue;
+			if (!this.seenToolResultIds.has(m.toolCallId)) {
+				this.seenToolResultIds.add(m.toolCallId);
+				if (runtime.headSnapshotCache && !Object.prototype.hasOwnProperty.call(this.foldedMap, m.toolCallId)) {
+					const preview = this.pendingHeadSnapPreview.get(m.toolCallId);
+					if (preview) {
+						this.inlinePreviewMap[m.toolCallId] = preview;
+						this.checkpointDirty = true;
+					}
+				}
+				this.pendingHeadSnapPreview.delete(m.toolCallId);
+			}
+		}
+
 		const minBatchTokens = computeAdaptiveMinBatchTokens(runtime.contextWindow, this.config.minBatchTokens);
 		const remTurns =
 			runtime.estimatedRemainingTurns !== undefined
@@ -2254,7 +1608,9 @@ export class VirtualPagingEngine {
 					cachePriceRatio: runtime.cachePriceRatio,
 					cacheWriteMultiplier: runtime.cacheWriteMultiplier,
 					hardCeilingRatio: this.config.hardCeilingRatio,
-					maxPaybackTurns: this.config.maxPaybackTurns,
+					maxPaybackTurns: runtime.headSnapshotCache
+						? Math.min(15, this.config.maxPaybackTurns ?? 15)
+						: this.config.maxPaybackTurns,
 					softBudgetTokens: runtime.softBudgetTokens,
 					growthPerTurn: runtime.growthPerTurn,
 					headSnapshotCache: runtime.headSnapshotCache,
@@ -2350,12 +1706,34 @@ export class VirtualPagingEngine {
 				reclaimedTokens += c.savingsTokens;
 				foldedInBatch += 1;
 			}
-			const pbStartIdx = analysis.candidates[sweepStart]?.index ?? 0;
+			const pbStartIdx = runtime.headSnapshotCache ? 0 : (analysis.candidates[sweepStart]?.index ?? 0);
 			for (const pb of analysis.piggybacks) {
 				if (pb.index < pbStartIdx) continue;
 				if (this.foldPiggyback(pb)) {
 					reclaimedTokens += pb.savingsTokens;
 					foldedInBatch += 1;
+				}
+			}
+			// SafeSunk: once a cache bust is already sunk, sweep cold call-args & superseded TRs past 4 turns
+			// and cold thinking/text blocks past 1-2 turns without shrinking active TR hotWindowTurns=8.
+			const sunkHot = Math.min(4, this.config.hotWindowTurns);
+			if (sunkHot < this.config.hotWindowTurns) {
+				const deepA = this.analyzeColdCandidates(messages, runtime, undefined, sunkHot);
+				for (const dc of [...deepA.candidates, ...deepA.piggybacks]) {
+					if (dc.index < pbStartIdx) continue;
+					if (dc.kind === "toolResult" && !dc.ref?.superseded) continue;
+					if (dc.kind === "toolResult" && dc.ref) {
+						if (Object.prototype.hasOwnProperty.call(this.foldedMap, dc.toolCallId)) continue;
+						this.foldedMap[dc.toolCallId] = dc.ref.handle;
+						this.updateManifestStatus(dc.ref.refId, "folded");
+						clearCandidateRent(dc);
+						reclaimedTokens += dc.savingsTokens;
+						foldedInBatch += 1;
+					} else if (this.foldPiggyback(dc)) {
+						clearCandidateRent(dc);
+						reclaimedTokens += dc.savingsTokens;
+						foldedInBatch += 1;
+					}
 				}
 			}
 			if (this.config.schedulingPolicy === "lazysweep" && sweepStart > 0 && shouldAccrueRent) {
@@ -2399,9 +1777,17 @@ export class VirtualPagingEngine {
 		const projected = new Array<T>(messages.length);
 		for (let i = 0; i < messages.length; i++) {
 			const msg = messages[i]!;
-			if (msg.role === "toolResult" && msg.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)) {
+			const toolReplacement =
+				msg.role === "toolResult" && msg.toolCallId
+					? Object.prototype.hasOwnProperty.call(this.foldedMap, msg.toolCallId)
+						? this.foldedMap[msg.toolCallId]
+						: Object.prototype.hasOwnProperty.call(this.inlinePreviewMap, msg.toolCallId)
+							? this.inlinePreviewMap[msg.toolCallId]
+							: undefined
+					: undefined;
+			if (toolReplacement !== undefined && msg.toolCallId) {
 				didModify = true;
-				const handle = this.foldedMap[msg.toolCallId]!;
+				const handle = toolReplacement;
 				const cached = this.foldedProjectionCache.get(msg as object);
 				if (
 					cached !== undefined &&
@@ -2599,6 +1985,7 @@ export class VirtualPagingEngine {
 		if (canPin) this.pinnedArtifacts.add(ref.artifactKey);
 		const faultRecorded =
 			Object.prototype.hasOwnProperty.call(this.foldedMap, ref.toolCallId) ||
+			Object.prototype.hasOwnProperty.call(this.inlinePreviewMap, ref.toolCallId) ||
 			Object.prototype.hasOwnProperty.call(this.foldedCallArgsMap, ref.toolCallId);
 		if (faultRecorded) this.faultCount += 1;
 		this.updateManifestStatus(ref.refId, "pinned");

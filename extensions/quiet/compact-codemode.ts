@@ -13,6 +13,7 @@
 
 import type { CodemodeToolDetails, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
+import { safeTuiComponent } from "../tui-safe.ts";
 
 const SCRIPT_HEADER = /^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/;
 
@@ -189,7 +190,7 @@ export default function (pi: ExtensionAPI) {
 				const right = state.startedAt !== undefined ? theme.fg("muted", fmtTimestamp(state.startedAt)) : "";
 				if (context?.expanded && code.trim()) {
 					const codeLines = code.replace(/\r/g, "").trimEnd().split("\n").map((l) => theme.fg("toolOutput", l));
-					return new TimestampRow([title, ...codeLines], right);
+					return safeTuiComponent(() => new TimestampRow([title, ...codeLines], right), "codemode result");
 				}
 				const lines = code.split("\n").filter((l) => l.trim() && !l.trim().startsWith("// @options")).length;
 				// Identity: first nested tools.X call in the script (Law 2: what ran, not just size).
@@ -197,7 +198,7 @@ export default function (pi: ExtensionAPI) {
 				const label =
 					(lines ? `${title} ${theme.fg("muted", `(${lines} line${lines === 1 ? "" : "s"})`)}` : title) +
 					(identity ? theme.fg("muted", ` · tools.${identity}`) : "");
-				return new TimestampRow([label], right);
+				return safeTuiComponent(() => new TimestampRow([label], right), "codemode");
 			},
 
 			renderResult(result: any, options: any, theme: any, context: any) {
@@ -243,10 +244,10 @@ export default function (pi: ExtensionAPI) {
 					const done = calls.filter((c) => c.status === "ok" || c.status === "error").length;
 					const progress = active && calls.length > 1 ? ` · ${done}/${calls.length}` : "";
 					const label = active?.name ?? `(${calls.length} calls)`;
-					return new TimestampRow(
+					return safeTuiComponent(() => new TimestampRow(
 						[theme.fg("warning", `… running ${label}${progress}${d ? ` · ${d}` : ""}`)],
 						right,
-					);
+					), "codemode result");
 				}
 
 				const output = scriptOutput(result);
@@ -295,7 +296,7 @@ export default function (pi: ExtensionAPI) {
 						const msg = extractErrorSummary(firstErr);
 						parts.push(`  ${theme.fg(failureTone, name ? `${name}: ${msg}` : msg)}`);
 					}
-					return new TimestampRow(parts, right);
+					return safeTuiComponent(() => new TimestampRow(parts, right), "codemode result");
 				}
 
 				// Expanded: every nested call with args and errors, then full output.
@@ -320,7 +321,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				const full = result?.details?.fullOutputPath;
 				if (full) parts.push(theme.fg("muted", `Full output: ${full}`));
-				return new TimestampRow(parts, right);
+				return safeTuiComponent(() => new TimestampRow(parts, right), "codemode result");
 			},
 		};
 	});

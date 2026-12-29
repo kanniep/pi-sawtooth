@@ -153,10 +153,15 @@ export function resolveWorkspaceIdentity(cwd: string, memoryHome?: string): Work
 	const diskCache = loadRootCache(memoryHome);
 	let rootSha8s = diskCache[rootKey];
 	if (!rootSha8s || rootSha8s.length === 0) {
-		const out = runGitSync(toplevel, ["rev-list", "--max-parents=0", "--all"]);
-		rootSha8s = out
-			? [...new Set(out.split("\n").map((l) => l.trim().slice(0, 8)).filter(Boolean))].sort()
-			: [];
+		const parseSha8s = (rawOut: string | null): string[] =>
+			rawOut ? rawOut.split("\n").map((l) => l.trim().slice(0, 8)).filter(Boolean) : [];
+		// Prefer the repo's primary lineage root (--first-parent HEAD) ahead of secondary
+		// roots introduced by subtree/unrelated-history merges so alphabetical sort cannot
+		// let a merged subtree's root SHA hijack this repo's project slug.
+		const primary = [...new Set(parseSha8s(runGitSync(toplevel, ["rev-list", "--max-parents=0", "--first-parent", "HEAD"])))];
+		const all = [...new Set(parseSha8s(runGitSync(toplevel, ["rev-list", "--max-parents=0", "--all"])))];
+		const secondary = all.filter((s) => !primary.includes(s)).sort();
+		rootSha8s = [...primary, ...secondary];
 		if (memoryHome && rootSha8s.length > 0) saveRootCache(memoryHome, rootKey, rootSha8s);
 	}
 

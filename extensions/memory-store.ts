@@ -232,21 +232,27 @@ export function resolveProjectSlug(cwd: string, home = memoryStoreHome()): Proje
 	const ws = resolveWorkspaceIdentity(cwd, home);
 	const base = ws.name;
 	if (ws.isGit && ws.rootSha8s.length > 0) {
+		const basePrefix = slugSanitize(base);
+		const primarySha8 = ws.rootSha8s[0]!;
+		const matchProjectDir = (dirs: string[]): string | undefined => {
+			// 1) Exact "<repoName>-<sha8>" match across any root (also heals pre-fix sorted caches).
+			for (const sha8 of ws.rootSha8s) {
+				const exact = basePrefix + "-" + sha8;
+				if (dirs.includes(exact)) return exact;
+			}
+			// 2) Rename-survival fallback: only match another repo name's dir on the primary lineage root,
+			// never on secondary roots brought in via subtree/unrelated-history merges.
+			return dirs.find((d) => d.endsWith("-" + primarySha8));
+		};
 		const dirs = listProjectDirs(home);
-		for (const sha8 of ws.rootSha8s) {
-			const match = dirs.find((d) => d.endsWith("-" + sha8));
-			if (match) return { slug: match, name: base, how: "git root-commit (existing)" };
-		}
+		const match = matchProjectDir(dirs);
+		if (match) return { slug: match, name: base, how: "git root-commit (existing)" };
 		const baseHome = memoryBaseStoreHome(home);
 		if (baseHome) {
-			const baseDirs = listProjectDirs(baseHome);
-			for (const sha8 of ws.rootSha8s) {
-				const match = baseDirs.find((d) => d.endsWith("-" + sha8));
-				if (match) return { slug: match, name: base, how: "git root-commit (base)" };
-			}
+			const baseMatch = matchProjectDir(listProjectDirs(baseHome));
+			if (baseMatch) return { slug: baseMatch, name: base, how: "git root-commit (base)" };
 		}
-		const sha8 = ws.rootSha8s[0]!;
-		return { slug: slugSanitize(base) + "-" + sha8, name: base, how: "git root-commit" };
+		return { slug: basePrefix + "-" + primarySha8, name: base, how: "git root-commit" };
 	}
 	return { slug: slugSanitize(base) + "-" + fnv8(cwd), name: base, how: "path hash (not a git repo)" };
 }
@@ -2740,7 +2746,7 @@ export function findStaleMemoriesForPaths(
 			const movedTo = detectMovedAnchorPath(cwd, rel, symbol, wanted);
 			const shortId = mem.id.slice(-8);
 			const movedPart = movedTo ? ` (file moved -> ${movedTo})` : "";
-			const note = `[m] unchecked memory ${mem.id} ("${sanitizeMemoryLine(mem.title, 72)}") on ${rel}${movedPart} — verify & update via compact_context({ledger:[...]}) or /memory archive ${shortId}`;
+			const note = `[m] unchecked memory ${mem.id} ("${sanitizeMemoryLine(mem.title, 72)}") on ${rel}${movedPart} — re-anchor via compact_context({memoryAction:{verify:"${shortId}"}}) or archive via {memoryAction:{archive:"${shortId}"}}`;
 			alreadyNudgedIds.add(mem.id);
 			nudges.push({ id: mem.id, title: mem.title, anchorPath: rel, movedTo, note });
 		}
@@ -2761,7 +2767,7 @@ export function findStaleMemoriesForPaths(
 				seen.add(mem.id);
 				alreadyNudgedIds.add(mem.id);
 				const shortId = mem.id.slice(-8);
-				const note = `[m] unchecked memory ${mem.id} ("${sanitizeMemoryLine(mem.title, 72)}") anchored to vanished ${oldRel}#${symbol} (moved -> ${movedTo}) — verify & re-anchor or /memory archive ${shortId}`;
+				const note = `[m] unchecked memory ${mem.id} ("${sanitizeMemoryLine(mem.title, 72)}") anchored to vanished ${oldRel}#${symbol} (moved -> ${movedTo}) — re-anchor via compact_context({memoryAction:{verify:"${shortId}"}}) or archive via {memoryAction:{archive:"${shortId}"}}`;
 				nudges.push({ id: mem.id, title: mem.title, anchorPath: oldRel, movedTo, note });
 			}
 		}

@@ -491,13 +491,21 @@ function stripShellEnvelope(rawText: string): string {
 	return start > 0 ? lines.slice(start).join("\n") : rawText;
 }
 
-function isStructuredDataShellOutput(rawText: string, lines: readonly string[], rawBytes: number): boolean {
+function isStructuredDataShellOutput(
+	rawText: string,
+	lines: readonly string[],
+	rawBytes: number,
+	headSnapshotCache = false,
+): boolean {
 	const body = stripShellEnvelope(rawText);
 	const bodyLines = body === rawText ? lines : body.split("\n");
 	const trimmed = body.trim();
 	const nonEmpty = bodyLines.map((l) => l.trim()).filter((l) => l.length > 0);
+	const jsonSkipMaxBytes = headSnapshotCache ? 4_096 : EPR_JSON_SKIP_MAX_BYTES;
+	const proseSkipMaxBytes = headSnapshotCache ? 4_096 : EPR_PROSE_SKIP_MAX_BYTES;
+	const proseSkipMaxChars = headSnapshotCache ? 4_000 : EPR_PROSE_SKIP_MAX_CHARS;
 
-	if (rawBytes <= EPR_JSON_SKIP_MAX_BYTES) {
+	if (rawBytes <= jsonSkipMaxBytes) {
 		if (
 			(trimmed.startsWith("{") && trimmed.endsWith("}")) ||
 			(trimmed.startsWith("[") && trimmed.endsWith("]"))
@@ -526,7 +534,7 @@ function isStructuredDataShellOutput(rawText: string, lines: readonly string[], 
 		}
 	}
 
-	if (rawBytes <= EPR_PROSE_SKIP_MAX_BYTES || body.length <= EPR_PROSE_SKIP_MAX_CHARS) {
+	if (rawBytes <= proseSkipMaxBytes || body.length <= proseSkipMaxChars) {
 		// Unified git diffs & patches: model needs exact hunks; shredding causes immediate boomerangs.
 		let diffHunks = 0;
 		let mdHeadings = 0;
@@ -573,18 +581,18 @@ export interface EprReceiptResult {
 export function reduceBulkyShellOutput(
 	toolName: string,
 	rawText: string,
-	opts?: { minBytes?: number; archiveDir?: string },
+	opts?: { minBytes?: number; archiveDir?: string; headSnapshotCache?: boolean; archiveHandle?: string },
 ): EprReceiptResult | null {
 	if (toolName !== "bash" && toolName !== "powershell") return null;
-	const minBytes = opts?.minBytes ?? EPR_MIN_BYTES;
+	const minBytes = opts?.minBytes ?? (opts?.headSnapshotCache ? 3_072 : EPR_MIN_BYTES);
 	const rawBytes = Buffer.byteLength(rawText, "utf8");
 	if (rawBytes < minBytes) return null;
 	// Guard against UTF-8 multi-byte expansion (Thai/CJK ~2.5-3B/char): require proportional character length too.
-	if (opts?.minBytes == null && rawText.length < EPR_MIN_CHARS) return null;
+	if (opts?.minBytes == null && !opts?.headSnapshotCache && rawText.length < EPR_MIN_CHARS) return null;
 
 	const lines = rawText.split("\n");
-	if (lines.length < 36) return null; // dense single-line/JSON payloads -> keep raw verbatim
-	if (isStructuredDataShellOutput(rawText, lines, rawBytes)) return null;
+	if (lines.length < (opts?.headSnapshotCache ? 24 : 36)) return null; // dense single-line/JSON payloads -> keep raw verbatim
+	if (isStructuredDataShellOutput(rawText, lines, rawBytes, Boolean(opts?.headSnapshotCache))) return null;
 
 	const sha8 = createHash("sha256").update(rawText).digest("hex").slice(0, 8);
 	let archivePath: string | null = null;
@@ -636,9 +644,11 @@ export function reduceBulkyShellOutput(
 
 	// Advertise read_ref (supports bounded startLine/endLine) rather than raw filesystem path
 	// so agents slice instead of dumping the whole archived log back into context via tools.read.
-	const handle = archivePath
-		? ` | recall: read_ref({id:"epr_${sha8}"}) (slice with startLine/endLine)`
-		: "";
+	const handle = opts?.archiveHandle
+		? ` | ${opts.archiveHandle}`
+		: archivePath
+			? ` | recall: read_ref({id:"epr_${sha8}"}) (slice with startLine/endLine)`
+			: "";
 	const header = `[EPR receipt ${toolName} #${sha8}: ${lines.length} lines, ${rawBytes}B -> ${sorted.length} key lines${handle}]`;
 	const receiptText = header + "\n" + bodyLines.join("\n");
 	const receiptBytes = Buffer.byteLength(receiptText, "utf8");
@@ -780,13 +790,19 @@ function extractTruncatedJsonEntries(text: string): Array<{ key: string; value: 
  */
 export function reduceBulkyCodemodeOutput(
 	rawText: string,
-	opts?: { minBytes?: number; archiveDir?: string; isError?: boolean },
+	opts?: {
+		minBytes?: number;
+		archiveDir?: string;
+		isError?: boolean;
+		headSnapshotCache?: boolean;
+		archiveHandle?: string;
+	},
 ): EprReceiptResult | null {
 	if (opts?.isError) return null;
 	if (/^Script failed\b/i.test(rawText.trimStart())) return null;
 	// Never re-EPR an explicit read_ref page-in result.
 	if (/\[Ref\s+#/.test(rawText.slice(0, 600))) return null;
-	const minBytes = opts?.minBytes ?? CODEMODE_EPR_MIN_BYTES;
+	const minBytes = opts?.minBytes ?? (opts?.headSnapshotCache ? 4_096 : CODEMODE_EPR_MIN_BYTES);
 	const rawBytes = Buffer.byteLength(rawText, "utf8");
 	if (rawBytes < minBytes) return null;
 
@@ -889,13 +905,21 @@ export function reduceBulkyCodemodeOutput(
 		}
 	}
 
-	const handle = archivePath
-		? ` | recall: read_ref({id:"cm_${sha8}"}) (slice with startLine/endLine)`
-		: "";
+	const refTag = opts?.archiveHandle
+		? opts.archiveHandle.replace(/^recall:\s*/, "")
+		: `read_ref({id:"cm_${sha8}"})`;
+	const handle = opts?.archiveHandle
+		? ` | ${opts.archiveHandle}`
+		: archivePath
+			? ` | recall: read_ref({id:"cm_${sha8}"}) (slice with startLine/endLine)`
+			: "";
+	const inlineBudgetChars = opts?.headSnapshotCache ? 1_600 : 6_000;
+	const inlineEntryCap = opts?.headSnapshotCache ? 600 : 1_400;
+	const headMaxChars = opts?.headSnapshotCache ? 1_100 : 4_200;
+	const tailMaxChars = opts?.headSnapshotCache ? 600 : 2_000;
 
 	let summaryBody: string;
 	if (keyEntries && keyEntries.length > 0) {
-		const INLINE_BUDGET_CHARS = 6_000;
 		let inlineUsed = 0;
 		const keySections: string[] = [];
 		for (const entry of keyEntries) {
@@ -906,38 +930,38 @@ export function reduceBulkyCodemodeOutput(
 			const eLn = keyEndLine.get(k);
 			const lineHint = sLn !== undefined && eLn !== undefined ? `L${sLn}-${eLn}, ` : "";
 			const truncTag = entry.truncated ? ", truncated" : "";
-			if (safeVal.length <= 1_400 && inlineUsed + safeVal.length <= INLINE_BUDGET_CHARS) {
+			if (safeVal.length <= inlineEntryCap && inlineUsed + safeVal.length <= inlineBudgetChars) {
 				inlineUsed += safeVal.length;
 				keySections.push(`[${k}] (${lineHint}${valBytes}B${truncTag}):\n${safeVal}`);
 			} else {
-				const headPreview = safeVal.slice(0, 480).replace(/\n+$/g, "");
-				const tailPreview = safeVal.length > 720 ? safeVal.slice(-200).replace(/^\n+/g, "") : "";
+				const headPreview = safeVal.slice(0, opts?.headSnapshotCache ? 320 : 480).replace(/\n+$/g, "");
+				const tailPreview = safeVal.length > 720 ? safeVal.slice(-(opts?.headSnapshotCache ? 140 : 200)).replace(/^\n+/g, "") : "";
 				const preview = tailPreview
 					? `${headPreview}\n... [${valBytes}B total] ...\n${tailPreview}`
 					: headPreview;
-				keySections.push(`[${k}] (${lineHint}${valBytes}B${truncTag} — use read_ref({id:"cm_${sha8}", startLine:${sLn ?? 1}, endLine:${Math.min(eLn ?? 120, (sLn ?? 1) + 120)}})):\n${preview}`);
+				keySections.push(`[${k}] (${lineHint}${valBytes}B${truncTag} — use ${refTag} L${sLn ?? 1}-${Math.min(eLn ?? 120, (sLn ?? 1) + 120)}):\n${preview}`);
 			}
 		}
 		summaryBody = keySections.join("\n\n");
 	} else {
-		// Non-JSON bulky output: keep generous head (~4.2KB) + error/signal lines + tail (~2KB)
+		// Non-JSON bulky output: keep head + error/signal lines + tail
 		const safeLines = redactSecrets(payloadText).text.split("\n");
 		const outParts: string[] = [];
 		if (safeLines.length <= 8) {
 			// Few ultra-long lines (e.g. truncated single-line JSON): slice head + tail by characters
 			const flat = safeLines.join("\n");
-			outParts.push(flat.slice(0, 4_200));
-			outParts.push(`... [${Math.max(0, flat.length - 6_200)} chars omitted — page in via read_ref({id:"cm_${sha8}"})] ...`);
-			outParts.push(flat.slice(-2_000));
+			outParts.push(flat.slice(0, headMaxChars));
+			outParts.push(`... [${Math.max(0, flat.length - (headMaxChars + tailMaxChars))} chars omitted — page in via ${refTag}] ...`);
+			outParts.push(flat.slice(-tailMaxChars));
 		} else {
 			const keepIdx = new Set<number>();
 			let headChars = 0;
-			for (let i = 0; i < Math.min(45, safeLines.length) && headChars < 4_200; i++) {
+			for (let i = 0; i < Math.min(opts?.headSnapshotCache ? 22 : 45, safeLines.length) && headChars < headMaxChars; i++) {
 				keepIdx.add(i);
 				headChars += safeLines[i]!.length + 1;
 			}
 			let tailChars = 0;
-			for (let i = safeLines.length - 1; i >= Math.max(0, safeLines.length - 20) && tailChars < 2_000; i--) {
+			for (let i = safeLines.length - 1; i >= Math.max(0, safeLines.length - 20) && tailChars < tailMaxChars; i--) {
 				keepIdx.add(i);
 				tailChars += safeLines[i]!.length + 1;
 			}

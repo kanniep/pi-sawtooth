@@ -365,10 +365,11 @@ export function isCompactingToolCall(toolName: string, input: unknown): boolean 
 	if (toolName === "codemode" && typeof rec.code === "string") {
 		if (rec.code.includes("transcript.jsonl")) return true;
 		if (!/\bcompact_context\b/.test(rec.code)) return false;
-		// Require mutating replaces/edits (a read-only recall-only script must not bypass an active gate)
+		// Require mutating replaces/edits (read-only recall/memoryAction-only scripts must not bypass an active gate)
 		const hasMutatingField = /\b(replaces|edits)\s*:/.test(rec.code);
-		const isRecallOnly = /\brecall\s*:/.test(rec.code) && !hasMutatingField;
-		return !isRecallOnly;
+		const isReadOnlyMaintenance =
+			(/\brecall\s*:/.test(rec.code) || /\bmemoryAction\s*:/.test(rec.code)) && !hasMutatingField;
+		return !isReadOnlyMaintenance;
 	}
 	if ((toolName === "bash" || toolName === "powershell") && typeof rec.command === "string") {
 		return rec.command.includes("transcript.jsonl");
@@ -380,7 +381,7 @@ export function isCompactingToolCall(toolName: string, input: unknown): boolean 
 }
 
 /**
- * Deterministic, byte-identical prompt section (~105 tokens; TokenPilot cache-prefix stability).
+ * Deterministic, byte-identical prompt section (~150 tokens; TokenPilot cache-prefix stability).
  * Teaches prefix-cache geometry (tail-surgical vs sawtooth fold), the 4 summary anchors that
  * prevent 1.5-3x re-fetch loops, lossless recall:[start,end], and 0-turn codemode prepending.
  */
@@ -388,6 +389,7 @@ export function buildTranscriptSection(transcriptPath: string): string {
 	return [
 		`Working-memory target: <=${SOFT_PCT_LABEL} of window (ctx X/Y-bud in [m]); fold trigger only, never a task limit—continue working after folding.`,
 		`- Sawtooth batching: skip warm below-budget [id,id] trims unless [m] suggests one; at >=${SOFT_PCT_LABEL} (!), prepend await tools.compact_context(...) to your next codemode call (0 extra turns). After 3 uncurated turns >=${SOFT_PCT_LABEL} (or >=${HARD_PCT_LABEL} !!), non-curating calls pause.`,
+		'- Stale memory: "[m] unchecked memory" notes are optional suggestions — re-anchor via compact_context({memoryAction:{verify:"<id>"|"all"}}) or archive via {memoryAction:{archive:"<id>"}} alongside your next work call (0 extra turns; never blocking, skip if mid-task).',
 		'- Keep 4 anchors in summaries: file paths/symbols, decisions + why, VERIFIED status vs OPEN hypotheses, next step + standing session rules. Recall via compact_context({recall:[start,end], grep?}); prior continuity via read_ref({query}) or read_ref({id:"ledger"|"handoff"}); persist rules via ledger:[...] or "- LEDGER DECISION: x | why: y | files: a.ts" (DEAD_END / MUST).',
 		`Backing log (JSONL, integer id per line): ${transcriptPath}`,
 	].join("\n");
@@ -401,6 +403,8 @@ export interface FormatMeterOptions {
 	turnsOverSoftBudget?: number;
 	nudge?: boolean;
 	escalationNote?: string;
+	/** Optional stale durable-memory count; decorates an already-emitted over-budget suggestion (0 new injection events). */
+	staleMemoryCount?: number;
 	/** Optional EOQ/ski-rental effective soft budget in tokens (defaults to SOFT_BUDGET_RATIO * contextWindow). */
 	effectiveBudgetTokens?: number;
 	/** Optional EOQ hard ceiling in tokens (defaults to HARD_GATE_RATIO * contextWindow). */
@@ -460,8 +464,12 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 	const suffix = resolved.landmarks ? ` (${resolved.landmarks})` : "";
 	const shaveStr = formatCompactTokens(excessTok);
 	const esc = resolved.escalationNote ? "\n" + resolved.escalationNote : "";
+	const staleHint =
+		resolved.staleMemoryCount && resolved.staleMemoryCount > 0
+			? `; optional: ${resolved.staleMemoryCount} stale mem via memoryAction`
+			: "";
 	if (gateActive) {
-		return `${line}\n[m] CURATE GATE (target <${SOFT_PCT_LABEL}, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) to your next codemode work call (0 extra turns; do not spend a standalone fold turn)${esc}`;
+		return `${line}\n[m] CURATE GATE (target <${SOFT_PCT_LABEL}, shave ~${shaveStr})${suffix}: NON-CURATING CALLS PAUSED — prepend await tools.compact_context(${callArg}) to your next codemode work call (0 extra turns; do not spend a standalone fold turn)${staleHint}${esc}`;
 	}
 	const softFloorTok = Math.round(meta.contextWindow * SOFT_BUDGET_RATIO);
 	const overLabel =
@@ -472,7 +480,7 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 			: ctxTok >= softFloorTok
 				? `OVER ${SOFT_PCT_LABEL} (ski-rental)`
 				: "SKI-RENTAL";
-	return `${line}\n[m] ${overLabel} (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) to your next codemode work call (0 extra turns; avoid standalone fold turns)${esc}`;
+	return `${line}\n[m] ${overLabel} (shave ~${shaveStr}; gate in ${remainingGrace}t)${suffix}: prepend await tools.compact_context(${callArg}) to your next codemode work call (0 extra turns; avoid standalone fold turns)${staleHint}${esc}`;
 }
 
 const SingleEditSchema = Type.Object({
@@ -514,12 +522,12 @@ const ReadRefParams = Type.Object({
 
 const LedgerWriteItemSchema = Type.Object({
 	kind: Type.Union([Type.Literal("MUST"), Type.Literal("DECISION"), Type.Literal("DEAD_END")]),
-	quote: Type.Optional(Type.String({ description: "Exact verbatim user constraint quote (MUST)." })),
+	quote: Type.Optional(Type.String({ description: "Exact verbatim substring from a user message (MUST; <=600c)." })),
 	sourceId: Type.Optional(Type.Integer({ minimum: 0, description: "Entry #id containing the verbatim MUST quote." })),
 	files: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: 'Repo files or "path#symbol" anchors.' })),
-	choice: Type.Optional(Type.String({ description: "Chosen design/invariant (DECISION)." })),
-	why: Type.Optional(Type.String({ description: "Rationale (DECISION)." })),
-	tried: Type.Optional(Type.String({ description: "Rejected approach (DEAD_END)." })),
+	choice: Type.Optional(Type.String({ description: "Chosen design/invariant (DECISION; choice+why <=600c)." })),
+	why: Type.Optional(Type.String({ description: "Rationale (DECISION; choice+why <=600c)." })),
+	tried: Type.Optional(Type.String({ description: "Rejected approach (DEAD_END; tried+failedBecause+revisitOnlyIf <=600c)." })),
 	failedBecause: Type.Optional(Type.String({ description: "Root cause / failure metric (DEAD_END)." })),
 	revisitOnlyIf: Type.Optional(Type.String({ description: "Precondition to revisit (DEAD_END)." })),
 	details: Type.Optional(Type.String({ description: "Optional richer L2 context (commands, edge cases, root-cause narrative; <=1200 chars)." })),
@@ -568,8 +576,19 @@ const CompactContextParams = Type.Object({
 		Type.Array(LedgerWriteItemSchema, {
 			minItems: 1,
 			maxItems: 12,
-			description: "Append typed <=10-line repo-verified MUST / DECISION / DEAD_END entries to project LEDGER.md.",
+			description: "Append typed <=10-line (<=600c payload) repo-verified MUST / DECISION / DEAD_END entries to project memory.",
 		}),
+	),
+	memoryAction: Type.Optional(
+		Type.Object(
+			{
+				verify: Type.Optional(
+					Type.String({ description: 'Memory id/prefix or "all": re-verify & refresh drifted/stale anchors (zero-LLM, rename-aware).' }),
+				),
+				archive: Type.Optional(Type.String({ description: "Memory id/prefix to archive (reversible soft-delete)." })),
+			},
+			{ description: "Optional durable-memory maintenance piggybacked on this call (suggestion-only; never required)." },
+		),
 	),
 });
 
@@ -1456,6 +1475,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			landmarks: plan?.landmarks,
 			suggestedCallArg: plan?.suggestedCallArg,
 			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, meta.turn) ?? undefined) : undefined,
+			staleMemoryCount: ledgerStaleCountCache,
 			effectiveBudgetTokens: bud.softBudgetTokens,
 			effectiveHardGateTokens: bud.hardGateTokens,
 			effectiveTargetTokens: bud.targetPostPruneTokens,
@@ -1564,7 +1584,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 	pi.registerTool({
 		name: "compact_context",
 		label: "Compact or Recall Context",
-		description: "Curate working memory (replaces/edits) or losslessly recall archived entries (recall:[start,end]).",
+		description: "Curate working memory (replaces/edits), recall archived entries (recall:[start,end]), or maintain durable memory (memoryAction).",
 		parameters: CompactContextParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const m = ensureManager(ctx);
@@ -1627,8 +1647,51 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				return `Appended ${res.written} ledger entr${res.written === 1 ? "y" : "ies"} to ${res.target}${res.archived > 0 ? ` (archived ${res.archived})` : ""}.`;
 			};
 
-			// Pure read-only lossless recall mode (and/or standalone ledger append)
-			if (inputs.length === 0 && (hasLedgerWrites || (Array.isArray(params.recall) && params.recall.length === 2))) {
+			// v6.21 suggestion-only durable-memory maintenance (zero-LLM; mirrors /memory verify|archive).
+			const hasMemoryAction = Boolean(params.memoryAction && (params.memoryAction.verify || params.memoryAction.archive));
+			const runMemoryAction = (): string => {
+				if (!hasMemoryAction) return "";
+				if (!memStore) return "[m] memoryAction skipped: memory store disabled";
+				const act = params.memoryAction!;
+				const msgs: string[] = [];
+				let changed = false;
+				if (act.verify) {
+					let targets: MemoryEntry[] = [];
+					if (act.verify === "all") {
+						targets = memStore.mems.filter((mm) => {
+							const st = verifyMemory(mm, ctx.cwd);
+							return st === "MODIFIED-SYMBOL-PRESENT" || st === "STALE";
+						});
+						if (targets.length === 0) msgs.push("memoryAction verify: no drifted/stale anchors");
+					} else {
+						const f = findMemoryById(memStore.mems, act.verify);
+						if (f.ambiguous) msgs.push(`memoryAction verify: ambiguous id (${f.ambiguous.slice(0, 4).join(", ")})`);
+						else if (f.mem) targets = [f.mem];
+						else msgs.push(`memoryAction verify: no memory matches "${act.verify}"`);
+					}
+					if (targets.length > 0) {
+						const results = targets.map((mm) => refreshMemoryProvenance(mm, ctx.cwd, {}));
+						if (results.some((r) => r.ok && r.action !== "unchanged" && r.action !== "skipped")) changed = true;
+						msgs.push(results.map((r) => r.message).join("\n"));
+					}
+				}
+				if (act.archive) {
+					const res = archiveMemoryById(act.archive, memStore.slug.slug);
+					if (res.ok) changed = true;
+					msgs.push(res.message);
+				}
+				if (changed) {
+					refreshMemStoreIfChanged(true);
+					const { projectDir } = ensureRecordStore(ctx);
+					refreshLedgerFooterCache(ctx.cwd, projectDir);
+					memorySyncStateCache = "dirty";
+					triggerBackgroundMemorySync("push");
+				}
+				return msgs.join("\n");
+			};
+
+			// Pure read-only lossless recall mode (and/or standalone ledger append / memoryAction)
+			if (inputs.length === 0 && (hasLedgerWrites || hasMemoryAction || (Array.isArray(params.recall) && params.recall.length === 2))) {
 				try {
 					const parts: string[] = [];
 					let details: Record<string, unknown> = {};
@@ -1636,6 +1699,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						const ledgerMsg = commitLedgerWrites();
 						parts.push(ledgerMsg);
 						details.ledgerWritten = params.ledger!.length;
+					}
+					if (hasMemoryAction) {
+						parts.push(runMemoryAction());
+						details.memoryAction = true;
 					}
 					if (Array.isArray(params.recall) && params.recall.length === 2) {
 						const recalled = m.recallEntries(params.recall[0]!, params.recall[1]!, {
@@ -1661,7 +1728,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 
 			if (inputs.length === 0) {
 				const msg =
-					"Pass replaces:[start,end], edits:[{replaces:[start,end], summary}], recall:[start,end], or ledger:[...]";
+					"Pass replaces:[start,end], edits:[{replaces:[start,end], summary}], recall:[start,end], ledger:[...], or memoryAction:{verify|archive}";
 				return {
 					content: [{ type: "text", text: `compact_context rejected: ${msg}` }],
 					details: { error: msg },
@@ -1825,6 +1892,16 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						if (added.length > 0) {
 							responseText += `\n[m] staged ${added.length} memory candidate(s) (0 durable facts saved in fold) — persist key rules/decisions via compact_context({ledger:[...]}) or /memory candidates`;
 						}
+					}
+				}
+				const memoryActionAck = runMemoryAction();
+				if (memoryActionAck) responseText += `\n${memoryActionAck}`;
+				// Piggyback stale-memory suggestion on an already-scheduled fold result (0 new injection events).
+				if (memStore) {
+					const { projectDir } = ensureRecordStore(ctx);
+					refreshLedgerFooterCache(ctx.cwd, projectDir);
+					if (ledgerStaleCountCache > 0) {
+						responseText += `\n[m] suggest: ${ledgerStaleCountCache} stale memory anchor(s) — optional compact_context({memoryAction:{verify:"all"}}); skip if mid-task`;
 					}
 				}
 				if (Array.isArray(params.recall) && params.recall.length === 2) {
@@ -2365,12 +2442,14 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				: "";
 		const isFailedAction = Boolean(evAny.isError) || isShellErrorOutput(event.toolName, resultRawText);
 		livelockMonitor.recordWriteLikeAction(event.toolName, evAny.input, isFailedAction);
+		// Count both direct and nested (codemode) edit/write completions so GovMem
+		// fold-candidate staging and session-shutdown milestones work in codemode sessions.
+		if (memStore && !isFailedAction && (event.toolName === "edit" || event.toolName === "write")) {
+			memStore.repoEditsThisSession++;
+		}
 		if (!evAny.parentToolCallId && event.toolName !== "compact_context") {
 			livelockMonitor.recordReadLikeOutput(event.toolName, resultRawText);
 			if (memStore) {
-				if (!isFailedAction && (event.toolName === "edit" || event.toolName === "write")) {
-					memStore.repoEditsThisSession++;
-				}
 				if (isFailedAction) {
 					memStore.consecutiveToolErrors++;
 					if (memStore.consecutiveToolErrors >= 2 && memStore.struggleNotesSent < 2) {
