@@ -45,9 +45,9 @@ Measured with `scripts/measure-vs-stock.ts` using exact per-turn billed pricing 
 | Hot-path projection (200t / 300t warm) | **1.34 ms** (`8.32x`) / **1.49 ms** (`8.26x`), **−95.8%** checkpoint bytes |
 | Extension hook latency (250t stress) | `tool_result` **0.30 ms** p50, `turn_end` **1.20 ms** p50, **0** mid-turn disk writes |
 | Native memory store | **100%** morphological & identifier recall, **5.29 ms** load+verify, **0** external binaries |
-| Test suite & typecheck | **242 / 242** passing, **0** TypeScript errors |
+| Test suite & typecheck | **264 / 264** passing (242 sawtooth + 22 quiet), **0** TypeScript errors |
 
-### v6.18 / v6.19 — Deeper Fault-Free Savings
+### v6.18–v6.20 — Deeper Fault-Free Savings + Quiet TUI
 
 **v6.18** deepened the sealed-holdout savings vs v5.0 by >=20% relative in every regime (gate-blind piggyback + fault-free assistant text folding): Claude **-32.84%** / OpenAI **-34.09%** / Qwen **-32.43%** / Gemini **-22.39%** / DeepSeek **-27.56%**, faults unchanged (7/7/7/6/3).
 
@@ -59,6 +59,8 @@ Measured with `scripts/measure-vs-stock.ts` using exact per-turn billed pricing 
 | Holdout (30 sessions) | **-1.12%** | 30 → 30 | 0 |
 
 All 5 regimes improve; 100% prefix-monotonic, 0 new tool schemas, 0 startup bloat. The fault-free optimization space is now exhausted (remaining cost is rent-before-break-even + hot working set + necessary cache busts).
+
+**v6.20** bundles the display-only [Quiet TUI](#quiet-tui-bundled) (`extensions/quiet/`) via a history-preserving merge of [pi-quiet](https://github.com/kanniep/pi-quiet) and rolls up the v6.18/v6.19 savings into the first GitHub release since v6.17 — **264/264** tests, **0** new tool schemas, **0** prompt tokens, no engine change.
 
 ---
 

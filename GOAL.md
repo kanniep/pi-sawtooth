@@ -3,6 +3,8 @@
 Status: **REACHED** (2026-12-29; verified on sealed holdout vs v5.0 `c9990bf` — all 5 regimes ≤ target, faults ≤ v6.17, all guardrails green)
 
 > **Follow-on v6.19 (`6cc55f8`, 2026-12-29):** fault-free text/thinking hot-window decoupling — dev **-1.60%** / holdout **-1.12%** vs v6.18, faults unchanged (43 dev / 30 holdout), **0** fault-increase sessions, all 5 regimes improve. See D5.
+>
+> **Follow-on v6.20 (`3db8a0f`, 2026-12-29):** Quiet TUI bundled — history-preserving merge of pi-quiet into `extensions/quiet/` (display-only: **0** prompt tokens, **0** tool schemas, no engine change), rolling up v6.18/v6.19 into the first GitHub release since v6.17. **264/264** tests. See VERSIONS.md.
 
 ## Interpretation (Decision D1)
 "Improve the performance numbers by 20%" = **deepen the verified Sealed Holdout billed-cost savings (vs v5.0 `c9990bf`) by 20% relative in every one of the 5 provider regimes**, measured by `npm run bench:holdout` (30 unseen sessions, 120-turn cap, $0 live API spend).
@@ -51,6 +53,6 @@ Selection: newest 60 qualifying sessions (≥40KB, ≥15 turns, cap 120); holdou
 
 ~58–59% cheaper than stock-as-shipped; cost-parity vs an aggressively tuned stock compaction, but sawtooth uses fault-free fully-recoverable folds + prefix-monotonic cache where stock needs 467–1444 lossy summary compactions. CoordEcon theoretical floor ~25–28% below actual (constraint-locked).
 
-**vs v6.17 (`e1ea6d7`, latest release)** — `/dev/shm/sawdbg/compare-all.ts`, relative billed-eq: holdout Claude −12.69 / OpenAI −13.56 / Qwen −13.56 / Gemini −11.22 / DeepSeek −8.17%; dev −13.21 / −14.64 / −14.64 / −11.37 / −8.56%. Faults identical (holdout 7/7/7/6/3, dev 8/9/9/9/8). 8–15% cheaper, zero fault regression.
+**vs v6.17 (`e1ea6d7`, then-latest release)** — `/dev/shm/sawdbg/compare-all.ts`, relative billed-eq: holdout Claude −12.69 / OpenAI −13.56 / Qwen −13.56 / Gemini −11.22 / DeepSeek −8.17%; dev −13.21 / −14.64 / −14.64 / −11.37 / −8.56%. Faults identical (holdout 7/7/7/6/3, dev 8/9/9/9/8). 8–15% cheaper, zero fault regression.
 
 **vs v5.0 (`c9990bf`)** — see D3 (binding real harness, absolute; all holdout targets pass, faults cut ~10–20×).
