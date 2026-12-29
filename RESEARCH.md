@@ -262,6 +262,9 @@ Shipped Phase 1 per-turn fast path (`WeakMap` token/fingerprint cache, 3-tier `O
 6. **Inline subtask scopes (`Spine`, `2610.37224`; `SCH`, `2611.24357`):** lightweight work-scope markers compiling completed subtrees to result+evidence handles inline.
 7. **Keep provider server-side compaction (`compact_20260112`, OpenAI `/responses/compact`, `clear_tool_uses_20250919`) rejected as primary policy:** provider-specific, opaque/encrypted items break local lossless `recall` and model switches, and threshold clearing still busts prefixes without rent-or-buy scheduling.
 
+### `v5.1`–`v6.21` Shipped Rollup (`2026-12-25..29`)
+`v5.1`–`v5.3` shipped edit-aware coherence, livelock governor, image paging, `/frame`, headless auto-frame/handoff; `v6.0`–`v6.3` shipped the native zero-dependency memory store (12-rule secret scanner, BM25F/MMR/AMIE, provenance verification, git sync, hooks); `v6.4`–`v6.20` shipped memory audit closure, rewrite-safe sync, interrupt-resilient compaction + recall-artifact scrubbing, auto-symbol anchoring, `#call_NNN`/cold-thinking paging, anti-boomerang EPR, calibrated counterfactual economics, idle-TTL/post-compact free sweeps, fault-free text/thinking hot-window decoupling, and the bundled display-only Quiet TUI. **v6.21** (`4a15c99`, `7988282`) closes with worktree-canonical repo identity + read-only layered base memory, suggestion-only stale-memory maintenance, push-race sync self-heal, session-audit fixes, modular `paging-gate`/`paging-provenance`, defensive `tui-safe` rendering, pre-cache EPR threshold tuning, HeadSnap-aware SafeSunk paging/inline EPR, and `check:pin` — **284/284** tests, sealed holdout **−30.55% to −40.29%** vs v5.0 (`MEASUREMENT.md` §3.9).
+
 ---
 
 ## 6. Full reference list

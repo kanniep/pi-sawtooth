@@ -1,6 +1,6 @@
 # v5.1 Detailed Engineering Specification: Edit-Aware Coherence, Livelock Governor & Stateful Contracts
 
-> **Scope note:** this document is the frozen `v5.1` engineering spec (historical). Later releases (`v5.2`–`v5.3` capabilities/automation, `v6.0`–`v6.3` native memory engine) are specified in `TECHNICAL.md` §6–§7 and `VERSIONS.md`.
+> **Scope note:** this document is the frozen `v5.1` engineering spec (historical). Later releases through **v6.21** (`v5.2`–`v5.3` capabilities/automation, `v6.0`–`v6.3` native memory engine, `v6.4`–`v6.21` memory/sync/paging/EPR/TUI hardening and SafeSunk/HeadSnap rollup) are shipped on `main` and specified in `TECHNICAL.md` §§6–8, `MEASUREMENT.md` §3.9, and `VERSIONS.md`.
 
 Status: **Implemented & Verified (`v5.1`)**
 Base commit: `c9990bf` (`main`, post-`v5.0` + `/handoff` git provenance & freshness)

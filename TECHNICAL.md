@@ -334,3 +334,23 @@ Self-contained markdown+YAML store at `~/.pi/agent/memory` (`extensions/memory-s
 - `hook user-prompt`: relevance-gated (`score >= 4`, non-STALE) verified recall for Claude Code / Codex `UserPromptSubmit`; silent `{additionalContext:""}` on noise.
 - Handoff batons label pre-fold state `## Prior Fold Summary (predates post-fold activity above)` when post-fold activity exists, so fresh sessions never mistake shipped work for open tasks.
 - CI `memory` job gates all `bench-memory` invariants + `bench-hotpath` + hermetic CLI smoke on every push/PR.
+
+## 8. v6.4–v6.21 Hardening, Deep-Savings & SafeSunk Rollup
+
+### 8.1 Memory Lifecycle, Worktrees & Sync (v6.4–v6.8, v6.21)
+- **Lifecycle GC & precision:** `dropMemoryUsage` runs on every archive path; struggle-cue recall requires BM25 `score >= 4` for ordinary facts (DEAD_END/milestone floor `2`); auto-symbol anchoring (`inferAnchorSymbol`) and same-session file/subject supersession keep unrelated edits `MODIFIED-SYMBOL-PRESENT`.
+- **Recall-artifact firewall:** aborted-tool pairing tolerance in `validateToolPairing`; write-time secret redaction of shards/refs/paging/EPR plus `scrub` coverage of `sessions/<id>/.state/*` snapshots.
+- **Worktree canonical identity + layered base store (v6.21):** repo identity resolves the canonical worktree root; a read-only layered base memory store can sit beneath the writable store without dual-write debt.
+- **Sync resilience:** rewrite-safe `adoptRewrittenRemote` (no merge-base: adopt remote base, preserve local-only/edits, respect remote deletions) and bounded `fetch+rebase -X ours+push` retry on non-fast-forward races.
+- **Suggestion-only maintenance (v6.21):** zero-LLM stale-memory suggestions via `compact_context({memoryAction:{verify|archive}})` plus meter/fold piggyback — never auto-mutates facts.
+
+### 8.2 Paging, EPR & HeadSnap (v6.9–v6.19, v6.21)
+- **Cold-argument & thinking paging:** `#call_NNN` lossless `toolCall.arguments` stubs (`codemode`/`write`/`edit`), cold `thinking` pruning, `custom_message` summary recognition, anti-boomerang EPR, and strict resident-ref checkpoint bounds.
+- **EPR economics:** pre-cache, zero-break EPR; v6.16 reverted the 512 B regression to 4 KiB / 3.5k UTF-8 / 16 KiB codemode with structured-output anti-boomerang; v6.21 lowers HeadSnap pre-cache thresholds to `bash >= 3 KiB` and `codemode >= 4 KiB` with a `1,600`-char inline budget and >=40% reduction guard (`EPR_MAX_RATIO 0.60`).
+- **Free sweeps & fault-free savings:** Idle-TTL Bayesian 1-turn EV sweep, post-compact piggyback sweep, single-file `codemode` read/write supersession, HeadSnap auto-frame consolidation; v6.18 gate-blind piggyback + fault-free assistant text folding; v6.19 decouples text (hot=1) and thinking (hot=4) from fault-bearing call-args/tool-results (hot=8).
+- **HeadSnap-aware SafeSunk paging (v6.21):** sunk `thinking` at age>=1, `callArg` piggyback at age>=4, full-prefix HeadSnap piggyback on flushes, and zero-bust HeadSnap inline EPR projection for `>=3 KiB` shell / `>=4 KiB` codemode tool results; canonical recursive `stableStringify`, `ask_user_question` fold exemption, and `cmd:<650B` zero-fault guard.
+
+### 8.3 Modularity, TUI Safety & Audit Fixes (v6.21)
+- `v4-paging.ts` split into pure `extensions/paging-gate.ts` and `extensions/paging-provenance.ts`; `extensions/tui-safe.ts` provides crash-proof `safeRenderLines`/`safeTuiComponent` wrappers and `sanitizeTerminalInlineText` across footer and Quiet TUI; `npm run check:pin` audits install pin drift.
+- Session-audit fixes: primary `--first-parent` HEAD root + exact-name slug matching (prevents subtree-merge hijack), codemode nested `edit`/`write` counting for GovMem candidates/milestones, payload-only 600-char ledger cap (1600-char hard total), aligned `memoryAction` cue, and structured-output EPR refinements.
+- **Verification (v6.21):** **284/284** tests (78 suites: 262 sawtooth + 22 quiet), `tsc --noEmit` 0 errors; sealed holdout-30/dev-30 single-shot `--mode prod` results in `MEASUREMENT.md` §3.9.

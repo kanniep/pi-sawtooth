@@ -4,6 +4,8 @@
 
 `pi-sawtooth` is a self-managed context extension for [Pi](https://github.com/earendil-works/pi-mono). It keeps long coding sessions on a **15% working-memory budget floor** (EOQ may raise it on 1M/200k windows when cheaper) while protecting your provider's prompt cache — so compacting context actually *saves* money and turns instead of quietly costing more.
 
+**Current release: v6.22** (284/284 tests; sealed holdout −30.55% to −40.29% vs v5.0).
+
 > See [VERSIONS.md](./VERSIONS.md) and [GitHub Releases](https://github.com/kanniep/pi-sawtooth/releases) for release history.
 
 ## Compared to Stock Pi
@@ -60,9 +62,9 @@ Measured with `scripts/measure-vs-stock.ts` using exact per-turn billed pricing 
 
 **v6.20** bundles the display-only [Quiet TUI](#quiet-tui-bundled) (`extensions/quiet/`) via a history-preserving merge of [pi-quiet](https://github.com/kanniep/pi-quiet) and rolls up the v6.18/v6.19 savings into the first GitHub release since v6.17 — **264/264** tests, **0** new tool schemas, **0** prompt tokens, no engine change.
 
-### SafeSunk Paging, HeadSnap Inline EPR & TUI Hardening (Post-v6.20)
+### v6.21 — SafeSunk Paging, HeadSnap Inline EPR & TUI Hardening
 
-Modularizes `v4-paging.ts` into `extensions/{paging-gate,paging-provenance,tui-safe}.ts` (crash-proof `safeRenderLines`/`safeTuiComponent` wrappers + `sanitizeTerminalInlineText` across footer & Quiet TUI + `npm run check:pin`), lowers pre-cache EPR thresholds (`bash >= 2 KiB`, `codemode >= 6 KiB` with `1,600 B` inline budget & 30% reduction guard), adds canonical recursive `stableStringify` + `ask_user_question` fold exemption + `cmd:<650B` zero-fault guard, and introduces **HeadSnap-aware SafeSunk paging** (sunk `thinking` at age>=1, `callArg` piggyback at age>=4, full-prefix HeadSnap piggyback on flushes, and zero-bust HeadSnap inline EPR projection for `>=3 KiB` tool results).
+Modularizes `v4-paging.ts` into `extensions/{paging-gate,paging-provenance,tui-safe}.ts` (crash-proof `safeRenderLines`/`safeTuiComponent` wrappers + `sanitizeTerminalInlineText` across footer & Quiet TUI + `npm run check:pin`), lowers HeadSnap pre-cache EPR thresholds (`bash >= 3 KiB`, `codemode >= 4 KiB` with `1,600`-char inline budget & >=40% reduction guard), adds canonical recursive `stableStringify` + `ask_user_question` fold exemption + `cmd:<650B` zero-fault guard, and introduces **HeadSnap-aware SafeSunk paging** (sunk `thinking` at age>=1, `callArg` piggyback at age>=4, full-prefix HeadSnap piggyback on flushes, and zero-bust HeadSnap inline EPR projection for `>=3 KiB` shell / `>=4 KiB` codemode tool results).
 
 **Single-shot Sealed Holdout-30 & Dev-30** (`node scripts/replay-v51-holdout.ts --mode prod`, `$0` API spend):
 
@@ -90,11 +92,11 @@ Standard compaction on long sessions falls into one of three traps: **no compact
 ## How It Works
 
 - **EOQ sawtooth folding & `[m]` meter** — enforces a 15% working-memory floor (EOQ-raised when cheaper on 200k–1M windows), folds inline via `compact_context` with 4-anchor summaries, guards a protected hot tail, and prevents compaction livelocks (`LL!`) and `>=92%` overflow emergencies.
-- **Cache-aware LazySweep + free sweeps** — rent-or-buy scheduler batches cold paging only when break-even is reached, plus **Idle-TTL Bayesian free sweeps** when provider cache TTLs expire (DeepSeek exempt) and **post-compact piggyback sweeps** right after a fold.
-- **Full-spectrum lossless paging** — pages bulky non-error `toolResult`s (`#obs_NNN`), cold `toolCall` arguments (`#call_NNN` for `codemode`/`write`/`edit`), cold images, and prunes cold `thinking` blocks. Edit-aware supersession (including single-file `codemode` reads/writes and shell mutations) evicts stale snapshots early while pinning faulted refs; `read_ref` recalls anything verbatim.
+- **Cache-aware LazySweep + free sweeps** — rent-or-buy scheduler batches cold paging only when break-even is reached, plus **Idle-TTL Bayesian free sweeps** when provider cache TTLs expire (DeepSeek exempt), **post-compact piggyback sweeps** right after a fold, and **HeadSnap-aware SafeSunk paging** (sunk thinking/call-arg piggyback + full-prefix HeadSnap piggyback + zero-bust inline EPR for `>=3 KiB` shell / `>=4 KiB` codemode tool results).
+- **Full-spectrum lossless paging** — pages bulky non-error `toolResult`s (`#obs_NNN`), cold `toolCall` arguments (`#call_NNN` for `codemode`/`write`/`edit`), cold images, and prunes cold `thinking` blocks. Edit-aware supersession (including single-file `codemode` reads/writes and shell mutations) evicts stale snapshots early while pinning faulted refs; `read_ref` recalls anything verbatim. The paging core is split into pure `paging-gate.ts` / `paging-provenance.ts` modules with crash-proof `tui-safe.ts` rendering wrappers and `npm run check:pin` install auditing.
 - **Zero-bloat runtime fast path** — content-verified `WeakMap` caches, deferred disk writes (**0** mid-turn I/O), and `O(1)/O(Δ)` session sync keep per-turn overhead near ~1 ms.
 - **Scoped exploration & handoffs** — `/frame open|return` and automatic topic-shift consolidation fold finished exploration spans cleanly; `/handoff` compiles a repo-verified baton for the next session with zero new tool schemas.
-- **Native cross-session memory (`~/.pi/agent/memory`)** — zero-dependency markdown+YAML store with **0** startup prompt bloat and **0** external binaries: 4 durable categories (`user`, `feedback`, `project`, `reference`), 12-rule secret scanner, SHA-256/`#symbol` staleness verification & `git mv` tracking, BM25F + MMR/AMIE retrieval, struggle-gate recall, GovMem candidate review, and background multi-machine git sync.
+- **Native cross-session memory (`~/.pi/agent/memory`)** — zero-dependency markdown+YAML store with **0** startup prompt bloat and **0** external binaries: 4 durable categories (`user`, `feedback`, `project`, `reference`), 12-rule secret scanner, SHA-256/`#symbol` staleness verification & `git mv` tracking, BM25F + MMR/AMIE retrieval, struggle-gate recall, GovMem candidate review, and background multi-machine git sync with rewrite-safe and bounded push-race retry. v6.21 adds worktree-canonical repo identity + read-only layered base store, suggestion-only stale-memory maintenance (`memoryAction` verify/archive), session-audit fixes (first-parent HEAD root, exact-name slug matching, nested edit/write counting, bounded ledger caps), and sanitized footer/Quiet TUI rendering.
 
 ---
 
