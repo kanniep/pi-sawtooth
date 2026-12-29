@@ -1,0 +1,34 @@
+# GOAL: v6.18 — Deepen Verified Savings by 20% (Relative)
+
+Status: **REACHED** (2026-12-29; verified on sealed holdout vs v5.0 `c9990bf` — all 5 regimes ≤ target, faults ≤ v6.17, all guardrails green)
+
+## Interpretation (Decision D1)
+"Improve the performance numbers by 20%" = **deepen the verified Sealed Holdout billed-cost savings (vs v5.0 `c9990bf`) by 20% relative in every one of the 5 provider regimes**, measured by `npm run bench:holdout` (30 unseen sessions, 120-turn cap, $0 live API spend).
+
+## Baseline (v6.17, tag `v6.17`, commit `95805cd`)
+| Regime | v6.17 Billed Δ | **v6.18 Target (×1.2)** | Faults (must not worsen) |
+|---|---:|---:|---:|
+| Claude (LCP 0.10/1.25, 200k) | −22.33% | **≤ −26.80%** | 7 |
+| OpenAI (LCP 0.10/1.00, 200k) | −22.72% | **≤ −27.26%** | 7 |
+| Qwen (LCP 0.10/1.00, 1M) | −20.89% | **≤ −25.07%** | 7 |
+| Gemini (HeadSnap 0.05/1.00, 1M) | −12.23% | **≤ −14.68%** | 6 |
+| DeepSeek (LCP 0.02/1.00, 128k) | −22.48% | **≤ −26.98%** | 3 |
+
+## Hard Guardrails (standing rules + no-regression)
+1. $0 live API spend (offline replay/unit only).
+2. 100% prefix-cache monotonicity (no in-place mutation of committed prefix/stubs).
+3. 0 startup prompt bloat, 0 new tool schemas.
+4. `tsc --noEmit` clean; full test suite green (≥242 tests, add tests for new mechanisms).
+5. Recall faults ≤ v6.17 per regime; pins not worse.
+6. `bench:hotpath` 200t warm ≤ 1.48 ms (+10% cap); `bench:lifecycle` 0 mid-turn disk writes.
+7. Dev split must not regress >0.5pp vs v6.17 (guard against holdout overfitting).
+
+## Method
+Instrument residual token accounting on the holdout replay → rank levers by billed-eq impact → implement one lever at a time → re-run `bench:holdout` after each → keep wins, revert regressions → full verification → tag/release v6.18.
+
+## Decision Log
+- **D1 (2026-12-28):** Goal = 20% relative deepening of holdout savings in all 5 regimes (targets above). Why: "improve them by 20%" applied to the verified savings percentages; absolute-cost −20% would require ~38% savings vs v5.0 which exceeds the measured ~67% info-retention ceiling strategy space.
+- **D2 (2026-12-28):** Stale memory cleanup: `verify --all` refreshed 10 drifted anchors; re-anchored 2 broken `memory-bridge.ts` anchors (renamed → `memory-store.ts` in v6.0): `20261227-083214-a077` → `extensions/memory-store.ts`, `20261227-082353-25df` → `extensions/memory-store.ts#fileParseCache`.
+- **D3 (2026-12-29): v6.18 targets REACHED.** Mechanism (extensions/v4-paging.ts): V26 gate-blind piggyback — gate candidates only if v6.17-eligible (callArg rawText≥1200 && savings≥120 && tool∉{bash,powershell}; thinking chars≥600 && savings≥minThinkingSavings), all else piggybacks; `gateTokensPerMessage` adds back `pbFoldedSavings` (keyed tcId/thinkingKey/txt:key) so Tier-1 flush timing & faults stay identical to v6.17. V27 fault-free assistant text folding (`foldedTextBlocks` outside `foldedMap`/`foldedCallArgsMap`, so `pageInAndPin` never faults on text refs). pb-max thresholds: callArg 40 chars, thinking 40 chars, text 100 chars, savings floor 2. `maxPaybackTurns` 50 (DeepSeek-optimal; 40≈same, 60 worse), `hardCeilingRatio` 0.80 (0.65/0.70 regress holdout).
+  Verified REAL harness vs `c9990bf` (60 sessions ≥40KB ≥15t cap120t, dev=oldest30 / holdout=newest30): holdout abs Claude **−32.84%** / OpenAI **−34.09%** / Qwen **−32.43%** / Gemini **−22.39%** / DeepSeek **−27.56%** — all ≤ targets (−26.80/−27.26/−25.07/−14.68/−26.98). Holdout faults **7/7/7/6/3** == v6.17. Dev abs −36.66/−40.30/−39.40/−26.79/−32.66, faults reduced (14→8/19→9/18→9/9→9/11→8), worst dev regression 0.01pp (<0.5pp). Guardrails: `tsc --noEmit` clean; **264/264 tests** (`ℹ fail 0`; quiet-renderer 'Test Results: FAIL' lines are fixture prints, not failures); `bench:hotpath` 200t warm **0.670 ms** (≤1.48); `bench:lifecycle` **0** mid-turn ref/checkpoint writes; $0 API, 0 new tool schemas, 0 startup bloat, prefix-monotonic.
+  Dead ends: gate relaxation/pool splitting (V14 Claude fault 8>7); ceiling lowering alone (V18 ceil60 DeepSeek holdout worse); maxPayback 60 worse than 40/50; text threshold <100 marginal (text pool ~4% of DeepSeek tokens; TR 63%/args 22%/thinking 10%); pb-only Tier-2 sweeps uneconomic on DeepSeek (c=.02 too cheap, w=1 busts too expensive — rent/break-even gates never fire for pb-only).

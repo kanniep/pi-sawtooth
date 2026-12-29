@@ -94,7 +94,7 @@ export interface PagingConfig {
 
 export const DEFAULT_PAGING_CONFIG: PagingConfig = {
 	schedulingPolicy: "lazysweep",
-	maxPaybackTurns: 20,
+	maxPaybackTurns: 50,
 	hotWindowTurns: 8,
 	minHotWindowTurns: 2,
 	supersededHotTurns: 2,
@@ -237,7 +237,7 @@ export interface PageInResult {
 	imageBlock?: { type: "image"; data: string; mimeType: string };
 }
 
-export type FoldedCallArgField = "code" | "content" | "edits" | "edit_flat";
+export type FoldedCallArgField = "code" | "content" | "edits" | "edit_flat" | "command";
 
 export interface FoldedCallArgEntry {
 	refId: string;
@@ -267,6 +267,10 @@ export interface PagingCheckpoint {
 	paidCallArgRent?: Record<string, number>;
 	/** Accumulated LazySweep rent p_i per unswept cold assistant thinking message. */
 	paidThinkingRent?: Record<string, number>;
+	/** Piggyback-folded savings by tcId / thinking key (gate-blind add-back for flush-timing parity). */
+	pbSavings?: Record<string, number>;
+	/** Piggyback-folded assistant text blocks (key -> handle). */
+	foldedTextBlocks?: Record<string, string>;
 	/** Last mutation sequence number per canonical workspace path. */
 	lastMutationSeq?: Record<string, number>;
 	/** Monotonic workspace mutation epoch (bumped on successful edit/write). */
@@ -277,7 +281,8 @@ export interface PagingCheckpoint {
 
 const MESSAGE_FRAMING_TOKENS = 4;
 const IMAGE_ESTIMATED_TOKENS = 1_200;
-const MIN_FOLDABLE_CALL_ARG_CHARS = 1_200;
+const MIN_FOLDABLE_CALL_ARG_CHARS = 40;
+const MIN_FOLDABLE_TEXT_CHARS = 100;
 const MAX_MANIFEST_ENTRIES = 250;
 const MAX_RESIDENT_REFS = 300;
 const SHELL_ERROR_RE = /\b(?:command exited with code|exit code:)\s+[1-9]\d*\b/i;
@@ -992,6 +997,10 @@ function extractFoldableCallArg(block: Record<string, unknown>, cwd?: string): F
 		field = "code";
 		rawText = args.code;
 		summaryTarget = extractCodeSummaryTarget(redactSecrets(args.code).text);
+	} else if ((toolName === "bash" || toolName === "powershell") && typeof args.command === "string" && args.command.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
+		field = "command";
+		rawText = args.command;
+		summaryTarget = args.command.trim().split("\n")[0]!.replace(/\s+/g, " ").slice(0, 48) || "shell";
 	} else if (toolName === "write" && typeof args.content === "string" && args.content.length >= MIN_FOLDABLE_CALL_ARG_CHARS) {
 		field = "content";
 		rawText = args.content;
@@ -1025,6 +1034,8 @@ function applyFoldedCallArgToBlock(block: Record<string, unknown>, entry: Folded
 	let nextArgs: Record<string, unknown>;
 	if (entry.field === "code") {
 		nextArgs = { ...args, code: `// ${entry.handle}` };
+	} else if (entry.field === "command") {
+		nextArgs = { ...args, command: entry.handle };
 	} else if (entry.field === "content") {
 		nextArgs = { ...args, content: entry.handle };
 	} else if (entry.field === "edits") {
@@ -1046,7 +1057,7 @@ function atomicWriteText(filePath: string, content: string): void {
 
 // ---- VirtualPagingEngine (L3 Store + L2 Manifest + Monotonic foldedMap) ---- //
 
-const MIN_FOLDABLE_THINKING_CHARS = 600;
+const MIN_FOLDABLE_THINKING_CHARS = 40;
 
 interface FoldableThinkingInfo {
 	key: string;
@@ -1086,8 +1097,12 @@ function extractFoldableAssistantThinking(msg: PagingMessageLike): FoldableThink
 	return { key, thinkingChars };
 }
 
+function textBlockKey(text: string): string {
+	return `txt:${createHash("sha256").update(text.slice(0, 256) + ":" + text.length).digest("hex").slice(0, 16)}`;
+}
+
 interface ColdCandidate {
-	kind: "toolResult" | "toolCall" | "thinking";
+	kind: "toolResult" | "toolCall" | "thinking" | "text";
 	index: number;
 	toolCallId: string;
 	/** Unique key in paidRent ("<toolCallId>", "call:<toolCallId>", or "think:<key>"). */
@@ -1095,6 +1110,8 @@ interface ColdCandidate {
 	ref?: RefRecord;
 	callArg?: FoldableCallArgInfo;
 	thinkingKey?: string;
+	textKey?: string;
+	textRaw?: string;
 	savingsTokens: number;
 	retainedAfterTokens: number;
 }
@@ -1107,6 +1124,8 @@ export class VirtualPagingEngine {
 	private foldedMap: Record<string, string> = {};
 	private foldedCallArgsMap: Record<string, FoldedCallArgEntry> = {};
 	private foldedThinkingKeys: Record<string, true> = {};
+	/** Monotonic map of piggyback-folded long assistant text blocks (key -> lossless stub handle). */
+	private foldedTextBlocks: Record<string, string> = {};
 	private pinnedArtifacts = new Set<string>();
 	private refs: Record<string, RefRecord> = {};
 	private toolCallToRef: Record<string, string> = {};
@@ -1117,6 +1136,9 @@ export class VirtualPagingEngine {
 	private paidRent: Record<string, number> = {};
 	private paidCallArgRent: Record<string, number> = {};
 	private paidThinkingRent: Record<string, number> = {};
+	/** Savings folded via piggyback (keyed by tcId / thinking key). Added back for gate pricing so
+	 * flush timing stays identical to the pre-piggyback engine (piggybacks are gate-blind). */
+	private pbFoldedSavings = new Map<string, number>();
 	private lastMutationSeq: Record<string, number> = {};
 	private workspaceEpoch = 0;
 	private cwd?: string;
@@ -1250,6 +1272,10 @@ export class VirtualPagingEngine {
 				raw.paidCallArgRent && typeof raw.paidCallArgRent === "object" ? { ...raw.paidCallArgRent } : {};
 			this.paidThinkingRent =
 				raw.paidThinkingRent && typeof raw.paidThinkingRent === "object" ? { ...raw.paidThinkingRent } : {};
+			this.pbFoldedSavings =
+				raw.pbSavings && typeof raw.pbSavings === "object" ? new Map(Object.entries(raw.pbSavings as Record<string, number>)) : new Map();
+			this.foldedTextBlocks =
+				raw.foldedTextBlocks && typeof raw.foldedTextBlocks === "object" ? { ...raw.foldedTextBlocks } : {};
 			this.lastMutationSeq = raw.lastMutationSeq && typeof raw.lastMutationSeq === "object" ? { ...raw.lastMutationSeq } : {};
 			this.workspaceEpoch = typeof raw.workspaceEpoch === "number" ? raw.workspaceEpoch : 0;
 			this.rebuildLookupIndices();
@@ -1283,6 +1309,8 @@ export class VirtualPagingEngine {
 			paidRent: { ...this.paidRent },
 			...(Object.keys(this.paidCallArgRent).length > 0 ? { paidCallArgRent: { ...this.paidCallArgRent } } : {}),
 			...(Object.keys(this.paidThinkingRent).length > 0 ? { paidThinkingRent: { ...this.paidThinkingRent } } : {}),
+			...(this.pbFoldedSavings.size > 0 ? { pbSavings: Object.fromEntries(this.pbFoldedSavings) } : {}),
+			...(Object.keys(this.foldedTextBlocks).length > 0 ? { foldedTextBlocks: { ...this.foldedTextBlocks } } : {}),
 			lastMutationSeq: { ...this.lastMutationSeq },
 			workspaceEpoch: this.workspaceEpoch,
 		};
@@ -1735,6 +1763,9 @@ export class VirtualPagingEngine {
 			const blk = item as Record<string, unknown>;
 			if (blk.type === "toolCall" && typeof blk.id === "string" && Object.prototype.hasOwnProperty.call(foldedMap, blk.id)) {
 				foldedSig += `${blk.id}:${foldedMap[blk.id]!.refId};`;
+			} else if (blk.type === "text" && typeof blk.text === "string" && blk.text.length >= MIN_FOLDABLE_TEXT_CHARS) {
+				const key = textBlockKey(blk.text);
+				if (Object.prototype.hasOwnProperty.call(this.foldedTextBlocks, key)) foldedSig += `txt:${key};`;
 			}
 		}
 		if (!foldedSig) return { projected: msg, changed: false };
@@ -1750,6 +1781,13 @@ export class VirtualPagingEngine {
 			}
 			const blk = item as Record<string, unknown>;
 			if (stripThinking && blk.type === "thinking") continue;
+			if (blk.type === "text" && typeof blk.text === "string" && blk.text.length >= MIN_FOLDABLE_TEXT_CHARS) {
+				const handle = this.foldedTextBlocks[textBlockKey(blk.text)];
+				if (handle) {
+					mapped.push({ ...blk, text: handle });
+					continue;
+				}
+			}
 			if (blk.type === "toolCall" && typeof blk.id === "string" && Object.prototype.hasOwnProperty.call(foldedMap, blk.id)) {
 				mapped.push(applyFoldedCallArgToBlock(blk, foldedMap[blk.id]!));
 			} else {
@@ -1767,7 +1805,30 @@ export class VirtualPagingEngine {
 		return { projected, changed: true };
 	}
 
-	private commitCallArgFold(info: FoldableCallArgInfo): FoldedCallArgEntry {
+	/** Fold one piggyback candidate (sub-threshold call arg / thinking). Returns true if newly folded. */
+	private foldPiggyback(pb: ColdCandidate): boolean {
+		if (pb.kind === "thinking" && pb.thinkingKey) {
+			if (this.foldedThinkingKeys[pb.thinkingKey]) return false;
+			this.foldedThinkingKeys[pb.thinkingKey] = true;
+			this.pbFoldedSavings.set(pb.thinkingKey, pb.savingsTokens);
+			return true;
+		}
+		if (pb.kind === "toolCall" && pb.callArg) {
+			if (Object.prototype.hasOwnProperty.call(this.foldedCallArgsMap, pb.toolCallId)) return false;
+			this.commitCallArgFold(pb.callArg);
+			this.pbFoldedSavings.set(pb.toolCallId, pb.savingsTokens);
+			return true;
+		}
+		if (pb.kind === "text" && pb.textKey && pb.textRaw !== undefined) {
+			if (Object.prototype.hasOwnProperty.call(this.foldedTextBlocks, pb.textKey)) return false;
+			this.commitTextFold(pb.textKey, pb.textRaw);
+			this.pbFoldedSavings.set(pb.textKey, pb.savingsTokens);
+			return true;
+		}
+		return false;
+	}
+
+	private createFoldRef(info: FoldableCallArgInfo): { refId: string; handle: string } {
 		const seq = this.nextRefSeq++;
 		const refId = formatCallRefId(seq);
 		const filePath = join(this.refsDir, `${refId}.txt`);
@@ -1816,6 +1877,11 @@ export class VirtualPagingEngine {
 			timestamp,
 		});
 
+		return { refId, handle };
+	}
+
+	private commitCallArgFold(info: FoldableCallArgInfo): FoldedCallArgEntry {
+		const { refId, handle } = this.createFoldRef(info);
 		const entry: FoldedCallArgEntry = {
 			refId,
 			toolName: info.toolName,
@@ -1824,6 +1890,21 @@ export class VirtualPagingEngine {
 		};
 		this.foldedCallArgsMap[info.toolCallId] = entry;
 		return entry;
+	}
+
+	/** Piggyback-only fold of a long assistant text block (fault-free: not in foldedMap/foldedCallArgsMap). */
+	private commitTextFold(key: string, rawText: string): void {
+		const summaryTarget = rawText.trim().split("\n")[0]!.replace(/\s+/g, " ").slice(0, 48) || "text";
+		const { handle } = this.createFoldRef({
+			toolCallId: key,
+			toolName: "assistant_text",
+			field: "content",
+			rawText,
+			summaryTarget,
+			lines: rawText.length === 0 ? 0 : rawText.split("\n").length,
+			bytes: Buffer.byteLength(rawText, "utf8"),
+		});
+		this.foldedTextBlocks[key] = handle;
 	}
 
 	/**
@@ -1878,6 +1959,7 @@ export class VirtualPagingEngine {
 		hotTurnsOverride?: number,
 	): {
 		candidates: ColdCandidate[];
+		piggybacks: ColdCandidate[];
 		coldTokensB: number;
 		suffixTokensS: number;
 		totalTokens: number;
@@ -1887,6 +1969,9 @@ export class VirtualPagingEngine {
 		const cpt = runtime.charsPerToken ?? 3.8;
 		const len = messages.length;
 		const projectedTokensPerMessage = new Array<number>(len);
+		// Gate-blind view: piggyback folds added back so gate pricing / hot window / flush timing
+		// stay identical to the pre-piggyback engine.
+		const gateTokensPerMessage = new Array<number>(len);
 		const activeToolCallIds = new Set<string>();
 		const activeThinkingKeys = new Set<string>();
 		const errorToolCallIds = new Set<string>();
@@ -1916,16 +2001,28 @@ export class VirtualPagingEngine {
 				if (thinkInfo) activeThinkingKeys.add(thinkInfo.key);
 			}
 			let tok: number;
+			let gateAdd = 0;
 			if (m.role === "toolResult" && m.toolCallId && Object.prototype.hasOwnProperty.call(this.foldedMap, m.toolCallId)) {
 				tok = MESSAGE_FRAMING_TOKENS + estimateTextTokens(this.foldedMap[m.toolCallId]!, cpt);
 			} else if (m.role === "assistant") {
 				const proj = this.projectAssistantMessage(m);
 				tok = estimateMessageTokens(proj.projected, cpt);
+				if (this.pbFoldedSavings.size > 0 && Array.isArray(m.content)) {
+					const ti = extractFoldableAssistantThinking(m);
+					if (ti) gateAdd += this.pbFoldedSavings.get(ti.key) ?? 0;
+					for (const item of m.content) {
+						if (!item || typeof item !== "object") continue;
+						const blk = item as Record<string, unknown>;
+						if (blk.type === "toolCall" && typeof blk.id === "string") gateAdd += this.pbFoldedSavings.get(blk.id) ?? 0;
+						else if (blk.type === "text" && typeof blk.text === "string" && blk.text.length >= MIN_FOLDABLE_TEXT_CHARS) gateAdd += this.pbFoldedSavings.get(textBlockKey(blk.text)) ?? 0;
+					}
+				}
 			} else {
 				tok = estimateMessageTokens(m, cpt);
 			}
 			projectedTokensPerMessage[i] = tok;
-			totalTokens += tok;
+			gateTokensPerMessage[i] = tok + gateAdd;
+			totalTokens += tok + gateAdd;
 		}
 		const hotTurns = hotTurnsOverride ?? this.config.hotWindowTurns;
 		const hotRatio = hotRatioOverride ?? this.config.hotWindowMaxRatio;
@@ -1936,7 +2033,7 @@ export class VirtualPagingEngine {
 					? Math.floor(runtime.contextWindow * hotRatio)
 					: undefined;
 		const hotStartIdx = computeHotStartIndex(messages, hotTurns, {
-			projectedTokensPerMessage,
+			projectedTokensPerMessage: gateTokensPerMessage,
 			maxHotTokens,
 			minHotTurns: Math.min(hotTurns, Math.max(1, this.config.minHotWindowTurns)),
 		});
@@ -1950,6 +2047,7 @@ export class VirtualPagingEngine {
 		const scanLimit = Math.max(hotStartIdx, supersededHotStartIdx);
 
 		const candidates: ColdCandidate[] = [];
+		const piggybacks: ColdCandidate[] = [];
 		const earlyBand: ColdCandidate[] = [];
 
 		const thinkingBilled = runtime.thinkingBilledInPrompt !== false;
@@ -1961,8 +2059,8 @@ export class VirtualPagingEngine {
 					const thinkInfo = extractFoldableAssistantThinking(msg);
 					if (thinkInfo && !Object.prototype.hasOwnProperty.call(this.foldedThinkingKeys, thinkInfo.key)) {
 						const savingsTokens = Math.ceil(thinkInfo.thinkingChars / cpt);
-						if (savingsTokens >= minThinkingSavings) {
-							candidates.push({
+						if (savingsTokens >= minThinkingSavings || savingsTokens >= 2) {
+							const tc: ColdCandidate = {
 								kind: "thinking",
 								index: i,
 								toolCallId: thinkInfo.key,
@@ -1970,7 +2068,9 @@ export class VirtualPagingEngine {
 								thinkingKey: thinkInfo.key,
 								savingsTokens,
 								retainedAfterTokens: 0,
-							});
+							};
+							if (thinkInfo.thinkingChars >= 600 && savingsTokens >= minThinkingSavings) candidates.push(tc);
+							else piggybacks.push(tc);
 						}
 					}
 				}
@@ -1986,8 +2086,8 @@ export class VirtualPagingEngine {
 					const rawTok = estimateTextTokens(info.rawText, cpt);
 					const stubTok = estimateTextTokens(previewHandle, cpt) + 4;
 					const savingsTokens = Math.max(0, rawTok - stubTok);
-					if (savingsTokens < this.config.minFoldableTokens) continue;
-					candidates.push({
+					if (savingsTokens < 2) continue;
+					const cc: ColdCandidate = {
 						kind: "toolCall",
 						index: i,
 						toolCallId: info.toolCallId,
@@ -1995,7 +2095,24 @@ export class VirtualPagingEngine {
 						callArg: info,
 						savingsTokens,
 						retainedAfterTokens: 0,
-					});
+					};
+					const gateEligible =
+						info.rawText.length >= 1_200 &&
+						savingsTokens >= this.config.minFoldableTokens &&
+						info.toolName !== "bash" &&
+						info.toolName !== "powershell";
+					if (gateEligible) candidates.push(cc);
+					else piggybacks.push(cc);
+				}
+				for (const item of msg.content) {
+					if (!item || typeof item !== "object") continue;
+					const blk = item as Record<string, unknown>;
+					if (blk.type !== "text" || typeof blk.text !== "string" || blk.text.length < MIN_FOLDABLE_TEXT_CHARS) continue;
+					const key = textBlockKey(blk.text);
+					if (Object.prototype.hasOwnProperty.call(this.foldedTextBlocks, key)) continue;
+					const savingsTokens = Math.max(0, Math.ceil(blk.text.length / cpt) - 30);
+					if (savingsTokens < 2) continue;
+					piggybacks.push({ kind: "text", index: i, toolCallId: key, rentKey: `text:${key}`, textKey: key, textRaw: blk.text, savingsTokens, retainedAfterTokens: 0 });
 				}
 				continue;
 			}
@@ -2066,7 +2183,7 @@ export class VirtualPagingEngine {
 				// LCP caches (Qwen, Claude, OpenAI): compute exact retained suffix A_t(c_j) from each candidate onward.
 				const suffixRawFrom = new Array<number>(messages.length + 1).fill(0);
 				for (let i = messages.length - 1; i >= earliestIdx; i--) {
-					suffixRawFrom[i] = suffixRawFrom[i + 1]! + projectedTokensPerMessage[i]!;
+					suffixRawFrom[i] = suffixRawFrom[i + 1]! + gateTokensPerMessage[i]!;
 				}
 				let coldFromJ = 0;
 				for (let j = candidates.length - 1; j >= 0; j--) {
@@ -2078,7 +2195,8 @@ export class VirtualPagingEngine {
 			}
 		}
 
-		return { candidates, coldTokensB, suffixTokensS, totalTokens, activeToolCallIds, activeThinkingKeys };
+		if (piggybacks.length > 1) piggybacks.sort((a, b) => a.index - b.index);
+		return { candidates, piggybacks, coldTokensB, suffixTokensS, totalTokens, activeToolCallIds, activeThinkingKeys };
 	}
 
 	public projectMessages<T extends PagingMessageLike>(
@@ -2226,6 +2344,14 @@ export class VirtualPagingEngine {
 				reclaimedTokens += c.savingsTokens;
 				foldedInBatch += 1;
 			}
+			const pbStartIdx = analysis.candidates[sweepStart]?.index ?? 0;
+			for (const pb of analysis.piggybacks) {
+				if (pb.index < pbStartIdx) continue;
+				if (this.foldPiggyback(pb)) {
+					reclaimedTokens += pb.savingsTokens;
+					foldedInBatch += 1;
+				}
+			}
 			if (this.config.schedulingPolicy === "lazysweep" && sweepStart > 0 && shouldAccrueRent) {
 				const r = Math.max(0.005, Math.min(1, Number.isFinite(runtime.cachePriceRatio) ? runtime.cachePriceRatio : 0.05));
 				for (let i = 0; i < sweepStart; i++) {
@@ -2335,6 +2461,13 @@ export class VirtualPagingEngine {
 			}
 			reclaimedTokens += c.savingsTokens;
 			foldedInBatch += 1;
+		}
+
+		for (const pb of analysis.piggybacks) {
+			if (this.foldPiggyback(pb)) {
+				reclaimedTokens += pb.savingsTokens;
+				foldedInBatch += 1;
+			}
 		}
 
 		if (foldedInBatch > 0) {
