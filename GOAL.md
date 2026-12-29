@@ -9,6 +9,8 @@ Status: **REACHED** (2026-12-29; verified on sealed holdout vs v5.0 `c9990bf` �
 > **Follow-on v6.21 (`4a15c99`, 2026-12-29):** Memory, sync, session-audit & paging/TUI hardening rollup — worktree-canonical repo identity + layered base store, suggestion-only `memoryAction` stale-memory maintenance, non-fast-forward sync push-race self-heal, subtree-merge slug & codemode nested-edit GovMem fixes, payload-only 600-char ledger cap, `v4-paging` modularization & `tui-safe` isolation. **284/284** tests. See VERSIONS.md.
 >
 > **Follow-on v6.23 (`82d845e`, 2026-12-29):** Live running round status in footer row 3 + compact round-summary line (shared formatter, 1s tick, plain text; drops duplicated in/out tokens, absolute cacheRead, and cache+write; clears on settle/shutdown). Display-only: **0** prompt tokens, **0** tool schemas, no engine change. **287/287** tests. See VERSIONS.md.
+>
+> **Follow-on v6.24 (`0bf4604`, 2026-12-29):** Assistant text blocks are never folded into paging handles — removed all assistant-text folding paths while keeping thinking/tool-call/tool-result folding; legacy `foldedTextBlocks` checkpoints ignored. **289/289** tests. See VERSIONS.md.
 
 ## Interpretation (Decision D1)
 "Improve the performance numbers by 20%" = **deepen the verified Sealed Holdout billed-cost savings (vs v5.0 `c9990bf`) by 20% relative in every one of the 5 provider regimes**, measured by `npm run bench:holdout` (30 unseen sessions, 120-turn cap, $0 live API spend).

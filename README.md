@@ -4,7 +4,7 @@
 
 `pi-sawtooth` is a self-managed context extension for [Pi](https://github.com/earendil-works/pi-mono). It keeps long coding sessions on a **15% working-memory budget floor** (EOQ may raise it on 1M/200k windows when cheaper) while protecting your provider's prompt cache — so compacting context actually *saves* money and turns instead of quietly costing more.
 
-**Current release: v6.23** (287/287 tests; sealed holdout −30.55% to −40.29% vs v5.0).
+**Current release: v6.24** (289/289 tests; sealed holdout −30.55% to −40.29% vs v5.0).
 
 > See [VERSIONS.md](./VERSIONS.md) and [GitHub Releases](https://github.com/kanniep/pi-sawtooth/releases) for release history.
 
@@ -47,7 +47,7 @@ Measured with `scripts/measure-vs-stock.ts` using exact per-turn billed pricing 
 | Hot-path projection (200t / 300t warm) | **0.89 ms** (`5.10x`) / **1.41 ms** (`4.69x`), **−95.8%** checkpoint bytes |
 | Extension hook latency (200t stress) | `tool_result` **0.23 ms** p50, `turn_end` **0.65 ms** p50, **0** mid-turn disk writes |
 | Native memory store | **100%** morphological & identifier recall, **5.29 ms** load+verify, **0** external binaries |
-| Test suite & typecheck | **287 / 287** passing (262 sawtooth + 25 quiet), **0** TypeScript errors |
+| Test suite & typecheck | **289 / 289** passing (264 sawtooth + 25 quiet), **0** TypeScript errors |
 
 ### v6.18–v6.20 — Deeper Fault-Free Savings + Quiet TUI
 
