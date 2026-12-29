@@ -1,3 +1,4 @@
+import { agentDir, atomicWriteText } from "./lib.ts";
 /**
  * pi-sawtooth Tier-2 Track B1 — Sharded Cross-Session BM25 Record (PLAN.md Phase 2).
  *
@@ -10,27 +11,13 @@
  */
 
 import { createHash } from "node:crypto";
-import {
-	existsSync,
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	realpathSync,
-	renameSync,
-	statSync,
-	writeFileSync,
-} from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { resolveWorkspaceIdentity } from "./repo-identity.ts";
 import { redactSecrets } from "./secret-scan.ts";
 
 // ---- 2.1 Worktree-Aware Project Key Resolution ---- //
-
-function agentDir(): string {
-	// Read at call time (never cached at module load): --agent-dir sets PI_CODING_AGENT_DIR late.
-	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-}
 
 function slugify(name: string): string {
 	const s = name
@@ -267,12 +254,6 @@ interface ShardFile {
 	version: number;
 	sessionId: string;
 	docs: ProjectRecordDoc[];
-}
-
-function atomicWriteText(filePath: string, content: string): void {
-	const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-	writeFileSync(tmp, content, "utf8");
-	renameSync(tmp, filePath);
 }
 
 export interface SearchOptions {

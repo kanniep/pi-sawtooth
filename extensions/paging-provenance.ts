@@ -4,7 +4,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { renameSync, writeFileSync } from "node:fs";
+
 import { redactSecrets } from "./secret-scan.ts";
 import { extractTextAndMedia, type FoldedCallArgEntry, type FoldedCallArgField, type PagingMessageLike, type PagingTextBlock } from "./v4-paging.ts";
 
@@ -357,11 +357,7 @@ export function applyFoldedCallArgToBlock(block: Record<string, unknown>, entry:
 	return { ...rest, arguments: nextArgs };
 }
 
-export function atomicWriteText(filePath: string, content: string): void {
-	const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-	writeFileSync(tmp, content, "utf8");
-	renameSync(tmp, filePath);
-}
+export { atomicWriteText } from "./lib.ts";
 
 // ---- VirtualPagingEngine (L3 Store + L2 Manifest + Monotonic foldedMap) ---- //
 

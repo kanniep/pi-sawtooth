@@ -1,3 +1,4 @@
+import { atomicWriteText } from "./lib.ts";
 /**
  * pi-sawtooth Continuity Types, Validation, /handoff Packet & U-Curve Reset Advisor (v5.5).
  *
@@ -10,15 +11,7 @@
  */
 
 import { createHash } from "node:crypto";
-import {
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	renameSync,
-	rmdirSync,
-	statSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tokenizeCodeQuery } from "./project-record.ts";
 import {
@@ -368,13 +361,6 @@ function withLock<T>(lockPath: string, fn: () => T): T {
 		}
 	}
 	throw new Error(`Ledger lock not acquired: ${lockPath}`);
-}
-
-function atomicWriteText(filePath: string, content: string): void {
-	mkdirSync(dirname(filePath), { recursive: true });
-	const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-	writeFileSync(tmp, content, "utf8");
-	renameSync(tmp, filePath);
 }
 
 export interface AppendResult {

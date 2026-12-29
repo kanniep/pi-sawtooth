@@ -18,9 +18,8 @@ import {
 	resolve
 } from "node:path";
 
-export function agentDir(): string {
-	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-}
+import { agentDir } from "../lib.ts";
+export { agentDir };
 
 /**
  * Resolve the native memory store root directory.

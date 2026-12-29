@@ -28,6 +28,7 @@ import {
 	computeUtilityFactor
 } from "./usage.ts";
 
+import { escapeRegex } from "../lib.ts";
 export function extractTouchedPathsFromToolCall(toolName: string, input: unknown): string[] {
 	const inp = input as { path?: unknown; code?: unknown } | null | undefined;
 	if ((toolName === "read" || toolName === "edit" || toolName === "write") && typeof inp?.path === "string") {
@@ -75,9 +76,7 @@ export function extractTouchedPathsFromToolCall(toolName: string, input: unknown
 	return [...seen];
 }
 
-export function escapeRegex(s: string): string {
-	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+export { escapeRegex };
 
 export function mentionsRepoPath(text: string, relPath: string): boolean {
 	if (!relPath || relPath.length < 3) return false;

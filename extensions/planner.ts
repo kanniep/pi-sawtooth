@@ -1,3 +1,4 @@
+import { estimateTokensMinOne as estimateTokensFromChars } from "./lib.ts";
 /**
  * Two-regime cache-aware curation planner for pi-sawtooth (pure functions; no Pi lifecycle deps).
  * Extracted from index.ts (v5.2 Phase C): tail-surgical vs sawtooth-fold, hot-tail cutoff,
@@ -51,9 +52,7 @@ export function entryTextPreview(entry: ActiveEntry): { text: string; chars: num
 	return { text: s, chars: s.length };
 }
 
-export function estimateTokensFromChars(chars: number): number {
-	return Math.max(1, Math.round(chars / 4));
-}
+export { estimateTokensFromChars };
 
 function snapCutoffBackward(entries: ActiveEntry[], idx: number): number {
 	let cutIdx = idx;

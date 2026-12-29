@@ -33,9 +33,7 @@ import {
 
 type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
-function estimateTokensFromChars(chars: number): number {
-	return Math.max(0, Math.ceil(chars / 4));
-}
+import { estimateTokensNonNeg as estimateTokensFromChars } from "./lib.ts";
 import {
 	buildStructuralStub,
 	extractRawEntryText,

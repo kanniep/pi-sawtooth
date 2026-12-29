@@ -1,3 +1,4 @@
+import { escapeRegex } from "./lib.ts";
 /**
  * Unified workspace git identity & nanosecond-stat-cached MemTrace provenance core (v5.5).
  *
@@ -313,10 +314,6 @@ function getCachedFileHash(absPath: string, needText = false): FileHashCacheEntr
 	}
 	fileHashCache.set(absPath, entry);
 	return entry;
-}
-
-function escapeRegex(s: string): string {
-	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 const AUTO_SYMBOL_STOP = new Set([

@@ -1,3 +1,4 @@
+import { isObj } from "./lib.ts";
 /**
  * Deterministic structural observation stubs (Tier 0, 0 LLM calls).
  *
@@ -17,10 +18,6 @@ export interface StructuralStubMeta {
 	id: number;
 	toolName?: string;
 	isError?: boolean;
-}
-
-function isObj(v: unknown): v is Record<string, unknown> {
-	return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /** Extract plain text from raw transcript/message content for structural inspection. */

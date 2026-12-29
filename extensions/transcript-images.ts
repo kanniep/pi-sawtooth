@@ -1,3 +1,4 @@
+import { isObj } from "./lib.ts";
 /** Image + content normalization helpers for the legacy sidecar transcript. Split from transcript.ts. */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { ImageContent, TextContent, ThinkingContent, ToolCall } from "@earendil-works/pi-ai";
@@ -12,9 +13,7 @@ export interface ImageSnapshot {
 }
 
 export type LoadImage = (path: string, snapshot?: ImageSnapshot) => ImageContent | TextContent;
-export function isObj(v: unknown): v is Record<string, unknown> {
-	return Boolean(v) && typeof v === "object" && !Array.isArray(v);
-}
+export { isObj };
 export function detectImageMime(buf: Buffer): string | null {
 	if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
 	if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
