@@ -152,7 +152,6 @@ import {
 	isGenericFallbackArtifactKey,
 	isShellErrorOutput,
 	normalizeRepoPath,
-	textBlockKey,
 } from "./paging-provenance.ts";
 
 export interface PagingRuntimeInfo {
@@ -249,8 +248,6 @@ export interface PagingCheckpoint {
 	paidThinkingRent?: Record<string, number>;
 	/** Piggyback-folded savings by tcId / thinking key (gate-blind add-back for flush-timing parity). */
 	pbSavings?: Record<string, number>;
-	/** Piggyback-folded assistant text blocks (key -> handle). */
-	foldedTextBlocks?: Record<string, string>;
 	/** Monotonic head-snapshot first-projection EPR previews (toolCallId -> receipt text). */
 	inlinePreviewMap?: Record<string, string>;
 	/** ToolResult IDs already projected at least once (preserves 100% prefix monotonicity). */
@@ -266,7 +263,6 @@ export interface PagingCheckpoint {
 const MESSAGE_FRAMING_TOKENS = 4;
 const IMAGE_ESTIMATED_TOKENS = 1_200;
 const MIN_FOLDABLE_CALL_ARG_CHARS = 40;
-const MIN_FOLDABLE_TEXT_CHARS = 100;
 const MAX_MANIFEST_ENTRIES = 250;
 const MAX_RESIDENT_REFS = 300;
 const SHELL_ERROR_RE = /\b(?:command exited with code|exit code:)\s+[1-9]\d*\b/i;
@@ -393,7 +389,7 @@ export function getMessageFingerprint(msg: PagingMessageLike): string {
 }
 
 interface ColdCandidate {
-	kind: "toolResult" | "toolCall" | "thinking" | "text";
+	kind: "toolResult" | "toolCall" | "thinking";
 	index: number;
 	toolCallId: string;
 	/** Unique key in paidRent ("<toolCallId>", "call:<toolCallId>", or "think:<key>"). */
@@ -401,8 +397,6 @@ interface ColdCandidate {
 	ref?: RefRecord;
 	callArg?: FoldableCallArgInfo;
 	thinkingKey?: string;
-	textKey?: string;
-	textRaw?: string;
 	savingsTokens: number;
 	retainedAfterTokens: number;
 }
@@ -415,8 +409,6 @@ export class VirtualPagingEngine {
 	private foldedMap: Record<string, string> = {};
 	private foldedCallArgsMap: Record<string, FoldedCallArgEntry> = {};
 	private foldedThinkingKeys: Record<string, true> = {};
-	/** Monotonic map of piggyback-folded long assistant text blocks (key -> lossless stub handle). */
-	private foldedTextBlocks: Record<string, string> = {};
 	private inlinePreviewMap: Record<string, string> = {};
 	private seenToolResultIds = new Set<string>();
 	private pendingHeadSnapPreview = new Map<string, string>();
@@ -568,8 +560,6 @@ export class VirtualPagingEngine {
 				raw.paidThinkingRent && typeof raw.paidThinkingRent === "object" ? { ...raw.paidThinkingRent } : {};
 			this.pbFoldedSavings =
 				raw.pbSavings && typeof raw.pbSavings === "object" ? new Map(Object.entries(raw.pbSavings as Record<string, number>)) : new Map();
-			this.foldedTextBlocks =
-				raw.foldedTextBlocks && typeof raw.foldedTextBlocks === "object" ? { ...raw.foldedTextBlocks } : {};
 			this.inlinePreviewMap =
 				raw.inlinePreviewMap && typeof raw.inlinePreviewMap === "object" ? { ...raw.inlinePreviewMap } : {};
 			this.seenToolResultIds = new Set(
@@ -609,7 +599,6 @@ export class VirtualPagingEngine {
 			...(Object.keys(this.paidCallArgRent).length > 0 ? { paidCallArgRent: { ...this.paidCallArgRent } } : {}),
 			...(Object.keys(this.paidThinkingRent).length > 0 ? { paidThinkingRent: { ...this.paidThinkingRent } } : {}),
 			...(this.pbFoldedSavings.size > 0 ? { pbSavings: Object.fromEntries(this.pbFoldedSavings) } : {}),
-			...(Object.keys(this.foldedTextBlocks).length > 0 ? { foldedTextBlocks: { ...this.foldedTextBlocks } } : {}),
 			...(Object.keys(this.inlinePreviewMap).length > 0 ? { inlinePreviewMap: { ...this.inlinePreviewMap } } : {}),
 			...(this.seenToolResultIds.size > 0 ? { seenToolResultIds: [...this.seenToolResultIds] } : {}),
 			lastMutationSeq: { ...this.lastMutationSeq },
@@ -1096,9 +1085,6 @@ export class VirtualPagingEngine {
 			const blk = item as Record<string, unknown>;
 			if (blk.type === "toolCall" && typeof blk.id === "string" && Object.prototype.hasOwnProperty.call(foldedMap, blk.id)) {
 				foldedSig += `${blk.id}:${foldedMap[blk.id]!.refId};`;
-			} else if (blk.type === "text" && typeof blk.text === "string" && blk.text.length >= MIN_FOLDABLE_TEXT_CHARS) {
-				const key = textBlockKey(blk.text);
-				if (Object.prototype.hasOwnProperty.call(this.foldedTextBlocks, key)) foldedSig += `txt:${key};`;
 			}
 		}
 		if (!foldedSig) return { projected: msg, changed: false };
@@ -1114,13 +1100,6 @@ export class VirtualPagingEngine {
 			}
 			const blk = item as Record<string, unknown>;
 			if (stripThinking && blk.type === "thinking") continue;
-			if (blk.type === "text" && typeof blk.text === "string" && blk.text.length >= MIN_FOLDABLE_TEXT_CHARS) {
-				const handle = this.foldedTextBlocks[textBlockKey(blk.text)];
-				if (handle) {
-					mapped.push({ ...blk, text: handle });
-					continue;
-				}
-			}
 			if (blk.type === "toolCall" && typeof blk.id === "string" && Object.prototype.hasOwnProperty.call(foldedMap, blk.id)) {
 				mapped.push(applyFoldedCallArgToBlock(blk, foldedMap[blk.id]!));
 			} else {
@@ -1150,12 +1129,6 @@ export class VirtualPagingEngine {
 			if (Object.prototype.hasOwnProperty.call(this.foldedCallArgsMap, pb.toolCallId)) return false;
 			this.commitCallArgFold(pb.callArg);
 			this.pbFoldedSavings.set(pb.toolCallId, pb.savingsTokens);
-			return true;
-		}
-		if (pb.kind === "text" && pb.textKey && pb.textRaw !== undefined) {
-			if (Object.prototype.hasOwnProperty.call(this.foldedTextBlocks, pb.textKey)) return false;
-			this.commitTextFold(pb.textKey, pb.textRaw);
-			this.pbFoldedSavings.set(pb.textKey, pb.savingsTokens);
 			return true;
 		}
 		return false;
@@ -1223,21 +1196,6 @@ export class VirtualPagingEngine {
 		};
 		this.foldedCallArgsMap[info.toolCallId] = entry;
 		return entry;
-	}
-
-	/** Piggyback-only fold of a long assistant text block (fault-free: not in foldedMap/foldedCallArgsMap). */
-	private commitTextFold(key: string, rawText: string): void {
-		const summaryTarget = rawText.trim().split("\n")[0]!.replace(/\s+/g, " ").slice(0, 48) || "text";
-		const { handle } = this.createFoldRef({
-			toolCallId: key,
-			toolName: "assistant_text",
-			field: "content",
-			rawText,
-			summaryTarget,
-			lines: rawText.length === 0 ? 0 : rawText.split("\n").length,
-			bytes: Buffer.byteLength(rawText, "utf8"),
-		});
-		this.foldedTextBlocks[key] = handle;
 	}
 
 	/**
@@ -1349,7 +1307,6 @@ export class VirtualPagingEngine {
 						if (!item || typeof item !== "object") continue;
 						const blk = item as Record<string, unknown>;
 						if (blk.type === "toolCall" && typeof blk.id === "string") gateAdd += this.pbFoldedSavings.get(blk.id) ?? 0;
-						else if (blk.type === "text" && typeof blk.text === "string" && blk.text.length >= MIN_FOLDABLE_TEXT_CHARS) gateAdd += this.pbFoldedSavings.get(textBlockKey(blk.text)) ?? 0;
 					}
 				}
 			} else {
@@ -1379,14 +1336,13 @@ export class VirtualPagingEngine {
 		const supersededHotStartIdx = computeHotStartIndex(messages, supHotTurns, {
 			minHotTurns: supHotTurns,
 		});
-		// v6.19: decouple fault-free assistant text/thinking hot windows from args/TRs.
-		// Text/thinking recall via foldedTextBlocks/foldedThinkingKeys never faults; shrinking their
+		// v6.19: decouple fault-free assistant thinking hot windows from args/TRs.
+		// Thinking recall via foldedThinkingKeys never faults; shrinking its
 		// hot window lets recent blocks piggyback on existing sweeps (no extra busts/faults).
-		const textHotStartIdx = computeHotStartIndex(messages, 1, { minHotTurns: 1 });
 		const thinkHotTurns = hotTurnsOverride !== undefined ? (runtime.headSnapshotCache ? 1 : 2) : 4;
 		const thinkMinHot = hotTurnsOverride !== undefined && runtime.headSnapshotCache ? 1 : 2;
 		const thinkHotStartIdx = computeHotStartIndex(messages, thinkHotTurns, { minHotTurns: thinkMinHot });
-		const assistHotStartIdx = Math.max(textHotStartIdx, thinkHotStartIdx);
+		const assistHotStartIdx = Math.max(hotStartIdx, thinkHotStartIdx);
 		const scanLimit = Math.max(hotStartIdx, supersededHotStartIdx, assistHotStartIdx);
 
 		const candidates: ColdCandidate[] = [];
@@ -1446,16 +1402,6 @@ export class VirtualPagingEngine {
 						info.toolName !== "powershell";
 					if (gateEligible) candidates.push(cc);
 					else piggybacks.push(cc);
-				}
-				if (i < textHotStartIdx) for (const item of msg.content) {
-					if (!item || typeof item !== "object") continue;
-					const blk = item as Record<string, unknown>;
-					if (blk.type !== "text" || typeof blk.text !== "string" || blk.text.length < MIN_FOLDABLE_TEXT_CHARS) continue;
-					const key = textBlockKey(blk.text);
-					if (Object.prototype.hasOwnProperty.call(this.foldedTextBlocks, key)) continue;
-					const savingsTokens = Math.max(0, Math.ceil(blk.text.length / cpt) - 30);
-					if (savingsTokens < 2) continue;
-					piggybacks.push({ kind: "text", index: i, toolCallId: key, rentKey: `text:${key}`, textKey: key, textRaw: blk.text, savingsTokens, retainedAfterTokens: 0 });
 				}
 				continue;
 			}
@@ -1715,7 +1661,7 @@ export class VirtualPagingEngine {
 				}
 			}
 			// SafeSunk: once a cache bust is already sunk, sweep cold call-args & superseded TRs past 4 turns
-			// and cold thinking/text blocks past 1-2 turns without shrinking active TR hotWindowTurns=8.
+			// and cold thinking blocks past 1-2 turns without shrinking active TR hotWindowTurns=8.
 			const sunkHot = Math.min(4, this.config.hotWindowTurns);
 			if (sunkHot < this.config.hotWindowTurns) {
 				const deepA = this.analyzeColdCandidates(messages, runtime, undefined, sunkHot);
