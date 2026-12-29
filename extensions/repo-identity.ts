@@ -160,13 +160,25 @@ export function resolveWorkspaceIdentity(cwd: string, memoryHome?: string): Work
 		if (memoryHome && rootSha8s.length > 0) saveRootCache(memoryHome, rootKey, rootSha8s);
 	}
 
+	let repoName = basename(toplevel);
+	if (!superTree && gitDir !== commonGitDir) {
+		// Linked git worktree: derive canonical repo name from commonGitDir
+		// (e.g. /path/kctl-rs/.git -> "kctl-rs", /path/kctl-rs.git -> "kctl-rs")
+		// rather than the worktree directory basename (e.g. "storage-tui").
+		const commonBase = basename(commonGitDir);
+		const derived = commonBase === ".git"
+			? basename(dirname(commonGitDir))
+			: commonBase.replace(/\.git$/i, "");
+		if (derived) repoName = derived;
+	}
+
 	const res: WorkspaceIdentity = {
 		cwd,
 		isGit: true,
 		toplevel,
 		commonGitDir,
 		gitDir,
-		name: basename(toplevel) || "project",
+		name: repoName || "project",
 		rootSha8s,
 	};
 	// Only cache committed repos so an empty repo initialized with a first commit resolves fresh.

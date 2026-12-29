@@ -19,6 +19,7 @@ import {
 	archiveMemoryById,
 	auditAndPruneMemories,
 	buildRecallBlock,
+	computeMemoryStoreStamp,
 	computeUtilityFactor,
 	detectMovedAnchorPath,
 	detectSearchConflicts,
@@ -33,6 +34,7 @@ import {
 	loadMemoryCandidates,
 	loadMemoryUsage,
 	loadProjectAndGlobalMemories,
+	memoryBaseStoreHome,
 	memoryFaultIn,
 	migrateLegacyStoreDir,
 	promoteMemoryCandidate,
@@ -1652,6 +1654,197 @@ describe("v6.8 auto-symbol anchoring, same-session dedup, session !stale exclusi
 				/verbatim quote.*not choice/i,
 			);
 		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v6.9 linked git worktree identity & read-only layered PI_SAWTOOTH_BASE_MEMORY_DIR", () => {
+	it("derives canonical repo name from commonGitDir in linked git worktrees instead of worktree basename", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-sawtooth-wt-name-"));
+		const repo = join(root, "kctl-rs");
+		const wt = join(root, "kctl-rs", ".orbit", "worktrees", "storage-tui");
+		const home = join(root, "mem");
+		try {
+			mkdirSync(repo, { recursive: true });
+			execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+			execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+			writeFileSync(join(repo, "lib.rs"), "pub fn init() {}\n");
+			execFileSync("git", ["add", "."], { cwd: repo });
+			execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+			mkdirSync(join(repo, ".orbit", "worktrees"), { recursive: true });
+			execFileSync("git", ["worktree", "add", "-q", "-b", "orbit/storage-tui", wt], { cwd: repo });
+
+			const mainSlug = resolveProjectSlug(repo, home);
+			const wtSlug = resolveProjectSlug(wt, home);
+			assert.ok(mainSlug && wtSlug);
+			assert.equal(mainSlug.name, "kctl-rs");
+			assert.equal(wtSlug.name, "kctl-rs");
+			assert.equal(wtSlug.slug, mainSlug.slug);
+			assert.ok(wtSlug.slug.startsWith("kctl-rs-"), `expected kctl-rs-*, got ${wtSlug.slug}`);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("reads durable facts live through PI_SAWTOOTH_BASE_MEMORY_DIR while keeping base store strictly read-only", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-sawtooth-layered-"));
+		const repo = join(root, "herdr-orbit");
+		const baseHome = join(root, "canonical-mem");
+		const overlayHome = join(root, "overlay-mem");
+		const isolatedHome = join(root, "isolated-mem");
+		const prevMemDir = process.env.PI_SAWTOOTH_MEMORY_DIR;
+		const prevBaseDir = process.env.PI_SAWTOOTH_BASE_MEMORY_DIR;
+		try {
+			mkdirSync(repo, { recursive: true });
+			execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+			execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+			writeFileSync(join(repo, "app.ts"), "export function auth() { return 1; }\n");
+			execFileSync("git", ["add", "."], { cwd: repo });
+			execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+			const rootSha8 = execFileSync("git", ["rev-list", "--max-parents=0", "--all"], { cwd: repo, encoding: "utf8" })
+				.trim()
+				.slice(0, 8);
+			// Simulate a legacy renamed canonical slug (e.g. herdr-director-<sha8>)
+			const legacySlug = "herdr-director-" + rootSha8;
+
+			const baseFact = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: use HS256 auth",
+					project: "herdr-orbit",
+					tags: ["sawtooth", "decision"],
+					slot: "auth-algo",
+					created: Date.now() - 10_000,
+					createdRaw: new Date(Date.now() - 10_000).toISOString(),
+					source: "pi-sawtooth",
+					prov: ["app.ts#auth@deadbeef0000:10"],
+					body: "Old auth decision.\nfiles: app.ts#auth\n",
+				},
+				legacySlug,
+				{ home: baseHome },
+			);
+			assert.equal(baseFact.outcome, "saved");
+
+			const baseGlobal = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "MUST: prefer offline tests",
+					project: "global",
+					tags: ["sawtooth", "feedback"],
+					category: "feedback",
+					created: Date.now() - 9_000,
+					createdRaw: new Date(Date.now() - 9_000).toISOString(),
+					source: "pi-sawtooth",
+					body: "Always keep unit tests offline.\n",
+				},
+				"_global",
+				{ home: baseHome },
+			);
+			assert.equal(baseGlobal.outcome, "saved");
+
+			const baseSession = saveMemory(
+				{
+					id: "",
+					type: "session",
+					title: "handoff",
+					project: "herdr-orbit",
+					tags: ["sawtooth", "handoff"],
+					created: Date.now() - 8_000,
+					createdRaw: new Date(Date.now() - 8_000).toISOString(),
+					source: "pi-sawtooth",
+					body: "Lead handoff baton that must NOT leak into Dev overlay.\n",
+				},
+				legacySlug,
+				{ home: baseHome },
+			);
+			assert.equal(baseSession.outcome, "saved");
+
+			// Activate overlay + read-only base store via env
+			process.env.PI_SAWTOOTH_MEMORY_DIR = overlayHome;
+			process.env.PI_SAWTOOTH_BASE_MEMORY_DIR = baseHome;
+
+			assert.equal(memoryBaseStoreHome(), resolve(baseHome));
+			// Explicit isolated home must NOT inherit env base store
+			assert.equal(memoryBaseStoreHome(isolatedHome), undefined);
+			assert.equal(loadProjectAndGlobalMemories(legacySlug, isolatedHome).length, 0);
+
+			// Empty overlay resolves legacy canonical slug from base store
+			const resolved = resolveProjectSlug(repo);
+			assert.ok(resolved);
+			assert.equal(resolved.slug, legacySlug);
+
+			// Reads project + global durable facts from base, excluding base session handoff
+			const loaded1 = loadProjectAndGlobalMemories(resolved.slug);
+			const ids1 = new Set(loaded1.map((m) => m.id));
+			assert.equal(ids1.has(baseFact.id), true);
+			assert.equal(ids1.has(baseGlobal.id), true);
+			assert.equal(ids1.has(baseSession.id), false);
+
+			// Stamp reacts immediately to live writes in baseHome even before overlay/memories exists
+			const stampBefore = computeMemoryStoreStamp(resolved.slug);
+			const liveBaseFact = saveMemory(
+				{
+					id: "",
+					type: "fact",
+					title: "DECISION: live update from Lead",
+					project: "herdr-orbit",
+					tags: ["sawtooth", "decision"],
+					created: Date.now() - 5_000,
+					createdRaw: new Date(Date.now() - 5_000).toISOString(),
+					source: "pi-sawtooth",
+					body: "Added mid-session.\n",
+				},
+				legacySlug,
+				{ home: baseHome },
+			);
+			assert.equal(liveBaseFact.outcome, "saved");
+			const stampAfter = computeMemoryStoreStamp(resolved.slug);
+			assert.notEqual(stampAfter, stampBefore);
+			assert.equal(loadProjectAndGlobalMemories(resolved.slug).some((m) => m.id === liveBaseFact.id), true);
+
+			// Overlay write on same slot supersedes base fact in-memory WITHOUT archiving/mutating base file
+			const overlayOverride = saveHumanMemory({
+				cwd: repo,
+				title: "DECISION: use EdDSA auth",
+				text: "Upgraded to EdDSA in worktree.",
+				slot: "auth-algo",
+			});
+			assert.equal(overlayOverride.outcome, "saved");
+			assert.ok(overlayOverride.path?.startsWith(resolve(overlayHome)));
+			assert.equal(overlayOverride.superseded.includes(baseFact.id), true);
+			assert.equal(overlayOverride.archived.includes(baseFact.id), false);
+			assert.equal(existsSync(baseFact.path!), true, "base store file must remain untouched on disk");
+
+			const loaded2 = loadProjectAndGlobalMemories(resolved.slug);
+			assert.equal(loaded2.some((m) => m.id === overlayOverride.id), true);
+			assert.equal(loaded2.some((m) => m.id === baseFact.id), false, "superseded base fact hidden in overlay view");
+
+			// Archive & refreshProvenance refuse to mutate read-only base store files
+			const archRes = archiveMemoryById(liveBaseFact.id, resolved.slug);
+			assert.equal(archRes.ok, false);
+			assert.match(archRes.message, /read-only base store/i);
+			assert.equal(existsSync(liveBaseFact.path!), true);
+
+			const baseFactEntry = loadProjectAndGlobalMemories(resolved.slug, baseHome).find((m) => m.id === baseFact.id)!;
+			const refRes = refreshMemoryProvenance(baseFactEntry, repo, { force: true });
+			assert.equal(refRes.ok, false);
+			assert.match(refRes.message, /read-only base store/i);
+
+			// Doctor reports baseHome and suppresses sync_off warning on layered overlay
+			const rep = diagnoseMemoryStore(repo);
+			assert.equal(rep.baseHome, resolve(baseHome));
+			assert.equal(rep.issues.some((i) => i.kind === "sync_off"), false);
+		} finally {
+			if (prevMemDir === undefined) delete process.env.PI_SAWTOOTH_MEMORY_DIR;
+			else process.env.PI_SAWTOOTH_MEMORY_DIR = prevMemDir;
+			if (prevBaseDir === undefined) delete process.env.PI_SAWTOOTH_BASE_MEMORY_DIR;
+			else process.env.PI_SAWTOOTH_BASE_MEMORY_DIR = prevBaseDir;
 			rmSync(root, { recursive: true, force: true });
 		}
 	});

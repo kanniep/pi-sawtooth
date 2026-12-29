@@ -35,7 +35,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
 	appendLedgerEntries,
 	compileHandoffPacket,
@@ -93,6 +93,31 @@ export function memoryStoreHome(): string {
 	const legacyDir = join(homedir(), ".tinymemory");
 	if (existsSync(legacyDir)) return legacyDir;
 	return nativeDefault;
+}
+
+/**
+ * Resolve optional read-only base memory store layered beneath the active overlay store.
+ * Configured via PI_SAWTOOTH_BASE_MEMORY_DIR (e.g. herdr-orbit Dev worktree overlays).
+ *
+ * Only applies when `home` is the active default store (so isolated callers passing a
+ * custom `home` path are never affected by the process environment), and never returns
+ * `home` itself. Base stores are strictly read-only: durable non-session facts are read
+ * through live, while all writes/archives/prunes target `home` exclusively.
+ */
+export function memoryBaseStoreHome(home = memoryStoreHome()): string | undefined {
+	const raw = process.env.PI_SAWTOOTH_BASE_MEMORY_DIR?.trim();
+	if (!raw) return undefined;
+	const resolvedHome = resolve(home);
+	if (resolvedHome !== resolve(memoryStoreHome())) return undefined;
+	const resolvedBase = resolve(raw);
+	if (resolvedBase === resolvedHome) return undefined;
+	if (!existsSync(resolvedBase)) return undefined;
+	return resolvedBase;
+}
+
+function isPathInsideDir(filePath: string, dir: string): boolean {
+	const rel = relative(resolve(dir), resolve(filePath));
+	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
 export function isMemoryStoreEnabled(): boolean {
@@ -211,6 +236,14 @@ export function resolveProjectSlug(cwd: string, home = memoryStoreHome()): Proje
 		for (const sha8 of ws.rootSha8s) {
 			const match = dirs.find((d) => d.endsWith("-" + sha8));
 			if (match) return { slug: match, name: base, how: "git root-commit (existing)" };
+		}
+		const baseHome = memoryBaseStoreHome(home);
+		if (baseHome) {
+			const baseDirs = listProjectDirs(baseHome);
+			for (const sha8 of ws.rootSha8s) {
+				const match = baseDirs.find((d) => d.endsWith("-" + sha8));
+				if (match) return { slug: match, name: base, how: "git root-commit (base)" };
+			}
 		}
 		const sha8 = ws.rootSha8s[0]!;
 		return { slug: slugSanitize(base) + "-" + sha8, name: base, how: "git root-commit" };
@@ -670,6 +703,26 @@ function loadSingleSlugDir(slug: string, home: string, includeArchived: boolean)
 	return [...active, ...archived];
 }
 
+function appendLayeredBaseFacts(
+	slugs: readonly string[],
+	home: string,
+	seenIds: Set<string>,
+	all: MemoryEntry[],
+): void {
+	const baseHome = memoryBaseStoreHome(home);
+	if (!baseHome) return;
+	for (const s of slugs) {
+		for (const mem of loadSingleSlugDir(s, baseHome, false)) {
+			// Never inherit another checkout's ephemeral session handoffs/milestones from base layer.
+			if (mem.type === "session") continue;
+			const key = mem.id;
+			if (seenIds.has(key)) continue;
+			seenIds.add(key);
+			all.push(mem);
+		}
+	}
+}
+
 export function loadSlugMemories(slug: string, home = memoryStoreHome(), includeArchived = false): MemoryEntry[] {
 	const slugs = slug === "_global" ? ["_global"] : relatedSlugs(slug, home);
 	const all: MemoryEntry[] = [];
@@ -682,6 +735,7 @@ export function loadSlugMemories(slug: string, home = memoryStoreHome(), include
 			all.push(mem);
 		}
 	}
+	appendLayeredBaseFacts(slugs, home, seenIds, all);
 	if (includeArchived) return all.sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : -1));
 	return collapseSuperseded(all);
 }
@@ -689,9 +743,13 @@ export function loadSlugMemories(slug: string, home = memoryStoreHome(), include
 function relatedSlugs(slug: string, home: string): string[] {
 	const m = /-([0-9a-f]{8})$/.exec(slug);
 	if (!m) return [slug];
-	const union = findSlugsBySuffix(m[1]!, home);
-	if (!union.includes(slug)) union.unshift(slug);
-	return union;
+	const seen = new Set<string>([slug]);
+	for (const s of findSlugsBySuffix(m[1]!, home)) seen.add(s);
+	const baseHome = memoryBaseStoreHome(home);
+	if (baseHome) {
+		for (const s of findSlugsBySuffix(m[1]!, baseHome)) seen.add(s);
+	}
+	return Array.from(seen);
 }
 
 export function loadProjectAndGlobalMemories(
@@ -710,6 +768,7 @@ export function loadProjectAndGlobalMemories(
 			all.push(mem);
 		}
 	}
+	appendLayeredBaseFacts(slugs, home, seenIds, all);
 	if (includeArchived) {
 		return all.sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : -1));
 	}
@@ -726,17 +785,21 @@ interface DirStampCache {
 
 const storeStampCache = new Map<string, DirStampCache>();
 
-export function computeMemoryStoreStamp(slug: string, home = memoryStoreHome()): string {
-	const memRoot = join(home, "memories");
+function computeSingleStoreStamp(slug: string, storeHome: string, extraSlugs?: readonly string[]): string {
+	const memRoot = join(storeHome, "memories");
 	let rootMtimeNs = 0n;
 	try {
 		rootMtimeNs = statSync(memRoot, { bigint: true }).mtimeNs;
 	} catch {
 		return "missing";
 	}
-	const cacheKey = home + "|" + slug;
+	const cacheKey = storeHome + "|" + slug;
 	const cached = storeStampCache.get(cacheKey);
-	const slugs = cached && cached.memRootMtimeNs === rootMtimeNs ? cached.slugs : [...relatedSlugs(slug, home), "_global"];
+	const suffixMatch = /-([0-9a-f]{8})$/.exec(slug);
+	const slugs =
+		cached && cached.memRootMtimeNs === rootMtimeNs
+			? cached.slugs
+			: Array.from(new Set([slug, ...(extraSlugs ?? []), ...(suffixMatch ? findSlugsBySuffix(suffixMatch[1]!, storeHome) : []), "_global"]));
 
 	const parts: string[] = [String(rootMtimeNs)];
 	for (const s of slugs) {
@@ -751,6 +814,14 @@ export function computeMemoryStoreStamp(slug: string, home = memoryStoreHome()):
 	const stamp = parts.join("|");
 	storeStampCache.set(cacheKey, { memRootMtimeNs: rootMtimeNs, slugs, stamp });
 	return stamp;
+}
+
+export function computeMemoryStoreStamp(slug: string, home = memoryStoreHome()): string {
+	const primary = computeSingleStoreStamp(slug, home);
+	const baseHome = memoryBaseStoreHome(home);
+	if (!baseHome) return primary;
+	const baseStamp = computeSingleStoreStamp(slug, baseHome);
+	return primary + "||base:" + baseStamp;
 }
 
 // ---- Local Usage / Utility Tracking (AMIE shown-vs-opened + bounded crowding suppression) ---- //
@@ -1070,7 +1141,7 @@ export function saveMemory(mem: MemoryEntry, slug: string, opts?: SaveMemoryOpti
 		const archived: string[] = [];
 		for (const old of matchingSlot) {
 			superseded.push(old.id);
-			if (shouldArchive && old.path && archiveMemoryFile(old.path)) {
+			if (shouldArchive && old.path && isPathInsideDir(old.path, home) && archiveMemoryFile(old.path)) {
 				archived.push(old.id);
 			}
 		}
@@ -1114,6 +1185,9 @@ export function archiveMemoryById(
 	if (!found.mem?.path) {
 		return { ok: false, message: "Active memory " + JSON.stringify(idOrPrefix) + " not found." };
 	}
+	if (!isPathInsideDir(found.mem.path, home)) {
+		return { ok: false, id: found.mem.id, message: "Memory " + found.mem.id + " lives in read-only base store and cannot be archived from overlay." };
+	}
 	const ok = archiveMemoryFile(found.mem.path);
 	return ok
 		? { ok: true, id: found.mem.id, message: "Archived memory " + found.mem.id + " (" + found.mem.title + ")" }
@@ -1132,6 +1206,9 @@ export function restoreMemoryById(
 	}
 	if (!found.mem?.path) {
 		return { ok: false, message: "Archived memory " + JSON.stringify(idOrPrefix) + " not found." };
+	}
+	if (!isPathInsideDir(found.mem.path, home)) {
+		return { ok: false, id: found.mem.id, message: "Memory " + found.mem.id + " lives in read-only base store and cannot be restored from overlay." };
 	}
 	const ok = restoreMemoryFile(found.mem.path);
 	return ok
@@ -1353,7 +1430,7 @@ export function auditAndPruneMemories(
 	const archivedIds: string[] = [];
 	if (opts?.apply) {
 		for (const c of candidates) {
-			if (archiveMemoryFile(c.path)) archivedIds.push(c.id);
+			if (isPathInsideDir(c.path, home) && archiveMemoryFile(c.path)) archivedIds.push(c.id);
 		}
 	}
 
@@ -3033,6 +3110,9 @@ export function refreshMemoryProvenance(
 	if (!mem.path || !mem.slugDir || mem.archived) {
 		return { ok: false, id: mem.id, action: "skipped", message: `${mem.id}: not an active on-disk memory` };
 	}
+	if (!isPathInsideDir(mem.path, home)) {
+		return { ok: false, id: mem.id, action: "skipped", message: `${mem.id}: read-only base store memory cannot be modified from overlay` };
+	}
 	if (mem.type !== "fact" && !mem.tags.includes("milestone")) {
 		return { ok: true, id: mem.id, action: "skipped", message: `${mem.id}: non-fact session memory skipped` };
 	}
@@ -3169,6 +3249,7 @@ function probeSyncForDoctor(home: string): MemoryDoctorSync {
 
 export interface MemoryDoctorReport {
 	home: string;
+	baseHome?: string;
 	cwd: string;
 	slug: string;
 	counts: {
@@ -3240,8 +3321,9 @@ export function diagnoseMemoryStore(cwd: string, home = memoryStoreHome()): Memo
 	if (existsSync(legacyDir) && legacyDir !== home) {
 		issues.push({ level: "warn", kind: "legacy_store", message: `Legacy ~/.tinymemory still exists at ${legacyDir}`, fix: "sawtooth-memory migrate-store" });
 	}
+	const baseHome = memoryBaseStoreHome(home);
 	const sync = probeSyncForDoctor(home);
-	if (!sync.gitInitialized) {
+	if (!sync.gitInitialized && !baseHome) {
 		issues.push({ level: "warn", kind: "sync_off", message: "Git sync not initialized", fix: "sawtooth-memory init <git-remote-url>" });
 	} else {
 		if (sync.lastError) {
@@ -3251,15 +3333,18 @@ export function diagnoseMemoryStore(cwd: string, home = memoryStoreHome()): Memo
 		if (sync.ahead > 0) issues.push({ level: "warn", kind: "ahead", message: `${sync.ahead} commit(s) ahead of remote`, fix: "sawtooth-memory sync" });
 		if (sync.behind > 0) issues.push({ level: "warn", kind: "behind", message: `${sync.behind} commit(s) behind remote`, fix: "sawtooth-memory sync" });
 	}
-	return { home, cwd, slug, counts, sync, issues, ok: issues.every((i) => i.level !== "error") && counts.unreadable === 0 };
+	return { home, baseHome, cwd, slug, counts, sync, issues, ok: issues.every((i) => i.level !== "error") && counts.unreadable === 0 };
 }
 
 export function formatMemoryDoctorReport(rep: MemoryDoctorReport): string {
 	const lines = [
 		`memory doctor (${rep.home}) | slug=${rep.slug} | total=${rep.counts.total} (verified=${rep.counts.verified}, sym=${rep.counts.sym}, unverified=${rep.counts.unverified}, stale=${rep.counts.stale}, sessions=${rep.counts.sessions}, global=${rep.counts.global}, candidates=${rep.counts.candidates}, unreadable=${rep.counts.unreadable})`,
+		...(rep.baseHome ? [`base-store: ${rep.baseHome} (read-only layered)`] : []),
 		rep.sync.gitInitialized
 			? `git-sync: ${rep.sync.remote ?? "local-only"} (branch=${rep.sync.branch ?? "?"}, dirty=${rep.sync.dirtyCount}, ahead=${rep.sync.ahead}, behind=${rep.sync.behind})`
-			: "git-sync: off (run: sawtooth-memory init <git-remote-url>)",
+			: rep.baseHome
+				? "git-sync: overlay (isolated from canonical store)"
+				: "git-sync: off (run: sawtooth-memory init <git-remote-url>)",
 	];
 	if (rep.issues.length === 0) {
 		lines.push("health: OK (0 issues)");
