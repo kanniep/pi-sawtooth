@@ -16,9 +16,8 @@
  *   multi-scale summary consolidation and byte-identical prompt prefixes.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { execFile } from "node:child_process";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
@@ -28,10 +27,8 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 
-type ReadonlySessionManager = ExtensionContext["sessionManager"];
 import { Type } from "typebox";
 import {
-	createInitialMeta,
 	formatCompactTokens,
 	formatFillPercent,
 	formatFullMeterLine,
@@ -43,7 +40,6 @@ import {
 	type TranscriptRevertEvent,
 } from "./meter.ts";
 import { Text } from "@earendil-works/pi-tui";
-import { parseGitStatus, renderSawtoothFooter, type FooterGitStatus, type FooterPaint } from "./footer.ts";
 import { isMutatingShellCommand, LivelockProgressMonitor } from "./livelock.ts";
 import { formatSessionDate, installCodemodeSectionCompactor } from "./prompt-hygiene.ts";
 import { redactSecrets } from "./secret-scan.ts";
@@ -60,7 +56,6 @@ import {
 import {
 	type ActiveEntry,
 	type CompactionPatchInput,
-	hasLegacyShadowEdits,
 	IMAGE_TOKENS_EST,
 	TranscriptManager,
 } from "./transcript.ts";
@@ -315,9 +310,11 @@ import { planAutoFrameFold, type AutoFrameOptions } from "./planner.ts";
 import { createSawtoothState, isNativeBridge, type SawtoothBackend } from "./sawtooth/state.ts";
 import { appendTelemetry, computeCacheWriteRatio, computeEffectiveBudget, remainingCalls } from "./sawtooth/budget.ts";
 import { stopSyncStampWatcher, emitMemoryUi, pollMemorySyncStampUi, refreshMemStoreIfChanged } from "./sawtooth/memory-sync.ts";
-import { getExistingTranscriptPath, loadMergedLedgerEntries, commitUnifiedLedgerEntries, ensurePagingEngine, refreshLedgerFooterCache, ensureRecordStore, recordRecentFiles, indexActiveDeltaEntries } from "./sawtooth/ledger-store.ts";
+import { getExistingTranscriptPath, loadMergedLedgerEntries, commitUnifiedLedgerEntries, ensurePagingEngine, refreshLedgerFooterCache, ensureRecordStore, recordRecentFiles, indexActiveDeltaEntries, startSyncStampWatcher } from "./sawtooth/ledger-store.ts";
 import { useHeadSnapshotCache, resetGateState, recordObservedFold, recordSuccessfulCuration, recordModelSwitch, evaluateOverSoftState, evaluateTurnEndStatus, attemptAutoFrameFold } from "./sawtooth/gates.ts";
 import { compileHandoffBaton } from "./sawtooth/handoff.ts";
+import { ensureManager, getBranchMessages } from "./sawtooth/backend.ts";
+import { installSawtoothFooter } from "./sawtooth/footer-install.ts";
 export { planAutoFrameFold, type AutoFrameOptions } from "./planner.ts";
 
 const EDIT_ENTRY_TYPE = "sawtooth-edit";
@@ -328,32 +325,6 @@ const REVERT_ENTRY_TYPE = "sawtooth-revert";
 
 
 const MAX_CONSECUTIVE_BLOCKED_TURNS = 2;
-
-function getBranchMessages(ctx: ExtensionContext): AgentMessage[] {
-	try {
-		return ctx.sessionManager.buildSessionProjection().messages.filter((m) => m.role !== "system");
-	} catch {
-		return [];
-	}
-}
-
-function getSessionDir(sessionId: string): string {
-	const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96) || "default";
-	const dir = join(getAgentDir(), "pi-sawtooth", "sessions", safe);
-	if (!existsSync(dir)) {
-		// One-time migration from the legacy pi-freehand-memory data dir (atomic dir rename).
-		const legacy = join(getAgentDir(), "freehand-memory", "sessions", safe);
-		if (existsSync(legacy)) {
-			mkdirSync(dirname(dir), { recursive: true });
-			try {
-				renameSync(legacy, dir);
-			} catch {
-				// concurrent migration or cross-device move; fall through to a fresh dir
-			}
-		}
-	}
-	return dir;
-}
 
 /**
  * Check whether a tool invocation performs mutating context curation (not a read-only recall).
@@ -512,21 +483,6 @@ const CompactContextParams = Type.Object({
 	),
 });
 
-function supportsNativeSessionBridge(ctx: ExtensionContext, sessionDir: string): boolean {
-	const sm = ctx.sessionManager as Partial<ReadonlySessionManager> | undefined;
-	if (!sm || typeof sm.getEntry !== "function" || typeof sm.getLeafId !== "function" || typeof sm.buildSessionProjection !== "function") {
-		return false;
-	}
-	const proj = sm.buildSessionProjection();
-	if (!proj || !Array.isArray(proj.entries)) {
-		return false;
-	}
-	if (hasLegacyShadowEdits(sessionDir) && !hasNativeBranchEdits(sm.getBranch?.() ?? [])) {
-		return false;
-	}
-	return true;
-}
-
 export default function sawtoothExtension(pi: ExtensionAPI): void {
 	// Pi-Bolt: declare that this extension never modifies message objects in place, which
 	// keeps Pi's request cache on and skips the per-request copy of the whole conversation.
@@ -555,85 +511,6 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	});
 	const sst = createSawtoothState();
 	sst.appendUiEntry = (type, data) => pi.appendEntry(type, data);
-	function startSyncStampWatcher(ctx: ExtensionContext, memHome: string): void {
-		stopSyncStampWatcher(sst);
-		if (!ctx.hasUI || !existsSync(memHome)) return;
-		sst.syncWatchCtx = ctx;
-		try {
-			// Recursive so external writes to memories/<slug>/ (CLI, another session,
-			// git sync pull) are seen, not just .sync.stamp churn.
-			const watcher = watch(memHome, { persistent: false, recursive: true }, (_ev, filename) => {
-				const name = filename ? String(filename) : "";
-				if (!name || name === ".sync.stamp") {
-					if (sst.syncWatchCtx) pollMemorySyncStampUi(sst, sst.syncWatchCtx, memHome, true);
-					return;
-				}
-				// .git/.gitignore/.sync.lock churn never changes counts; the debounced
-				// recompute below is mtime-gated anyway, so filtered events stay free.
-				if (name === ".gitignore" || name === ".sync.lock" || name.startsWith(".git/") || name.startsWith(".git\\")) return;
-				// Near-real-time footer memory badge: recompute once after external
-				// store writes settle instead of waiting for the next session_start.
-				if (sst.memFooterRefreshTimer) clearTimeout(sst.memFooterRefreshTimer);
-				sst.memFooterRefreshTimer = setTimeout(() => {
-					sst.memFooterRefreshTimer = null;
-					const wctx = sst.syncWatchCtx;
-					if (!wctx || !sst.memStore) return;
-					const before = sst.memStore.stamp;
-					refreshMemStoreIfChanged(sst);
-					if (sst.memStore.stamp === before) return;
-					try {
-						refreshLedgerFooterCache(sst, wctx.cwd, ensureRecordStore(sst, wctx).projectDir);
-					} catch {
-						/* display-only: footer refresh must never fail a turn */
-					}
-				}, 400);
-			});
-			watcher.on("error", () => {});
-			sst.syncStampWatcher = watcher;
-		} catch {
-			/* fallback to poll on tool_call/agent_end */
-		}
-	}
-
-	function ensureManager(ctx: ExtensionContext, loadFromDisk = false): SawtoothBackend {
-		const sessionDir = getSessionDir(ctx.sessionManager.getSessionId() || "ephemeral");
-		const wantNative = supportsNativeSessionBridge(ctx, sessionDir);
-		const onImageUnavailable = () => {
-			if (ctx.hasUI) ctx.ui.notify("Sawtooth: some saved images are unavailable. Using text placeholders.", "warning");
-		};
-		if (!sst.manager || sst.manager.sessionDir !== sessionDir || isNativeBridge(sst.manager) !== wantNative) {
-			if (wantNative) {
-				sst.manager = new NativeSessionBridge({
-					sessionManager: ctx.sessionManager,
-					sessionDir,
-					cwd: ctx.cwd,
-					contextWindow: ctx.model?.contextWindow ?? null,
-				});
-			} else {
-				const tm = new TranscriptManager({
-					sessionDir,
-					cwd: ctx.cwd,
-					contextWindow: ctx.model?.contextWindow ?? null,
-					onImageUnavailable,
-				});
-				if (!loadFromDisk || !tm.loadExistingState(ctx.model)) {
-					tm.resetFromMessages(getBranchMessages(ctx));
-				}
-				sst.manager = tm;
-			}
-		} else if (isNativeBridge(sst.manager)) {
-			sst.manager.configure({
-				sessionManager: ctx.sessionManager,
-				cwd: ctx.cwd,
-				contextWindow: ctx.model?.contextWindow ?? null,
-			});
-			sst.manager.syncFromSession(ctx.sessionManager, ctx.model);
-		} else {
-			sst.manager.configure({ cwd: ctx.cwd, contextWindow: ctx.model?.contextWindow ?? null, onImageUnavailable });
-		}
-		return sst.manager;
-	}
-
 	// ---- Native Curation + Lossless Recall Tool (works directly & inside codemode) ------ //
 
 	pi.registerTool({
@@ -642,7 +519,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		description: "Curate working memory (replaces/edits), recall archived entries (recall:[start,end]), or maintain durable memory (memoryAction).",
 		parameters: CompactContextParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const m = ensureManager(ctx);
+			const m = ensureManager(sst, ctx);
 			const inputs: CompactionPatchInput[] = [];
 			if (Array.isArray(params.edits) && params.edits.length > 0) {
 				for (const item of params.edits) {
@@ -991,7 +868,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			'Page in #obs_NNN, "manifest", "ledger", or "handoff" at tail (100% prefix-cache-safe), or search/drill into prior project sessions.',
 		parameters: ReadRefParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const m = ensureManager(ctx);
+			const m = ensureManager(sst, ctx);
 			const pe = ensurePagingEngine(sst, m.sessionDir, ctx.cwd);
 			const rawId = typeof params.id === "string" ? params.id.trim() : "";
 			const rawQuery = typeof params.query === "string" ? params.query.trim() : "";
@@ -1321,7 +1198,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	// ---- Pre-Insertion HSA Empty-Result Hygiene + EPR-lite + L3 Paging Recorder -------- //
 	pi.on("tool_result", (event, ctx) => {
-		const m = ensureManager(ctx);
+		const m = ensureManager(sst, ctx);
 		const pe = ensurePagingEngine(sst, m.sessionDir, ctx.cwd);
 		const evAny = event as {
 			toolCallId?: string;
@@ -1557,7 +1434,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	pi.on("tool_call", (event, ctx) => {
 		if ((event as { parentToolCallId?: string }).parentToolCallId) return;
 
-		const m = ensureManager(ctx);
+		const m = ensureManager(sst, ctx);
 		// v6.0: 0-turn native memory fault-in — verified memory notes whose prov anchors
 		// match the file being read/edited surface once per session as a tail note
 		// (0 extra turns, prefix-cache-safe, capped at 4 notes/session).
@@ -1687,66 +1564,6 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 
 	// ---- Lifecycle ---------------------------------------------------------------------- //
 
-	function installSawtoothFooter(ctx: ExtensionContext): void {
-		if (!ctx.hasUI || typeof ctx.ui.setFooter !== "function") return;
-		ctx.ui.setFooter((tui, theme, footerData) => {
-			const refreshGit = () => {
-				const now = Date.now();
-				if (sst.gitProbeInFlight || now - sst.lastGitProbeAt < 2000) return;
-				sst.lastGitProbeAt = now;
-				sst.gitProbeInFlight = true;
-				execFile("git", ["status", "--porcelain=v2", "--branch"], { cwd: ctx.sessionManager.getCwd(), timeout: 3000 }, (err, stdout) => {
-					sst.gitProbeInFlight = false;
-					sst.gitStatusCache = err ? null : parseGitStatus(stdout);
-					tui.requestRender();
-				});
-			};
-			sst.footerGitRefresh = refreshGit;
-			const unsub = footerData.onBranchChange(() => { refreshGit(); tui.requestRender(); });
-			refreshGit();
-			const paint: FooterPaint = (kind, text) =>
-				theme.fg(kind === "dim" ? "dim" : kind === "ok" ? "success" : kind === "warn" ? "warning" : "error", text);
-			return {
-				dispose() {
-					sst.footerGitRefresh = null;
-					unsub();
-				},
-				invalidate() {},
-				render(width: number): string[] {
-					const meta = sst.manager ? sst.manager.meta : createInitialMeta(ctx.model?.contextWindow ?? null);
-					return renderSawtoothFooter({
-						width,
-						cwd: ctx.sessionManager.getCwd(),
-						home: process.env.HOME || process.env.USERPROFILE || null,
-						branch: footerData.getGitBranch(),
-						gitStatus: sst.gitStatusCache,
-						sessionName: ctx.sessionManager.getSessionName(),
-						meta,
-						softRatio: SOFT_BUDGET_RATIO,
-						hardRatio: HARD_GATE_RATIO,
-						foldCount: sst.observedFoldCount,
-						pinCount: sst.pagingEngine ? sst.pagingEngine.getStats().pinnedCount : 0,
-						memoryCount: sst.ledgerCountCache,
-						memoryStaleCount: sst.ledgerStaleCountCache,
-						memorySyncState: sst.memorySyncStateCache,
-						memorySyncCount: sst.memorySyncCountCache,
-						handoffPending: sst.handoffPending,
-						resetAdvised: sst.resetAdvised,
-						emergencySweeps: sst.emergencySweepCount,
-						livelockActive: sst.livelockMonitor.isLivelockWarningActive(),
-						modelId: ctx.model?.id ?? null,
-						modelProvider: ctx.model?.provider ?? null,
-						reasoning: Boolean(ctx.model?.reasoning),
-						thinkingLevel: ctx.thinkingLevel ?? null,
-						providerCount: footerData.getAvailableProviderCount(),
-						extensionStatuses: footerData.getExtensionStatuses(),
-						paint,
-					});
-				},
-			};
-		});
-	}
-
 	pi.on("session_start", (_event, ctx) => {
 		sst.sessionDate = formatSessionDate();
 		if (sst.recordStore) sst.recordStore.flushIfDirty();
@@ -1764,7 +1581,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		// the gate at 73% and paying a full uncached re-read). loadExistingState returns
 		// false for genuinely new sessions (no state.json), so resetFromMessages remains
 		// the correct fallback there.
-		const m = ensureManager(ctx, true);
+		const m = ensureManager(sst, ctx, true);
 		const { projectDir, sessionId } = ensureRecordStore(sst, ctx);
 		sst.emergencySweepCount = 0;
 		sst.handoffPending = false;
@@ -1836,7 +1653,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 							: {}),
 					},
 				});
-				startSyncStampWatcher(ctx, memHome);
+				startSyncStampWatcher(sst, ctx, memHome);
 				if (mig.ledgerMigrated > 0 || mig.handoffMigrated) {
 					triggerBackgroundMemorySync("push", memHome);
 				} else {
@@ -1856,7 +1673,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			m.queueNote(notice);
 			if (ctx.hasUI) ctx.ui.notify(notice, "info");
 		}
-		if (sst.footerEnabled) installSawtoothFooter(ctx);
+		if (sst.footerEnabled) installSawtoothFooter(sst, ctx);
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
@@ -1934,7 +1751,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		sst.lastAutoFrameTurn = undefined;
 		sst.activeFrame = null;
 		sst.pendingFrame = null;
-		const m = ensureManager(ctx);
+		const m = ensureManager(sst, ctx);
 		if (isNativeBridge(m)) {
 			m.discardStaged();
 			m.syncFromSession(ctx.sessionManager, ctx.model);
@@ -1989,7 +1806,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	// ---- Prompt: append one byte-stable section; no prompt replacement ------------------ //
 
 	pi.on("before_agent_start", (event, ctx) => {
-		const m = ensureManager(ctx);
+		const m = ensureManager(sst, ctx);
 		sst.livelockMonitor.recordUserPrompt();
 		if (!event.systemPromptOptions) return;
 		const prevSections = event.systemPromptOptions.sections ?? {};
@@ -2003,7 +1820,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	// ---- Adoption: apply the model's transcript edits before each LLM call -------------- //
 
 	pi.on("context", (event, ctx) => {
-		const m = ensureManager(ctx);
+		const m = ensureManager(sst, ctx);
 		const pe = ensurePagingEngine(sst, m.sessionDir, ctx.cwd);
 		const headSnapshotCache = useHeadSnapshotCache(sst, ctx.model);
 		const cachePriceRatio = computeEffectiveCacheDiscount(ctx.model, sst.observedBilledCacheWrite);
@@ -2153,7 +1970,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		sst.footerGitRefresh?.();
 		const hadStagedEdit = sst.stagedThisTurn;
 		sst.stagedThisTurn = false;
-		const currentManager = sst.manager ?? ensureManager(ctx);
+		const currentManager = sst.manager ?? ensureManager(sst, ctx);
 		if (event.message.role !== "assistant") return;
 		const assistant = event.message as AssistantMessage;
 
@@ -2361,7 +2178,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("handoff", {
 		description: "Compile <=40-line repo-verified handoff baton into memory store (also written automatically on shutdown)",
 		handler: async (args, ctx) => {
-			const m = ensureManager(ctx);
+			const m = ensureManager(sst, ctx);
 			const handoffPath = compileHandoffBaton(sst, ctx, m, args.trim() || undefined);
 			sst.resetAdvised = false;
 			if (ctx.hasUI) ctx.ui.notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`, "info");
@@ -2447,7 +2264,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			if (/^handoff(?:\s|$)/i.test(trimmed)) {
-				const m = ensureManager(ctx);
+				const m = ensureManager(sst, ctx);
 				const handoffPath = compileHandoffBaton(sst, ctx, m, trimmed.slice(7).trim() || undefined);
 				sst.resetAdvised = false;
 				notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`);
@@ -2765,7 +2582,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		description:
 			"Scoped exploration frame: /frame <label> opens; /frame return <finding> folds it cache-safely; /frame status|cancel",
 		handler: async (args, ctx) => {
-			const m = ensureManager(ctx);
+			const m = ensureManager(sst, ctx);
 			const trimmed = args.trim();
 			const notify = (msg: string): void => {
 				if (ctx.hasUI) ctx.ui.notify(msg, "info");
@@ -2826,7 +2643,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		description: "Toggle sawtooth footer (off restores stock pi footer)",
 		handler: async (_args, ctx) => {
 			sst.footerEnabled = !sst.footerEnabled;
-			if (sst.footerEnabled) installSawtoothFooter(ctx);
+			if (sst.footerEnabled) installSawtoothFooter(sst, ctx);
 			else if (ctx.hasUI && typeof ctx.ui.setFooter === "function") ctx.ui.setFooter(undefined);
 			if (ctx.hasUI) ctx.ui.notify(sst.footerEnabled ? "Sawtooth footer enabled" : "Stock footer restored", "info");
 		},
@@ -2838,7 +2655,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			switch ((rawSub ?? "").toLowerCase()) {
 				case "":
 				case "status": {
-					const m = sst.manager ?? ensureManager(ctx);
+					const m = sst.manager ?? ensureManager(sst, ctx);
 					const active = m.getActiveEntries(ctx.model);
 					const idSpan: [number, number] | null =
 						active.length > 0 ? [active[0]!.id, active[active.length - 1]!.id] : null;
@@ -2859,7 +2676,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 						ctx.ui.notify("/transcript edit requires an interactive UI.", "warning");
 						return;
 					}
-					const m = sst.manager ?? ensureManager(ctx);
+					const m = sst.manager ?? ensureManager(sst, ctx);
 					if (isNativeBridge(m)) {
 						ctx.ui.notify("Native v2 stores context_edit nodes directly in the Pi session tree; use compact_context or /tree.", "info");
 						return;
@@ -2880,7 +2697,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				case "revert": {
-					const m = sst.manager ?? ensureManager(ctx);
+					const m = sst.manager ?? ensureManager(sst, ctx);
 					if (isNativeBridge(m)) {
 						ctx.ui.notify("Native v2 edits are tree nodes in SessionManager; use /tree to branch before an edit.", "info");
 						return;
@@ -2895,7 +2712,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				case "reset": {
-					const m = sst.manager ?? ensureManager(ctx);
+					const m = sst.manager ?? ensureManager(sst, ctx);
 					if (isNativeBridge(m)) {
 						m.discardStaged();
 						m.syncFromSession(ctx.sessionManager, ctx.model);

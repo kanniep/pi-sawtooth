@@ -1,6 +1,6 @@
 import type { SawtoothState } from "./state.ts";
 import { type SawtoothBackend } from "./state.ts";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, watch } from "node:fs";
 import { type LedgerEntry, type LedgerEntryInput, appendLedgerEntries, parseLedger, resolveLedgerPath, resolveTeamLedgerPath, validateAndNormalizeLedgerEntries, verifyLedgerEntry } from "../project-ledger.ts";
 import { canonicalLedgerKey, factToLedgerEntry, ledgerEntryToFact, saveMemory, verifyMemory } from "../memory-store.ts";
 import { type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -10,7 +10,7 @@ import { VirtualPagingEngine } from "../v4-paging.ts";
 import { ProjectRecordStore, extractRepoFileTokens, resolveProjectStorageDir } from "../project-record.ts";
 import { entryTextPreview, isCondensedSummaryEntry } from "../planner.ts";
 import { type AssistantMessage } from "@earendil-works/pi-ai";
-import { emitMemoryUi, refreshMemStoreIfChanged } from "./memory-sync.ts";
+import { emitMemoryUi, pollMemorySyncStampUi, refreshMemStoreIfChanged, stopSyncStampWatcher } from "./memory-sync.ts";
 
 export function getExistingTranscriptPath(sst: SawtoothState, m: SawtoothBackend): string | undefined {
 	if (sst.transcriptPathChecked !== m.transcriptPath) {
@@ -263,5 +263,45 @@ export function indexActiveDeltaEntries(sst: SawtoothState, ctx: ExtensionContex
 			}
 		}
 		if (entry.id > sst.lastIndexedEntryId) sst.lastIndexedEntryId = entry.id;
+	}
+}
+
+export function startSyncStampWatcher(sst: SawtoothState, ctx: ExtensionContext, memHome: string): void {
+	stopSyncStampWatcher(sst);
+	if (!ctx.hasUI || !existsSync(memHome)) return;
+	sst.syncWatchCtx = ctx;
+	try {
+		// Recursive so external writes to memories/<slug>/ (CLI, another session,
+		// git sync pull) are seen, not just .sync.stamp churn.
+		const watcher = watch(memHome, { persistent: false, recursive: true }, (_ev, filename) => {
+			const name = filename ? String(filename) : "";
+			if (!name || name === ".sync.stamp") {
+				if (sst.syncWatchCtx) pollMemorySyncStampUi(sst, sst.syncWatchCtx, memHome, true);
+				return;
+			}
+			// .git/.gitignore/.sync.lock churn never changes counts; the debounced
+			// recompute below is mtime-gated anyway, so filtered events stay free.
+			if (name === ".gitignore" || name === ".sync.lock" || name.startsWith(".git/") || name.startsWith(".git\\")) return;
+			// Near-real-time footer memory badge: recompute once after external
+			// store writes settle instead of waiting for the next session_start.
+			if (sst.memFooterRefreshTimer) clearTimeout(sst.memFooterRefreshTimer);
+			sst.memFooterRefreshTimer = setTimeout(() => {
+				sst.memFooterRefreshTimer = null;
+				const wctx = sst.syncWatchCtx;
+				if (!wctx || !sst.memStore) return;
+				const before = sst.memStore.stamp;
+				refreshMemStoreIfChanged(sst);
+				if (sst.memStore.stamp === before) return;
+				try {
+					refreshLedgerFooterCache(sst, wctx.cwd, ensureRecordStore(sst, wctx).projectDir);
+				} catch {
+					/* display-only: footer refresh must never fail a turn */
+				}
+			}, 400);
+		});
+		watcher.on("error", () => {});
+		sst.syncStampWatcher = watcher;
+	} catch {
+		/* fallback to poll on tool_call/agent_end */
 	}
 }
