@@ -4,7 +4,7 @@
 
 `pi-sawtooth` is a self-managed context extension for [Pi](https://github.com/earendil-works/pi-mono). It keeps long coding sessions on a **15% working-memory budget floor** (EOQ may raise it on 1M/200k windows when cheaper) while protecting your provider's prompt cache — so compacting context actually *saves* money and turns instead of quietly costing more.
 
-**Current release: v6.22** (284/284 tests; sealed holdout −30.55% to −40.29% vs v5.0).
+**Current release: v6.22** (287/287 tests; sealed holdout −30.55% to −40.29% vs v5.0).
 
 > See [VERSIONS.md](./VERSIONS.md) and [GitHub Releases](https://github.com/kanniep/pi-sawtooth/releases) for release history.
 
@@ -47,7 +47,7 @@ Measured with `scripts/measure-vs-stock.ts` using exact per-turn billed pricing 
 | Hot-path projection (200t / 300t warm) | **0.89 ms** (`5.10x`) / **1.41 ms** (`4.69x`), **−95.8%** checkpoint bytes |
 | Extension hook latency (200t stress) | `tool_result` **0.23 ms** p50, `turn_end` **0.65 ms** p50, **0** mid-turn disk writes |
 | Native memory store | **100%** morphological & identifier recall, **5.29 ms** load+verify, **0** external binaries |
-| Test suite & typecheck | **284 / 284** passing (262 sawtooth + 22 quiet), **0** TypeScript errors |
+| Test suite & typecheck | **287 / 287** passing (262 sawtooth + 25 quiet), **0** TypeScript errors |
 
 ### v6.18–v6.20 — Deeper Fault-Free Savings + Quiet TUI
 
@@ -206,11 +206,17 @@ Shrinks each `codemode` row from ~25 lines to one:
 - `ctrl+o` expands the full script, every nested call, and full output.
 
 ### `round-summary.ts`
-When a round settles, appends a shaded status strip (never sent to the model):
+While a round is running, shows a plain-text status line in footer row 3 (`ctx.ui.setStatus`), ticked every second:
 
-`⟲ 3 turns · 42.3s · in 12.5k · out 1.2k · cache 97% (156k) · $0.42` with the round's completion timestamp right-aligned. Usage sums every assistant message and any tool result reporting usage (nested codemode model calls included).
+`⟳ 3 turns · 42.3s · cache 97% · $0.42`
 
-Timestamps are local (`HH:MM:SS` for today, `YYYY-MM-DD HH:MM:SS` for older entries). Tests: `npm run test:quiet` (22 cases via `jiti` against real `pi-tui` components).
+When a round settles, appends a shaded status strip (never sent to the model) with the same compact summary and the round's completion timestamp right-aligned:
+
+`⟲ 3 turns · 42.3s · cache 97% · $0.42`
+
+In/out tokens and absolute cache reads are omitted because the footer already reports them; usage still sums every assistant message and any tool result reporting usage (nested codemode model calls included). Live status clears on settle/shutdown.
+
+Timestamps are local (`HH:MM:SS` for today, `YYYY-MM-DD HH:MM:SS` for older entries). Tests: `npm run test:quiet` (25 cases via `jiti` against real `pi-tui` components).
 
 ---
 

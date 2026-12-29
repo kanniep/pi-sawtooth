@@ -1,15 +1,21 @@
 /**
  * Round summary.
  *
- * When the agent finishes a round and control returns to you, appends a
- * display-only entry (never sent to the model) with:
+ * While a round is running, shows a plain-text status line in footer row 3
+ * (via ctx.ui.setStatus) that ticks once per second:
  *
- *   ⟲ 3 turns · 42.3s · in 12.5k · out 1.2k · cache 97% (156k) · $0.42
+ *   ⟳ 2 turns · 5.2s · cache 97% · $0.03
  *
- * plus a right-aligned completion timestamp (time-only for today).
+ * When the agent settles and control returns to you, appends a display-only
+ * entry (never sent to the model) with the same compact summary plus a
+ * right-aligned completion timestamp (time-only for today):
+ *
+ *   ⟲ 3 turns · 42.3s · cache 97% · $0.42
  *
  * Usage accumulates from every assistant message and every tool result that
  * reports usage (nested model calls inside codemode scripts count too).
+ * In/out tokens and absolute cache reads stay in the entry data but are not
+ * shown in the line because the footer already reports them.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -26,14 +32,24 @@ interface RoundData {
 	cost: number;
 }
 
-function freshRound(): RoundData {
-	return { turns: 0, startedAt: null, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+interface RoundSummaryData {
+	turns: number;
+	durationMs: number;
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	aborted: boolean;
 }
 
-function fmtTokens(n: number): string {
-	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-	if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-	return `${n}`;
+interface RoundTheme {
+	fg: (kind: string, text: string) => string;
+	bold: (text: string) => string;
+}
+
+function freshRound(): RoundData {
+	return { turns: 0, startedAt: null, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 }
 
 function fmtCost(cost: number): string {
@@ -60,6 +76,29 @@ function fmtDuration(ms: number): string {
 	return `${Math.floor(totalSec / 60)}m${totalSec % 60}s`;
 }
 
+/**
+ * Shared compact formatter for the live footer status and settled entry strip.
+ * Omit theme for plain text (setStatus is sanitized by the footer, which strips ANSI).
+ */
+function formatRoundLine(d: RoundSummaryData, icon: string, theme?: RoundTheme): string {
+	const sep = theme ? theme.fg("muted", " · ") : " · ";
+	const parts: string[] = [];
+	const turns = `${icon} ${d.turns} turn${d.turns === 1 ? "" : "s"}`;
+	parts.push(theme ? theme.fg("muted", theme.bold(turns)) : turns);
+	const duration = fmtDuration(d.durationMs);
+	parts.push(theme ? theme.fg("muted", duration) : duration);
+	const cacheTotal = d.cacheRead + d.input;
+	if (cacheTotal > 0 && d.cacheRead > 0) {
+		const hit = Math.round((d.cacheRead / cacheTotal) * 100);
+		const cache = `cache ${hit}%`;
+		parts.push(theme ? theme.fg("muted", cache) : cache);
+	}
+	const cost = fmtCost(d.cost);
+	parts.push(theme ? theme.fg("accent", cost) : cost);
+	if (d.aborted) parts.push(theme ? theme.fg("warning", "aborted") : "aborted");
+	return parts.join(sep);
+}
+
 /** One shaded strip: left summary, optional right-aligned timestamp, filled edge to edge. */
 class SummaryStrip implements Component {
 	constructor(
@@ -82,34 +121,65 @@ class SummaryStrip implements Component {
 
 export default function (pi: ExtensionAPI) {
 	let round = freshRound();
+	let ticker: ReturnType<typeof setInterval> | null = null;
+	let statusUi: any = null;
+
+	const setStatus = (ui: any, text: string | undefined) => {
+		if (!ui || typeof ui.setStatus !== "function") return;
+		try {
+			ui.setStatus("round-summary", text);
+		} catch {
+			// UI may be unavailable during teardown.
+		}
+	};
+
+	const stopTicker = () => {
+		if (ticker !== null) {
+			clearInterval(ticker);
+			ticker = null;
+		}
+	};
+
+	const renderLiveStatus = () => {
+		if (round.startedAt === null) return;
+		setStatus(
+			statusUi,
+			formatRoundLine(
+				{
+					turns: round.turns,
+					durationMs: Math.max(0, Date.now() - round.startedAt),
+					input: round.input,
+					output: round.output,
+					cacheRead: round.cacheRead,
+					cacheWrite: round.cacheWrite,
+					cost: round.cost,
+					aborted: false,
+				},
+				"⟳",
+			),
+		);
+	};
+
+	const startLiveStatus = (ctx: any) => {
+		const ui = ctx?.ui;
+		if (ui && typeof ui.setStatus === "function") statusUi = ui;
+		if (round.startedAt === null) return;
+		renderLiveStatus();
+		if (ticker === null) {
+			ticker = setInterval(renderLiveStatus, 1000);
+			(ticker as any).unref?.();
+		}
+	};
+
+	const clearLiveStatus = (ctx?: any) => {
+		stopTicker();
+		const ui = ctx?.ui && typeof ctx.ui.setStatus === "function" ? ctx.ui : statusUi;
+		setStatus(ui, undefined);
+		statusUi = null;
+	};
 
 	pi.registerEntryRenderer("round-summary", (entry: any, _options: any, theme: any) => {
-		const d = entry.data as {
-			turns: number;
-			durationMs: number;
-			timestamp?: number;
-			input: number;
-			output: number;
-			cacheRead: number;
-			cacheWrite: number;
-			cost: number;
-			aborted: boolean;
-		};
-
-		const sep = theme.fg("muted", " · ");
-		const parts: string[] = [];
-		parts.push(theme.fg("muted", theme.bold(`⟲ ${d.turns} turn${d.turns === 1 ? "" : "s"}`)));
-		parts.push(theme.fg("muted", fmtDuration(d.durationMs)));
-		parts.push(theme.fg("muted", `in ${fmtTokens(d.input)}`));
-		parts.push(theme.fg("muted", `out ${fmtTokens(d.output)}`));
-		const cacheTotal = d.cacheRead + d.input;
-		if (cacheTotal > 0 && d.cacheRead > 0) {
-			const hit = Math.round((d.cacheRead / cacheTotal) * 100);
-			parts.push(theme.fg("muted", `cache ${hit}% (${fmtTokens(d.cacheRead)})`));
-		}
-		if (d.cacheWrite > 0) parts.push(theme.fg("muted", `cache+write ${fmtTokens(d.cacheWrite)}`));
-		parts.push(theme.fg("accent", fmtCost(d.cost)));
-		if (d.aborted) parts.push(theme.fg("warning", "aborted"));
+		const d = entry.data as RoundSummaryData & { timestamp?: number };
 
 		// Completion time from the entry; for older entries fall back to the session entry timestamp.
 		let ts = d.timestamp;
@@ -121,42 +191,52 @@ export default function (pi: ExtensionAPI) {
 
 		// Shaded block so it reads as a status strip, not agent prose.
 		return safeTuiComponent(
-			() => new SummaryStrip(` ${parts.join(sep)}`, right, (text) => theme.bg("customMessageBg", text)),
+			() => new SummaryStrip(` ${formatRoundLine(d, "⟲", theme)}`, right, (text) => theme.bg("customMessageBg", text)),
 			`⟲ ${d.turns} turns · ${fmtCost(d.cost)}`,
 		);
 	});
 
-	pi.on("agent_start", async (_event: any, _ctx: any) => {
+	pi.on("agent_start", async (_event: any, ctx: any) => {
 		if (round.startedAt === null) round.startedAt = Date.now();
+		startLiveStatus(ctx);
 	});
 
-	pi.on("message_end", async (event: any, _ctx: any) => {
+	pi.on("message_end", async (event: any, ctx: any) => {
 		const message = event?.message;
 		if (!message) return;
 		if (message.role === "assistant") round.turns++;
 		const usage = message.usage;
-		if (!usage) return;
-		round.input += usage.input ?? 0;
-		round.output += usage.output ?? 0;
-		round.cacheRead += usage.cacheRead ?? 0;
-		round.cacheWrite += usage.cacheWrite ?? 0;
-		round.cost += usage.cost?.total ?? 0;
+		if (usage) {
+			round.input += usage.input ?? 0;
+			round.output += usage.output ?? 0;
+			round.cacheRead += usage.cacheRead ?? 0;
+			round.cacheWrite += usage.cacheWrite ?? 0;
+			round.cost += usage.cost?.total ?? 0;
+		}
+		if (round.startedAt !== null && (message.role === "assistant" || usage)) startLiveStatus(ctx);
 	});
 
-	pi.on("agent_settled", async (event: any, _ctx: any) => {
-		if (round.startedAt === null || round.turns === 0) return;
-		const now = Date.now();
-		pi.appendEntry("round-summary", {
-			turns: round.turns,
-			timestamp: now,
-			durationMs: now - round.startedAt,
-			input: round.input,
-			output: round.output,
-			cacheRead: round.cacheRead,
-			cacheWrite: round.cacheWrite,
-			cost: round.cost,
-			aborted: Boolean(event?.aborted),
-		});
+	pi.on("agent_settled", async (event: any, ctx: any) => {
+		clearLiveStatus(ctx);
+		if (round.startedAt !== null && round.turns > 0) {
+			const now = Date.now();
+			pi.appendEntry("round-summary", {
+				turns: round.turns,
+				timestamp: now,
+				durationMs: now - round.startedAt,
+				input: round.input,
+				output: round.output,
+				cacheRead: round.cacheRead,
+				cacheWrite: round.cacheWrite,
+				cost: round.cost,
+				aborted: Boolean(event?.aborted),
+			});
+		}
+		round = freshRound();
+	});
+
+	pi.on("session_shutdown", async (_event: any, ctx: any) => {
+		clearLiveStatus(ctx);
 		round = freshRound();
 	});
 }

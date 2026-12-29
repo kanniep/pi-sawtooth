@@ -10,6 +10,14 @@ function setup() {
 	return pi;
 }
 
+function statusCtx() {
+	const statuses = [];
+	return {
+		statuses,
+		ctx: { ui: { setStatus: (key, text) => statuses.push([key, text]) } },
+	};
+}
+
 const usage = (input, output, cacheRead, cost, cacheWrite = 0) => ({
 	message: { role: "assistant", usage: { input, output, cacheRead, cacheWrite, cost: { total: cost } } },
 });
@@ -45,15 +53,77 @@ test("no entry when no assistant turns", async () => {
 	assert.equal(pi.entries.length, 0);
 });
 
-test("entry renderer formats turns, tokens, cache hit, cost, aborted", () => {
+test("live status uses shared compact line, ticks, and clears on settle", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_000_000 });
 	const pi = setup();
-	const data = { turns: 1, durationMs: 42300, timestamp: Date.now(), input: 12500, output: 1200, cacheRead: 156000, cacheWrite: 0, cost: 0.42, aborted: true };
+	const { statuses, ctx } = statusCtx();
+
+	await pi.emit("agent_start", {}, ctx);
+	assert.deepEqual(statuses.at(-1), ["round-summary", "⟳ 0 turns · 0ms · $0"]);
+
+	t.mock.timers.tick(1000);
+	assert.equal(statuses.at(-1)[1], "⟳ 0 turns · 1.0s · $0");
+
+	await pi.emit("message_end", usage(100, 20, 900, 0.02, 5), ctx);
+	const running = statuses.at(-1)[1];
+	assert.equal(running, "⟳ 1 turn · 1.0s · cache 90% · $0.02");
+	assert.ok(!running.includes("\x1b"), "live status is plain text");
+
+	await pi.emit("agent_settled", { aborted: false }, ctx);
+	assert.deepEqual(statuses.at(-1), ["round-summary", undefined]);
+	assert.equal(pi.entries.length, 1);
+
+	const after = statuses.length;
+	t.mock.timers.tick(2000);
+	assert.equal(statuses.length, after, "ticker cleared on settle");
+});
+
+test("settle with zero turns clears live status and resets round", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 2_000_000 });
+	const pi = setup();
+	const { statuses, ctx } = statusCtx();
+
+	await pi.emit("agent_start", {}, ctx);
+	t.mock.timers.tick(1500);
+	await pi.emit("agent_settled", {}, ctx);
+	assert.equal(pi.entries.length, 0);
+	assert.deepEqual(statuses.at(-1), ["round-summary", undefined]);
+
+	t.mock.timers.tick(2000);
+	await pi.emit("agent_start", {}, ctx);
+	await pi.emit("message_end", usage(100, 20, 900, 0.02), ctx);
+	await pi.emit("agent_settled", {}, ctx);
+	assert.equal(pi.entries.length, 1);
+	assert.equal(pi.entries[0].data.turns, 1);
+	assert.ok(pi.entries[0].data.durationMs < 1000, "new round duration excludes the zero-turn round");
+});
+
+test("session_shutdown clears live status and ticker", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 3_000_000 });
+	const pi = setup();
+	const { statuses, ctx } = statusCtx();
+
+	await pi.emit("agent_start", {}, ctx);
+	assert.equal(statuses.length, 1);
+	await pi.emit("session_shutdown", {}, ctx);
+	assert.deepEqual(statuses.at(-1), ["round-summary", undefined]);
+
+	const after = statuses.length;
+	t.mock.timers.tick(2000);
+	assert.equal(statuses.length, after, "ticker cleared on shutdown");
+});
+
+test("entry renderer formats compact turns, duration, cache hit, cost, aborted", () => {
+	const pi = setup();
+	const data = { turns: 1, durationMs: 42300, timestamp: Date.now(), input: 12500, output: 1200, cacheRead: 156000, cacheWrite: 5, cost: 0.42, aborted: true };
 	const line = stripAnsi(pi.entryRenderer({ data }, {}, theme).render(120)[0]);
 	assert.match(line, /⟲ 1 turn /);
 	assert.match(line, /42\.3s/);
-	assert.match(line, /in 12\.5k/);
-	assert.match(line, /out 1\.2k/);
-	assert.match(line, /cache 93% \(156\.0k\)/);
+	assert.match(line, /cache 93%/);
+	assert.doesNotMatch(line, /in 12\.5k/);
+	assert.doesNotMatch(line, /out 1\.2k/);
+	assert.doesNotMatch(line, /156\.0k/);
+	assert.doesNotMatch(line, /cache\+write/);
 	assert.match(line, /\$0\.42/);
 	assert.match(line, /aborted/);
 });
