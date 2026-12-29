@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { scanNativeV2File } from "../scripts/report.ts";
+import { scanNativeV2File } from "../../scripts/report.ts";
 import {
 	buildLongHorizonCodingWorkload,
 	buildMultiModelChaosWorkload,
@@ -14,7 +14,7 @@ import {
 	runSimulation,
 	SIM_MODELS,
 	type WorkloadStep,
-} from "../scripts/sim.ts";
+} from "../../scripts/sim.ts";
 
 // Predictable wire: cpt=4, zero sys overhead => totalTokens ~ contentChars/4 (128-tok blocks).
 const mkMsg = (chars: number) => ({ role: "user", content: "x".repeat(chars) });

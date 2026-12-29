@@ -12,16 +12,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import sawtoothExtension from "../extensions/index.ts";
+import sawtoothExtension from "../../extensions/index.ts";
 import {
 	findStaleMemoriesForPaths,
 	loadProjectAndGlobalMemories,
 	resolveProjectSlug,
 	saveMemory,
 	verifyMemory,
-} from "../extensions/memory-store.ts";
-import { computeFileProvenance, validateAndNormalizeLedgerEntries } from "../extensions/project-ledger.ts";
-import { clearRepoIdentityCaches, resolveWorkspaceIdentity } from "../extensions/repo-identity.ts";
+} from "../../extensions/memory-store.ts";
+import { computeFileProvenance, validateAndNormalizeLedgerEntries } from "../../extensions/project-ledger.ts";
+import { clearRepoIdentityCaches, resolveWorkspaceIdentity } from "../../extensions/repo-identity.ts";
 
 function git(cwd: string, args: string[]): string {
 	return execFileSync("git", args, {

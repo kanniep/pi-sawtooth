@@ -14,7 +14,7 @@ import {
 	readGitHeadFast,
 	resolveWorkspaceIdentity,
 	verifyProvenanceSpecs,
-} from "../extensions/repo-identity.ts";
+} from "../../extensions/repo-identity.ts";
 import {
 	computeMemoryStoreStamp,
 	factToLedgerEntry,
@@ -28,10 +28,10 @@ import {
 	saveMemory,
 	searchMemories,
 	verifyMemory,
-} from "../extensions/memory-store.ts";
-import { appendLedgerEntries, writeHandoffPacket } from "../extensions/project-ledger.ts";
-import { ProjectRecordStore, resolveProjectStorageDir } from "../extensions/project-record.ts";
-import { VirtualPagingEngine } from "../extensions/v4-paging.ts";
+} from "../../extensions/memory-store.ts";
+import { appendLedgerEntries, writeHandoffPacket } from "../../extensions/project-ledger.ts";
+import { ProjectRecordStore, resolveProjectStorageDir } from "../../extensions/project-record.ts";
+import { VirtualPagingEngine } from "../../extensions/v4-paging.ts";
 
 function git(cwd: string, ...args: string[]): string {
 	return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();

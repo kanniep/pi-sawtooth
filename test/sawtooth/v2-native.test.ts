@@ -23,7 +23,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import sawtoothExtension, {
 	buildStructuralStub,
-} from "../extensions/index.ts";
+} from "../../extensions/index.ts";
 
 function makeUserMsg(text: string, ts = 1000): UserMessage {
 	return { role: "user", content: text, timestamp: ts };
@@ -502,7 +502,7 @@ describe("pi-sawtooth v2 Native Pi 1.10 SessionManager DAG integration", () => {
 			const h = createRealNativeHarness(root);
 			// Legacy v1 appended customType="sawtooth-edit"; hasNativeBranchEdits must NOT treat that alone as native v2!
 			h.sm.appendCustomEntry("sawtooth-edit", { mode: "append", ranges: [[0, 3]] });
-			const { hasNativeBranchEdits } = await import("../extensions/session-bridge.ts");
+			const { hasNativeBranchEdits } = await import("../../extensions/session-bridge.ts");
 			assert.equal(hasNativeBranchEdits(h.sm.getBranch()), false);
 
 			await h.emit("session_start", { type: "session_start", reason: "startup" });

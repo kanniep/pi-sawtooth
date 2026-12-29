@@ -18,13 +18,13 @@ import sawtoothExtension, {
 	buildTranscriptSection,
 	formatMeterWithFill,
 	isCompactingToolCall,
-} from "../extensions/index.ts";
-import { createInitialMeta } from "../extensions/meter.ts";
+} from "../../extensions/index.ts";
+import { createInitialMeta } from "../../extensions/meter.ts";
 import {
 	loadProjectAndGlobalMemories,
 	resolveProjectSlug,
 	verifyMemory,
-} from "../extensions/memory-store.ts";
+} from "../../extensions/memory-store.ts";
 
 function git(cwd: string, ...args: string[]): void {
 	execFileSync("git", args, { cwd, stdio: "pipe" });

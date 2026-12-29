@@ -11,8 +11,8 @@ import {
 	type MemoryUiColorKind,
 	type MemoryUiEvent,
 	type MemoryUiStyle,
-} from "../extensions/memory-ui.ts";
-import { readMemorySyncStamp } from "../extensions/memory-sync.ts";
+} from "../../extensions/memory-ui.ts";
+import { readMemorySyncStamp } from "../../extensions/memory-sync.ts";
 
 function makeRecordingStyle() {
 	const calls: Array<{ op: string; kind?: MemoryUiColorKind; text: string }> = [];

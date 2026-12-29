@@ -3,14 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { decideFrameFold } from "../extensions/index.ts";
-import type { ActiveEntry } from "../extensions/transcript.ts";
+import { decideFrameFold } from "../../extensions/index.ts";
+import type { ActiveEntry } from "../../extensions/transcript.ts";
 import {
 	enrichSummaryWithFolioL2,
 	extractFolioL2Manifest,
 	findUnverifiedSummarySymbols,
-} from "../extensions/v3-mechanisms.ts";
-import { VirtualPagingEngine } from "../extensions/v4-paging.ts";
+} from "../../extensions/v3-mechanisms.ts";
+import { VirtualPagingEngine } from "../../extensions/v4-paging.ts";
 
 function makeEntry(
 	id: number,

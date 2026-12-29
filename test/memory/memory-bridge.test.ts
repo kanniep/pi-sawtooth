@@ -26,14 +26,14 @@ import {
 	serializeMemory,
 	strictAnchorHarvest,
 	verifyMemory,
-} from "../extensions/memory-store.ts";
+} from "../../extensions/memory-store.ts";
 import {
 	getMemorySyncStatus,
 	initMemoryGitSync,
 	syncMemoryNow,
-} from "../extensions/memory-sync.ts";
-import { computeFileProvenance, type LedgerEntry } from "../extensions/project-ledger.ts";
-import { resolveProjectStorageDir } from "../extensions/project-record.ts";
+} from "../../extensions/memory-sync.ts";
+import { computeFileProvenance, type LedgerEntry } from "../../extensions/project-ledger.ts";
+import { resolveProjectStorageDir } from "../../extensions/project-record.ts";
 
 function git(cwd: string, ...args: string[]): string {
 	return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();

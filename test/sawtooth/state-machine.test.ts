@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { LivelockProgressMonitor } from "../extensions/livelock.ts";
-import { VirtualPagingEngine, type PagingMessageLike } from "../extensions/v4-paging.ts";
+import { LivelockProgressMonitor } from "../../extensions/livelock.ts";
+import { VirtualPagingEngine, type PagingMessageLike } from "../../extensions/v4-paging.ts";
 
 function makePrng(seed: number): () => number {
 	let s = seed >>> 0;

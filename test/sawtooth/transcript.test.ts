@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
-import { coalesceConsecutiveUserMessages, sha256, TranscriptManager } from "../extensions/transcript.ts";
+import { coalesceConsecutiveUserMessages, sha256, TranscriptManager } from "../../extensions/transcript.ts";
 
 const TINY_PNG = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",

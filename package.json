@@ -44,7 +44,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test \"test/*.test.ts\" \"extensions/quiet/test/*.test.mjs\"",
+    "test": "node --test \"test/*.test.ts\" \"test/memory/*.test.ts\" \"test/sawtooth/*.test.ts\" \"test/scripts/*.test.ts\" \"extensions/quiet/test/*.test.mjs\"",
     "test:quiet": "node --test \"extensions/quiet/test/*.test.mjs\"",
     "check": "npm run typecheck && npm test",
     "report": "node scripts/report.ts",

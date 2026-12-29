@@ -15,9 +15,9 @@ import {
 	OwnCacheLcpMeter,
 	VirtualPagingEngine,
 	type PagingMessageLike,
-} from "../extensions/v4-paging.ts";
-import { planAutoFrameFold, planSurgicalCuration } from "../extensions/planner.ts";
-import type { ActiveEntry } from "../extensions/transcript.ts";
+} from "../../extensions/v4-paging.ts";
+import { planAutoFrameFold, planSurgicalCuration } from "../../extensions/planner.ts";
+import type { ActiveEntry } from "../../extensions/transcript.ts";
 
 describe("v4 Hybrid: Batch Break-Even Gate (R * c * B > (w - c) * S)", () => {
 	it("blocks below minBatchTokens and unprofitable flushes, fires on break-even and hard ceiling", () => {

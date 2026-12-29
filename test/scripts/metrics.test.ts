@@ -4,7 +4,7 @@ import {
 	auditSummaryIdentifierHallucinations,
 	computeFramesCacheAttribution,
 	computeHindsightOptimalFullSweepDP,
-} from "../scripts/metrics.ts";
+} from "../../scripts/metrics.ts";
 
 describe("v4.3 Measurement Primitives (LazySweep DP OPT, Frames, Hallucination Audit)", () => {
 	it("computes exact O(T^2) hindsight OPT and verifies LazySweep stays within 2x competitive bound", () => {

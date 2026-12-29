@@ -3,8 +3,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { VirtualPagingEngine, type PagingMessageLike, type PagingRuntimeInfo } from "../extensions/v4-paging.ts";
-import { textBlockKey } from "../extensions/paging-provenance.ts";
+import { VirtualPagingEngine, type PagingMessageLike, type PagingRuntimeInfo } from "../../extensions/v4-paging.ts";
+import { textBlockKey } from "../../extensions/paging-provenance.ts";
 
 const BASE_RUNTIME: PagingRuntimeInfo = {
 	contextWindow: 1_000_000,

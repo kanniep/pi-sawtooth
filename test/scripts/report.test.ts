@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { METER_RE, parseTok } from "../scripts/report.ts";
+import { METER_RE, parseTok } from "../../scripts/report.ts";
 
 describe("sawtooth report parsing", () => {
 	it("parses compact token counts", () => {

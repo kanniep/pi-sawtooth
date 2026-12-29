@@ -12,7 +12,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { ensureMemoryGitIgnore, readMemorySyncStamp, syncMemoryNow, triggerBackgroundMemorySync } from "../extensions/memory-sync.ts";
+import { ensureMemoryGitIgnore, readMemorySyncStamp, syncMemoryNow, triggerBackgroundMemorySync } from "../../extensions/memory-sync.ts";
 
 const REAL_GIT = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
 

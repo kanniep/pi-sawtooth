@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import sawtoothExtension from "../extensions/index.ts";
+import sawtoothExtension from "../../extensions/index.ts";
 import {
 	archiveMemoryById,
 	auditAndPruneMemories,
@@ -54,14 +54,14 @@ import {
 	stripPrivateTags,
 	struggleRecall,
 	verifyMemory,
-} from "../extensions/memory-store.ts";
-import { syncMemoryNow } from "../extensions/memory-sync.ts";
-import { validateAndNormalizeLedgerEntries } from "../extensions/project-ledger.ts";
-import { computeFileProvenance, inferAnchorSymbol } from "../extensions/repo-identity.ts";
-import { sanitizeForIndex } from "../extensions/project-record.ts";
-import { redactSecretsSameLength } from "../extensions/secret-scan.ts";
-import { scrubAgentArtifacts } from "../extensions/secret-scrub.ts";
-import { validateToolPairing, type ActiveEntry } from "../extensions/transcript.ts";
+} from "../../extensions/memory-store.ts";
+import { syncMemoryNow } from "../../extensions/memory-sync.ts";
+import { validateAndNormalizeLedgerEntries } from "../../extensions/project-ledger.ts";
+import { computeFileProvenance, inferAnchorSymbol } from "../../extensions/repo-identity.ts";
+import { sanitizeForIndex } from "../../extensions/project-record.ts";
+import { redactSecretsSameLength } from "../../extensions/secret-scan.ts";
+import { scrubAgentArtifacts } from "../../extensions/secret-scrub.ts";
+import { validateToolPairing, type ActiveEntry } from "../../extensions/transcript.ts";
 
 function git(cwd: string, ...args: string[]): string {
 	return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -509,7 +509,7 @@ describe("v6.1 detail richness, anti-crowding fault-in, word-boundary BM25, orth
 
 	it("surfaces rationale + L2 read_ref hint on rich memories and ranks MUST/high-utility above trivial notes", async () => {
 		const { root, repo, home } = makeWorkspace();
-		const { memoryFaultIn, ledgerEntryToFact, factToLedgerEntry } = await import("../extensions/memory-store.ts");
+		const { memoryFaultIn, ledgerEntryToFact, factToLedgerEntry } = await import("../../extensions/memory-store.ts");
 		try {
 			const slug = resolveProjectSlug(repo, home)!;
 			const p = computeFileProvenance(repo, "cache.ts#cacheKey");
@@ -1220,7 +1220,7 @@ describe("v6.2 memory lifecycle: 4 categories, MemHouse stale-on-touch/rename, G
 			assert.ok(Array.isArray(rep.issues));
 
 			// handoff packet: post-fold activity present -> prior-fold heading
-			const { compileHandoffPacket } = await import("../extensions/project-ledger.ts");
+			const { compileHandoffPacket } = await import("../../extensions/project-ledger.ts");
 			const withFold = compileHandoffPacket({
 				sessionId: "s1",
 				state: "OPEN: wire v6.2",
@@ -1236,7 +1236,7 @@ describe("v6.2 memory lifecycle: 4 categories, MemHouse stale-on-touch/rename, G
 	});
 
 	it("preserves choice/why/tried/quote in factToLedgerEntry for manual DECISION/DEAD_END and user/feedback notes", async () => {
-		const { factToLedgerEntry } = await import("../extensions/memory-store.ts");
+		const { factToLedgerEntry } = await import("../../extensions/memory-store.ts");
 		const { root, repo, home } = makeWorkspace();
 		try {
 			const slug = resolveProjectSlug(repo, home)!;

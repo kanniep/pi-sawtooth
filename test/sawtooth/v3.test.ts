@@ -12,9 +12,9 @@ import {
 	reduceBulkyShellOutput,
 	shouldFoldOnColdCacheWritePremium,
 	shouldTriggerSkiRental,
-} from "../extensions/v3-mechanisms.ts";
-import type { ActiveEntry } from "../extensions/transcript.ts";
-import { computeCachePenaltyFactor, computeEffectiveCacheDiscount, isImplicitCacheModel } from "../extensions/index.ts";
+} from "../../extensions/v3-mechanisms.ts";
+import type { ActiveEntry } from "../../extensions/transcript.ts";
+import { computeCachePenaltyFactor, computeEffectiveCacheDiscount, isImplicitCacheModel } from "../../extensions/index.ts";
 
 function mkEntry(id: number, role: "user" | "assistant" | "toolResult", content: unknown): ActiveEntry {
 	return {

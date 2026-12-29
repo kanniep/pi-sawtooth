@@ -5,11 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import * as v4 from "../extensions/v4-paging.ts";
-import * as gate from "../extensions/paging-gate.ts";
-import * as prov from "../extensions/paging-provenance.ts";
-import { sanitizeTerminalInlineText, safeRenderLines, safeTuiComponent } from "../extensions/tui-safe.ts";
-import { auditSettingsPin } from "../scripts/check-install-pin.ts";
+import * as v4 from "../../extensions/v4-paging.ts";
+import * as gate from "../../extensions/paging-gate.ts";
+import * as prov from "../../extensions/paging-provenance.ts";
+import { sanitizeTerminalInlineText, safeRenderLines, safeTuiComponent } from "../../extensions/tui-safe.ts";
+import { auditSettingsPin } from "../../scripts/check-install-pin.ts";
 
 function makeTmpSessionDir(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "sawtooth-safesunk-test-"));

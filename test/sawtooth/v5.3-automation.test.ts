@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { decideFrameFold, evaluateLazySweepGate, planAutoFrameFold } from "../extensions/index.ts";
-import type { ActiveEntry } from "../extensions/transcript.ts";
+import { decideFrameFold, evaluateLazySweepGate, planAutoFrameFold } from "../../extensions/index.ts";
+import type { ActiveEntry } from "../../extensions/transcript.ts";
 
 function makeEntry(
 	id: number,

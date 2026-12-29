@@ -5,8 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import sawtoothExtension from "../extensions/index.ts";
-import { runSimulation } from "../scripts/sim.ts";
+import sawtoothExtension from "../../extensions/index.ts";
+import { runSimulation } from "../../scripts/sim.ts";
 
 function git(cwd: string, ...args: string[]): string {
 	return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { renderSawtoothFooter } from "../extensions/footer.ts";
+import { renderSawtoothFooter } from "../../extensions/footer.ts";
 import {
 	computeCachePenaltyFactor,
 	computeEffectiveCacheDiscount,
@@ -15,10 +15,10 @@ import {
 	normalizeRepoPath,
 	planSurgicalCuration,
 	VirtualPagingEngine,
-} from "../extensions/index.ts";
-import { analyze, getAnalyzeSha256 } from "../scripts/ab/analyze.ts";
-import { createInitialMeta } from "../extensions/meter.ts";
-import type { ActiveEntry } from "../extensions/transcript.ts";
+} from "../../extensions/index.ts";
+import { analyze, getAnalyzeSha256 } from "../../scripts/ab/analyze.ts";
+import { createInitialMeta } from "../../extensions/meter.ts";
+import type { ActiveEntry } from "../../extensions/transcript.ts";
 
 function bigText(tag: string, lines = 90): string {
 	return Array.from({ length: lines }, (_, i) => `${tag} line ${i}: deterministic body text padding for token floor`).join("\n");

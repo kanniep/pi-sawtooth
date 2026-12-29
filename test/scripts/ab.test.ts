@@ -3,11 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { aggregateEvents, createJsonlSplitter, createRng, promptTokens, shuffled, type RunResult, type Usage } from "../scripts/ab/protocol.ts";
-import { maskToolResults } from "../scripts/ab/arms/masking-only.ts";
-import { analyze, exactSignFlipPOneSided, pairedScoreDiffCi95, unbiasedPassAtK, unbiasedPassPowK } from "../scripts/ab/analyze.ts";
-import { runExperiment } from "../scripts/ab/runner.ts";
-import { TASKS } from "../scripts/ab/tasks.ts";
+import { aggregateEvents, createJsonlSplitter, createRng, promptTokens, shuffled, type RunResult, type Usage } from "../../scripts/ab/protocol.ts";
+import { maskToolResults } from "../../scripts/ab/arms/masking-only.ts";
+import { analyze, exactSignFlipPOneSided, pairedScoreDiffCi95, unbiasedPassAtK, unbiasedPassPowK } from "../../scripts/ab/analyze.ts";
+import { runExperiment } from "../../scripts/ab/runner.ts";
+import { TASKS } from "../../scripts/ab/tasks.ts";
 
 function usage(input: number, output: number, cacheRead: number, cacheWrite: number): Usage {
 	const cost = { input: input * 3e-6, output: output * 15e-6, cacheRead: cacheRead * 0.3e-6, cacheWrite: cacheWrite * 3.75e-6 };

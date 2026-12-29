@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { reduceBulkyShellOutput } from "../extensions/v3-mechanisms.ts";
-import { extractShellMutationPaths, VirtualPagingEngine } from "../extensions/v4-paging.ts";
+import { reduceBulkyShellOutput } from "../../extensions/v3-mechanisms.ts";
+import { extractShellMutationPaths, VirtualPagingEngine } from "../../extensions/v4-paging.ts";
 
 function bigText(tag: string, lines = 90): string {
 	return Array.from({ length: lines }, (_, i) => `${tag} line ${i}: deterministic body text padding for token floor`).join("\n");

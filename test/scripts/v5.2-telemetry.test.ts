@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { aggregateEvents, PRICE_TABLE_VERSION, type AggregateMeta } from "../scripts/ab/protocol.ts";
-import { computeTaskHash, gradeProbes, type ProbeDef, type TaskDef } from "../scripts/ab/tasks.ts";
+import { aggregateEvents, PRICE_TABLE_VERSION, type AggregateMeta } from "../../scripts/ab/protocol.ts";
+import { computeTaskHash, gradeProbes, type ProbeDef, type TaskDef } from "../../scripts/ab/tasks.ts";
 
 const baseMeta: AggregateMeta = {
 	taskId: "t", seed: 1, arm: "sawtooth", blockId: "b", orderIdx: 0,
