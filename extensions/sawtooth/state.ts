@@ -172,3 +172,7 @@ export function createSawtoothState(): SawtoothState {
 		sessionDate: formatSessionDate(),
 	};
 }
+
+export const EDIT_ENTRY_TYPE = "sawtooth-edit";
+export const REVERT_ENTRY_TYPE = "sawtooth-revert";
+export const MAX_CONSECUTIVE_BLOCKED_TURNS = 2;
