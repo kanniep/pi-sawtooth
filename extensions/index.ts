@@ -646,10 +646,15 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	let lastSeenSyncStampTs = -1;
 	let syncStampWatcher: FSWatcher | null = null;
 	let syncWatchCtx: ExtensionContext | null = null;
+	let memFooterRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 	function stopSyncStampWatcher(): void {
 		if (syncStampWatcher) {
 			try { syncStampWatcher.close(); } catch { /* ignore */ }
 			syncStampWatcher = null;
+		}
+		if (memFooterRefreshTimer) {
+			clearTimeout(memFooterRefreshTimer);
+			memFooterRefreshTimer = null;
 		}
 		syncWatchCtx = null;
 	}
@@ -658,10 +663,33 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		if (!ctx.hasUI || !existsSync(memHome)) return;
 		syncWatchCtx = ctx;
 		try {
-			const watcher = watch(memHome, { persistent: false }, (_ev, filename) => {
-				if (!filename || String(filename) === ".sync.stamp") {
+			// Recursive so external writes to memories/<slug>/ (CLI, another session,
+			// git sync pull) are seen, not just .sync.stamp churn.
+			const watcher = watch(memHome, { persistent: false, recursive: true }, (_ev, filename) => {
+				const name = filename ? String(filename) : "";
+				if (!name || name === ".sync.stamp") {
 					if (syncWatchCtx) pollMemorySyncStampUi(syncWatchCtx, memHome, true);
+					return;
 				}
+				// .git/.gitignore/.sync.lock churn never changes counts; the debounced
+				// recompute below is mtime-gated anyway, so filtered events stay free.
+				if (name === ".gitignore" || name === ".sync.lock" || name.startsWith(".git/") || name.startsWith(".git\\")) return;
+				// Near-real-time footer memory badge: recompute once after external
+				// store writes settle instead of waiting for the next session_start.
+				if (memFooterRefreshTimer) clearTimeout(memFooterRefreshTimer);
+				memFooterRefreshTimer = setTimeout(() => {
+					memFooterRefreshTimer = null;
+					const wctx = syncWatchCtx;
+					if (!wctx || !memStore) return;
+					const before = memStore.stamp;
+					refreshMemStoreIfChanged();
+					if (memStore.stamp === before) return;
+					try {
+						refreshLedgerFooterCache(wctx.cwd, ensureRecordStore(wctx).projectDir);
+					} catch {
+						/* display-only: footer refresh must never fail a turn */
+					}
+				}, 400);
 			});
 			watcher.on("error", () => {});
 			syncStampWatcher = watcher;
