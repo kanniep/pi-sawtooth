@@ -312,13 +312,15 @@ export {
 } from "./planner.ts";
 
 import { planAutoFrameFold, type AutoFrameOptions } from "./planner.ts";
+import { createSawtoothState, type SawtoothBackend } from "./sawtooth/state.ts";
+import { appendTelemetry, computeCacheWriteRatio, computeEffectiveBudget, remainingCalls } from "./sawtooth/budget.ts";
 export { planAutoFrameFold, type AutoFrameOptions } from "./planner.ts";
 
 const EDIT_ENTRY_TYPE = "sawtooth-edit";
 const REVERT_ENTRY_TYPE = "sawtooth-revert";
 
-const EXPECTED_TURNS = (() => { const v = Number(process.env.PI_SAWTOOTH_EXPECTED_TURNS); return Number.isFinite(v) && v > 0 ? Math.round(v) : null; })();
-const TELEMETRY_PATH = process.env.PI_SAWTOOTH_TELEMETRY?.trim() || null;
+
+
 
 
 const POST_EDIT_GRACE_TURNS = 2;
@@ -592,8 +594,6 @@ const CompactContextParams = Type.Object({
 	),
 });
 
-type SawtoothBackend = NativeSessionBridge | TranscriptManager;
-
 function isNativeBridge(b: SawtoothBackend): b is NativeSessionBridge {
 	return "isNativeV2" in b && b.isNativeV2 === true;
 }
@@ -639,36 +639,30 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		});
 		return new Text(lines.join("\n"), 0, 0);
 	});
-	let memoryUiVerbosity: MemoryUiVerbosity = "events";
-	let memorySyncStateCache: "ok" | "dirty" | "ahead" | "behind" | "error" | "off" | undefined = undefined;
-	let memorySyncCountCache = 0;
-	let lastSeenSyncStampMtimeMs = -1;
-	let lastSeenSyncStampTs = -1;
-	let syncStampWatcher: FSWatcher | null = null;
-	let syncWatchCtx: ExtensionContext | null = null;
-	let memFooterRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+	const sst = createSawtoothState();
+
 	function stopSyncStampWatcher(): void {
-		if (syncStampWatcher) {
-			try { syncStampWatcher.close(); } catch { /* ignore */ }
-			syncStampWatcher = null;
+		if (sst.syncStampWatcher) {
+			try { sst.syncStampWatcher.close(); } catch { /* ignore */ }
+			sst.syncStampWatcher = null;
 		}
-		if (memFooterRefreshTimer) {
-			clearTimeout(memFooterRefreshTimer);
-			memFooterRefreshTimer = null;
+		if (sst.memFooterRefreshTimer) {
+			clearTimeout(sst.memFooterRefreshTimer);
+			sst.memFooterRefreshTimer = null;
 		}
-		syncWatchCtx = null;
+		sst.syncWatchCtx = null;
 	}
 	function startSyncStampWatcher(ctx: ExtensionContext, memHome: string): void {
 		stopSyncStampWatcher();
 		if (!ctx.hasUI || !existsSync(memHome)) return;
-		syncWatchCtx = ctx;
+		sst.syncWatchCtx = ctx;
 		try {
 			// Recursive so external writes to memories/<slug>/ (CLI, another session,
 			// git sync pull) are seen, not just .sync.stamp churn.
 			const watcher = watch(memHome, { persistent: false, recursive: true }, (_ev, filename) => {
 				const name = filename ? String(filename) : "";
 				if (!name || name === ".sync.stamp") {
-					if (syncWatchCtx) pollMemorySyncStampUi(syncWatchCtx, memHome, true);
+					if (sst.syncWatchCtx) pollMemorySyncStampUi(sst.syncWatchCtx, memHome, true);
 					return;
 				}
 				// .git/.gitignore/.sync.lock churn never changes counts; the debounced
@@ -676,14 +670,14 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				if (name === ".gitignore" || name === ".sync.lock" || name.startsWith(".git/") || name.startsWith(".git\\")) return;
 				// Near-real-time footer memory badge: recompute once after external
 				// store writes settle instead of waiting for the next session_start.
-				if (memFooterRefreshTimer) clearTimeout(memFooterRefreshTimer);
-				memFooterRefreshTimer = setTimeout(() => {
-					memFooterRefreshTimer = null;
-					const wctx = syncWatchCtx;
-					if (!wctx || !memStore) return;
-					const before = memStore.stamp;
+				if (sst.memFooterRefreshTimer) clearTimeout(sst.memFooterRefreshTimer);
+				sst.memFooterRefreshTimer = setTimeout(() => {
+					sst.memFooterRefreshTimer = null;
+					const wctx = sst.syncWatchCtx;
+					if (!wctx || !sst.memStore) return;
+					const before = sst.memStore.stamp;
 					refreshMemStoreIfChanged();
-					if (memStore.stamp === before) return;
+					if (sst.memStore.stamp === before) return;
 					try {
 						refreshLedgerFooterCache(wctx.cwd, ensureRecordStore(wctx).projectDir);
 					} catch {
@@ -692,7 +686,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 				}, 400);
 			});
 			watcher.on("error", () => {});
-			syncStampWatcher = watcher;
+			sst.syncStampWatcher = watcher;
 		} catch {
 			/* fallback to poll on tool_call/agent_end */
 		}
@@ -700,7 +694,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 	function emitMemoryUi(ctx: ExtensionContext, event: Omit<MemoryUiEvent, "ts"> & { ts?: number }): void {
 		if (!ctx.hasUI) return;
 		const full: MemoryUiEvent = { ...event, ts: event.ts ?? Date.now() };
-		if (!shouldEmitMemoryUiEvent(full, memoryUiVerbosity)) return;
+		if (!shouldEmitMemoryUiEvent(full, sst.memoryUiVerbosity)) return;
 		try {
 			pi.appendEntry<MemoryUiEvent>(MEM_UI_ENTRY_TYPE, full);
 		} catch {
@@ -708,9 +702,9 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		}
 	}
 	function pollMemorySyncStampUi(ctx: ExtensionContext, memHome = memoryStoreHome(), emitChanges = true): void {
-		if (!memStore) {
-			memorySyncStateCache = "off";
-			memorySyncCountCache = 0;
+		if (!sst.memStore) {
+			sst.memorySyncStateCache = "off";
+			sst.memorySyncCountCache = 0;
 			return;
 		}
 		const stampPath = join(memHome, ".sync.stamp");
@@ -720,15 +714,15 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		} catch {
 			return;
 		}
-		if (mtimeMs === lastSeenSyncStampMtimeMs) return;
-		lastSeenSyncStampMtimeMs = mtimeMs;
+		if (mtimeMs === sst.lastSeenSyncStampMtimeMs) return;
+		sst.lastSeenSyncStampMtimeMs = mtimeMs;
 		const stamp = readMemorySyncStamp(memHome);
 		if (!stamp) return;
-		const isNew = lastSeenSyncStampTs >= 0 && stamp.ts > lastSeenSyncStampTs;
-		lastSeenSyncStampTs = stamp.ts;
+		const isNew = sst.lastSeenSyncStampTs >= 0 && stamp.ts > sst.lastSeenSyncStampTs;
+		sst.lastSeenSyncStampTs = stamp.ts;
 		if (!stamp.ok) {
-			memorySyncStateCache = "error";
-			memorySyncCountCache = 0;
+			sst.memorySyncStateCache = "error";
+			sst.memorySyncCountCache = 0;
 			if (emitChanges && isNew) {
 				emitMemoryUi(ctx, {
 					kind: "sync_error",
@@ -743,8 +737,8 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			}
 			return;
 		}
-		memorySyncStateCache = "ok";
-		memorySyncCountCache = 0;
+		sst.memorySyncStateCache = "ok";
+		sst.memorySyncCountCache = 0;
 		if (emitChanges && isNew) {
 			const n = stamp.committed ?? 0;
 			const fileWord = `${n} ${n === 1 ? "file" : "files"}`;
@@ -783,56 +777,22 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			}
 		}
 	}
-	let manager: SawtoothBackend | null = null;
-	let pagingEngine: VirtualPagingEngine | null = null;
-	let footerEnabled = true;
-	let observedFoldCount = 0;
-	let gitStatusCache: FooterGitStatus | null = null;
-	let gitProbeInFlight = false;
-	let lastGitProbeAt = 0;
-	let footerGitRefresh: (() => void) | null = null;
-	let pagingSessionDir: string | null = null;
-	let recordStore: ProjectRecordStore | null = null;
-	let recordStoreKey: string | null = null;
-	let lastIndexedEntryId = -1;
-	let recentCommands: ResetCommand[] = [];
-	let recentFilesWindow: Array<{ turn: number; files: string[] }> = [];
-	let foldedPrefixFiles = new Set<string>();
-	let lastResetSignalTurn: number | undefined = undefined;
-	let ledgerCountCache = 0;
-	let ledgerStaleCountCache = 0;
-	let handoffPending = false;
-	// v6.0 native memory store: zero external binaries, in-process reads + optional git sync.
-	let memStore: {
-		slug: ProjectSlug;
-		mems: MemoryEntry[];
-		stamp: string;
-		shownIds: Set<string>;
-		staleNotedIds: Set<string>;
-		notesSent: number;
-		consecutiveToolErrors: number;
-		struggleNotesSent: number;
-		durableWritesThisSession: number;
-		repoEditsThisSession: number;
-	} | null = null;
-
-	let lastExternalMemSyncAt = 0;
 
 	/** Sub-10us mtime-gated live reload so mid-session writes & synced remote updates appear immediately. */
 	function refreshMemStoreIfChanged(force = false): void {
-		if (!memStore) return;
-		const nextStamp = computeMemoryStoreStamp(memStore.slug.slug);
-		if (force || nextStamp !== memStore.stamp) {
-			const externalChange = !force && nextStamp !== memStore.stamp;
-			memStore.mems = loadProjectAndGlobalMemories(memStore.slug.slug);
-			memStore.stamp = computeMemoryStoreStamp(memStore.slug.slug);
-			if (externalChange && Date.now() - lastExternalMemSyncAt >= 30_000) {
+		if (!sst.memStore) return;
+		const nextStamp = computeMemoryStoreStamp(sst.memStore.slug.slug);
+		if (force || nextStamp !== sst.memStore.stamp) {
+			const externalChange = !force && nextStamp !== sst.memStore.stamp;
+			sst.memStore.mems = loadProjectAndGlobalMemories(sst.memStore.slug.slug);
+			sst.memStore.stamp = computeMemoryStoreStamp(sst.memStore.slug.slug);
+			if (externalChange && Date.now() - sst.lastExternalMemSyncAt >= 30_000) {
 				try {
 					const st = getMemorySyncStatus();
 					if (st.gitInitialized && st.dirtyCount > 0) {
-						lastExternalMemSyncAt = Date.now();
-						memorySyncStateCache = "dirty";
-						memorySyncCountCache = st.dirtyCount;
+						sst.lastExternalMemSyncAt = Date.now();
+						sst.memorySyncStateCache = "dirty";
+						sst.memorySyncCountCache = st.dirtyCount;
 						triggerBackgroundMemorySync("push");
 					}
 				} catch {
@@ -842,29 +802,26 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	let transcriptPathChecked: string | null = null;
-	let transcriptPathExists = false;
-
 	function getExistingTranscriptPath(m: SawtoothBackend): string | undefined {
-		if (transcriptPathChecked !== m.transcriptPath) {
-			transcriptPathChecked = m.transcriptPath;
-			transcriptPathExists = existsSync(m.transcriptPath);
-		} else if (!transcriptPathExists) {
-			transcriptPathExists = existsSync(m.transcriptPath);
+		if (sst.transcriptPathChecked !== m.transcriptPath) {
+			sst.transcriptPathChecked = m.transcriptPath;
+			sst.transcriptPathExists = existsSync(m.transcriptPath);
+		} else if (!sst.transcriptPathExists) {
+			sst.transcriptPathExists = existsSync(m.transcriptPath);
 		}
-		return transcriptPathExists ? m.transcriptPath : undefined;
+		return sst.transcriptPathExists ? m.transcriptPath : undefined;
 	}
 
 	/** Load durable facts from native memory store (+ optional read-only team .pi/sawtooth-ledger.md, or legacy LEDGER.md fallback). */
 	function loadMergedLedgerEntries(cwd: string, projectDir: string): LedgerEntry[] {
 		const teamPath = resolveTeamLedgerPath(cwd);
-		const localPath = teamPath ?? (!memStore ? resolveLedgerPath(cwd, projectDir) : null);
+		const localPath = teamPath ?? (!sst.memStore ? resolveLedgerPath(cwd, projectDir) : null);
 		const local = localPath && existsSync(localPath) ? parseLedger(readFileSync(localPath, "utf8")) : [];
 		refreshMemStoreIfChanged();
-		if (!memStore || memStore.mems.length === 0) return local;
+		if (!sst.memStore || sst.memStore.mems.length === 0) return local;
 		const seen = new Set(local.map((e) => canonicalLedgerKey(e)));
 		const merged = [...local];
-		for (const mem of memStore.mems) {
+		for (const mem of sst.memStore.mems) {
 			const entry = factToLedgerEntry(mem);
 			if (!entry) continue;
 			const key = canonicalLedgerKey(entry);
@@ -882,15 +839,15 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 		sessionId: string,
 		inputs: LedgerEntryInput[],
 	): { entries: LedgerEntry[]; written: number; archived: number; target: string } {
-		if (memStore) {
+		if (sst.memStore) {
 			const normalized = validateAndNormalizeLedgerEntries(ctx.cwd, inputs);
 			let archived = 0;
 			let savedCount = 0;
 			const keptEntries: LedgerEntry[] = [];
 			const blockedRules: string[] = [];
 			for (const entry of normalized) {
-				const fact = ledgerEntryToFact(entry, { project: memStore.slug.name, session: sessionId });
-				const r = saveMemory(fact, memStore.slug.slug, { archiveSuperseded: true });
+				const fact = ledgerEntryToFact(entry, { project: sst.memStore.slug.name, session: sessionId });
+				const r = saveMemory(fact, sst.memStore.slug.slug, { archiveSuperseded: true });
 				if (r.outcome === "blocked_secret") {
 					blockedRules.push(...(r.secretRules ?? ["secret"]));
 					emitMemoryUi(ctx, {
@@ -912,7 +869,7 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 					details: {
 						kind: entry.kind,
 						id: r.id,
-						slug: memStore.slug.slug,
+						slug: sst.memStore.slug.slug,
 						...(entry.why ? { why: entry.why } : {}),
 						...(entry.failedBecause ? { failed: entry.failedBecause } : {}),
 						...(entry.files?.length ? { files: entry.files.join(", ") } : {}),
@@ -924,80 +881,39 @@ export default function sawtoothExtension(pi: ExtensionAPI): void {
 			if (keptEntries.length === 0 && blockedRules.length > 0) {
 				throw new Error(`SECRET_DETECTED: refused to persist secret material (${Array.from(new Set(blockedRules)).join(", ")})`);
 			}
-			memStore.durableWritesThisSession += savedCount;
+			sst.memStore.durableWritesThisSession += savedCount;
 			refreshMemStoreIfChanged(true);
 			refreshLedgerFooterCache(ctx.cwd, projectDir);
-			if (savedCount > 0 || archived > 0) memorySyncStateCache = "dirty";
+			if (savedCount > 0 || archived > 0) sst.memorySyncStateCache = "dirty";
 			triggerBackgroundMemorySync("push");
 			return {
 				entries: keptEntries,
 				written: Math.max(savedCount, keptEntries.length),
 				archived,
-				target: `memory:${memStore.slug.slug}`,
+				target: `memory:${sst.memStore.slug.slug}`,
 			};
 		}
 		const res = appendLedgerEntries(ctx.cwd, projectDir, inputs);
 		refreshLedgerFooterCache(ctx.cwd, projectDir);
 		return { entries: res.entries, written: res.written, archived: res.archived, target: res.path };
 	}
-	let resetAdvised = false;
-	let emergencySweepCount = 0;
-	const lcpMeter = new OwnCacheLcpMeter();
-	const livelockMonitor = new LivelockProgressMonitor();
-	let pendingLivelockNote: string | null = null;
-	let stagedThisTurn = false;
-	let activeFrame: { startId: number; label: string } | null = null;
-	let pendingFrame: { start: number; end: number; summary: string } | null = null;
-let lastAutoFrameTurn: number | undefined = undefined;
-	let turnsOverSoftBudget = 0;
-	let graceUntilTurn: number | null = null;
-	let consecutiveBlockedTurns = 0;
-	let lastBlockedTurn: number | null = null;
-	let lastGateRecovery: { turn: number; ratioAfter: number } | null = null;
-	let lastCuratedTurn: number | null = null;
-	let opportunisticNotices = 0;
-	let consecutiveColdMissTurns = 0;
-	let singleCodemodeRun = 0;
-	let justSwitchedModel = false;
-	let observedHeadSnapshotCache = false;
-	let observedBilledCacheWrite = false;
-	let stagedPreservedPrefixToks = 0;
-	let stagedPreservedPrefixCount = 0;
-	let checkPostEditCacheToks = 0;
-	let lastAssistantTs = 0;
-	let idleSweepEvaluatedTurn: number | null = null;
-	let pendingPostCompactSweep: { minCandidateIndex: number } | null = null;
-	// v3 EOQ / ski-rental tracking state
-	let growthEmaTokens = 3_500;
-	let growthSumTokens = 3_500 * 3;
-	let growthSamples = 3;
-	let prevWarmCtxTokens = 0;
-	let accumulatedExcessRentTokens = 0;
-	let observedLandingEmaTokens: number | null = null;
-	let lastSoftBudgetTokens: number | null = null;
-	let budgetCacheKey = "";
-	let budgetCacheVal: ReturnType<typeof computeEffectiveBudgetUncached> | null = null;
-	let lastBudgetWindow: number | null = null;
-	let lastNudgeTurn: number | null = null;
-	let lastNudgeReason: "nudge" | "ski-rental" | "gate" | "voluntary" = "voluntary";
-	let lastFoldSummaryChars = 0;
 
 	function ensurePagingEngine(sessionDir: string, cwd?: string): VirtualPagingEngine {
-		if (!pagingEngine || pagingSessionDir !== sessionDir) {
-			pagingEngine = new VirtualPagingEngine(sessionDir, cwd ? { cwd } : {});
-			pagingSessionDir = sessionDir;
+		if (!sst.pagingEngine || sst.pagingSessionDir !== sessionDir) {
+			sst.pagingEngine = new VirtualPagingEngine(sessionDir, cwd ? { cwd } : {});
+			sst.pagingSessionDir = sessionDir;
 		} else if (cwd) {
-			pagingEngine.setCwd(cwd);
+			sst.pagingEngine.setCwd(cwd);
 		}
-		return pagingEngine;
+		return sst.pagingEngine;
 	}
 
 	function refreshLedgerFooterCache(cwd: string, projectDir: string): { total: number; stale: number } {
-		if (memStore) {
+		if (sst.memStore) {
 			refreshMemStoreIfChanged();
 			let total = 0;
 			let stale = 0;
-			for (const mem of memStore.mems) {
+			for (const mem of sst.memStore.mems) {
 				if (mem.type === "session" && mem.tags.includes("handoff")) continue;
 				total += 1;
 				// Historical session snapshots (milestones/migrated) don't trip the live-invariant !stale badge.
@@ -1009,14 +925,14 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				total += teamEntries.length;
 				for (const e of teamEntries) if (verifyLedgerEntry(e, cwd).status === "STALE") stale += 1;
 			}
-			ledgerCountCache = total;
-			ledgerStaleCountCache = stale;
+			sst.ledgerCountCache = total;
+			sst.ledgerStaleCountCache = stale;
 			return { total, stale };
 		}
 		const ledgerPath = resolveLedgerPath(cwd, projectDir);
 		if (!existsSync(ledgerPath)) {
-			ledgerCountCache = 0;
-			ledgerStaleCountCache = 0;
+			sst.ledgerCountCache = 0;
+			sst.ledgerStaleCountCache = 0;
 			return { total: 0, stale: 0 };
 		}
 		const entries = parseLedger(readFileSync(ledgerPath, "utf8"));
@@ -1024,8 +940,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		for (const e of entries) {
 			if (verifyLedgerEntry(e, cwd).status === "STALE") stale += 1;
 		}
-		ledgerCountCache = entries.length;
-		ledgerStaleCountCache = stale;
+		sst.ledgerCountCache = entries.length;
+		sst.ledgerStaleCountCache = stale;
 		return { total: entries.length, stale };
 	}
 
@@ -1033,23 +949,23 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		const sessionId = ctx.sessionManager.getSessionId() || "ephemeral";
 		const projectDir = resolveProjectStorageDir(ctx.cwd);
 		const key = `${projectDir}::${sessionId}`;
-		if (!recordStore || recordStoreKey !== key) {
-			if (recordStore) recordStore.flushIfDirty();
-			recordStore = new ProjectRecordStore(projectDir, sessionId);
-			recordStoreKey = key;
-			lastIndexedEntryId = -1;
+		if (!sst.recordStore || sst.recordStoreKey !== key) {
+			if (sst.recordStore) sst.recordStore.flushIfDirty();
+			sst.recordStore = new ProjectRecordStore(projectDir, sessionId);
+			sst.recordStoreKey = key;
+			sst.lastIndexedEntryId = -1;
 		}
-		return { store: recordStore, projectDir, sessionId };
+		return { store: sst.recordStore, projectDir, sessionId };
 	}
 
 	function recordRecentFiles(turn: number, files: string[]): void {
 		if (files.length === 0) return;
-		const cur = recentFilesWindow.find((w) => w.turn === turn);
+		const cur = sst.recentFilesWindow.find((w) => w.turn === turn);
 		if (cur) {
 			for (const f of files) if (!cur.files.includes(f)) cur.files.push(f);
 		} else {
-			recentFilesWindow.push({ turn, files: [...new Set(files)] });
-			if (recentFilesWindow.length > 16) recentFilesWindow = recentFilesWindow.slice(-16);
+			sst.recentFilesWindow.push({ turn, files: [...new Set(files)] });
+			if (sst.recentFilesWindow.length > 16) sst.recentFilesWindow = sst.recentFilesWindow.slice(-16);
 		}
 	}
 
@@ -1059,12 +975,12 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		if (active.length === 0) return;
 		// O(log N) start index when only indexing newly appended delta entries
 		let startIdx = 0;
-		if (!includeFoldSummaries && lastIndexedEntryId >= 0) {
+		if (!includeFoldSummaries && sst.lastIndexedEntryId >= 0) {
 			let lo = 0;
 			let hi = active.length;
 			while (lo < hi) {
 				const mid = (lo + hi) >>> 1;
-				if (active[mid]!.id <= lastIndexedEntryId) lo = mid + 1;
+				if (active[mid]!.id <= sst.lastIndexedEntryId) lo = mid + 1;
 				else hi = mid;
 			}
 			startIdx = lo;
@@ -1074,13 +990,13 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		for (let idx = startIdx; idx < active.length; idx++) {
 			const entry = active[idx]!;
 			const isFold = isCondensedSummaryEntry(entry);
-			if (!includeFoldSummaries && entry.id <= lastIndexedEntryId) continue;
-			if (includeFoldSummaries && !isFold && entry.id <= lastIndexedEntryId) continue;
+			if (!includeFoldSummaries && entry.id <= sst.lastIndexedEntryId) continue;
+			if (includeFoldSummaries && !isFold && entry.id <= sst.lastIndexedEntryId) continue;
 			const { text } = entryTextPreview(entry);
 			if (!text.trim()) continue;
 			if (isFold) {
 				const files = extractRepoFileTokens(text);
-				for (const f of files) foldedPrefixFiles.add(f.split("#")[0]!);
+				for (const f of files) sst.foldedPrefixFiles.add(f.split("#")[0]!);
 				store.upsertDoc({
 					docId: `${sessionId}:fold:${entry.id}`,
 					sessionId,
@@ -1094,7 +1010,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const l2Match = /^\[L2 files\]\s*(.+)$/m.exec(text);
 				if (l2Match?.[1]) {
 					const l2Files = extractRepoFileTokens(l2Match[1]);
-					for (const f of l2Files) foldedPrefixFiles.add(f.split("#")[0]!);
+					for (const f of l2Files) sst.foldedPrefixFiles.add(f.split("#")[0]!);
 					store.upsertDoc({
 						docId: `${sessionId}:l2:${entry.id}`,
 						sessionId,
@@ -1138,199 +1054,68 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					});
 				}
 			}
-			if (entry.id > lastIndexedEntryId) lastIndexedEntryId = entry.id;
+			if (entry.id > sst.lastIndexedEntryId) sst.lastIndexedEntryId = entry.id;
 		}
-	}
-
-	function appendTelemetry(record: Record<string, unknown>): void {
-		if (!TELEMETRY_PATH) return;
-		try {
-			appendFileSync(TELEMETRY_PATH, JSON.stringify({ ts: Date.now(), ...record }) + "\n", "utf8");
-		} catch { /* telemetry must never break a run */ }
-	}
-
-	function remainingCalls(meta: SawtoothMeta): number | null {
-		return EXPECTED_TURNS != null ? Math.max(0, EXPECTED_TURNS - meta.turn) : null;
-	}
-
-	function computeCacheWriteRatio(model?: ModelCostLike | null): number {
-		// Implicit caches (Gemini/Qwen/OpenAI) have no write surcharge unless live usage
-		// reports cacheWrite > 0 (e.g. OpenAI 12h extended tier or Gemini Hydrogen).
-		if (!hasBilledCacheWrite(model, observedBilledCacheWrite)) return 1.0;
-		const inp = model?.cost?.input ?? 0;
-		const cw = model?.cost?.cacheWrite ?? 0;
-		return inp > 0 && cw > inp ? cw / inp : 1.0;
-	}
-
-	function computeEffectiveBudget(
-		meta: SawtoothMeta,
-		entries: readonly ActiveEntry[],
-		model?: ModelCostLike | null,
-	) {
-		const win = meta.contextWindow ?? 0;
-		const firstId = entries[0]?.id ?? -1;
-		const lastId = entries.length > 0 ? (entries[entries.length - 1]?.id ?? -1) : -1;
-		const pinnedCount = pagingEngine ? pagingEngine.getStats().pinnedCount : 0;
-		const relief = livelockMonitor.getActiveBudgetRelief(meta.turn);
-		const rem = remainingCalls(meta);
-		const modelKey = model
-			? `${model.id ?? ""}:${model.cost?.input ?? 0}:${model.cost?.output ?? 0}:${model.cost?.cacheRead ?? 0}:${model.cost?.cacheWrite ?? 0}`
-			: "";
-		const key = `${meta.turn}|${win}|${entries.length}|${firstId}|${lastId}|${growthEmaTokens}|${observedLandingEmaTokens ?? ""}|${lastSoftBudgetTokens ?? ""}|${pinnedCount}|${relief}|${rem}|${observedBilledCacheWrite ? 1 : 0}|${modelKey}`;
-		if (budgetCacheVal && budgetCacheKey === key) return budgetCacheVal;
-		const val = computeEffectiveBudgetUncached(meta, entries, model);
-		budgetCacheKey = key;
-		budgetCacheVal = val;
-		return val;
-	}
-
-	function computeEffectiveBudgetUncached(
-		meta: SawtoothMeta,
-		entries: readonly ActiveEntry[],
-		model?: ModelCostLike | null,
-	) {
-		const win = meta.contextWindow ?? 0;
-		const cutoffIdx = computeSafeCutoffIndex([...entries]);
-		const tailChars = entries
-			.slice(Math.max(0, cutoffIdx + 1))
-			.reduce((s, e) => s + entryTextPreview(e).chars, 0);
-		const estimatedLanding = estimateLandingTokens({
-			retainedHotTailTokens: estimateTokensFromChars(tailChars),
-		});
-		// Prefer the observed post-fold landing EMA (meter [m] edit tokensAfterEst); cold-start
-		// fallback uses the honest ~3k static overhead + retained tail estimate.
-		const landingTokens = observedLandingEmaTokens ?? estimatedLanding;
-		const cacheDiscount = computeEffectiveCacheDiscount(model, observedBilledCacheWrite);
-		const cacheWriteRatio = computeCacheWriteRatio(model);
-		const hasModelPricing = (model?.cost?.input ?? 0) > 0;
-		const inp = model?.cost?.input ?? 0;
-		const out = model?.cost?.output ?? 0;
-		const outputInputRatio = inp > 0 && out > 0 ? out / inp : 4.0;
-		const eoq = computeEoqSoftBudget({
-			contextWindow: Math.max(8_192, win),
-			landingTokens,
-			growthPerTurn: growthEmaTokens,
-			cacheDiscount,
-			cacheWriteRatio,
-			softOverrideRatio: SOFT_OVERRIDE,
-			hasModelPricing,
-			summaryOutputTokens: 1_000,
-			outputInputRatio,
-			expectedRefetchTokens: 1_000,
-			expectedRemainingCalls: remainingCalls(meta),
-		});
-		const pinnedResidentTokens =
-			pagingEngine && entries.length > 0
-				? pagingEngine.estimatePinnedResidentTokens(entries.map((e) => e.message))
-				: 0;
-		const irreducibleFloor =
-			pinnedResidentTokens > 0 && win > 0
-				? Math.min(Math.round(win * 0.55), pinnedResidentTokens + landingTokens + 20_000)
-				: 0;
-		const livelockRelief = livelockMonitor.getActiveBudgetRelief(meta.turn);
-		const budgetFloor = Math.max(irreducibleFloor, livelockRelief);
-
-		let softBudgetTokens = eoq.softBudgetTokens;
-		if (eoq.source === "eoq" && !eoq.foldDeferred) {
-			// Hysteresis: clamp turn-to-turn soft-budget moves to +/-8% on the same window so a
-			// noisy growth EMA cannot drop the displayed budget and ambush a fold mid-milestone.
-			if (lastSoftBudgetTokens != null && lastBudgetWindow === win) {
-				const lo = Math.round(lastSoftBudgetTokens * 0.92);
-				const hi = Math.round(lastSoftBudgetTokens * 1.08);
-				softBudgetTokens = Math.max(lo, Math.min(hi, softBudgetTokens));
-			}
-		}
-		if (budgetFloor > softBudgetTokens) {
-			softBudgetTokens = budgetFloor;
-		}
-		if (eoq.source === "eoq") {
-			lastSoftBudgetTokens = softBudgetTokens;
-			lastBudgetWindow = win;
-		}
-		if (eoq.source !== "eoq" || eoq.foldDeferred) {
-			const hardGateTokens =
-				budgetFloor > eoq.softBudgetTokens && win > 0
-					? Math.min(Math.round(win * 0.85), Math.max(eoq.hardGateTokens, softBudgetTokens + 25_000))
-					: eoq.hardGateTokens;
-			return { ...eoq, softBudgetTokens, hardGateTokens, landingTokens, cacheDiscount, cacheWriteRatio };
-		}
-		const hardGateTokens = Math.min(
-			Math.round(win * 0.85),
-			Math.max(softBudgetTokens + 40_000, Math.round(softBudgetTokens * 1.45)),
-		);
-		const targetPostPruneTokens = Math.min(
-			Math.round(softBudgetTokens * 0.72),
-			Math.max(landingTokens, 28_000),
-		);
-		return {
-			...eoq,
-			softBudgetTokens,
-			hardGateTokens,
-			targetPostPruneTokens,
-			landingTokens,
-			cacheDiscount,
-			cacheWriteRatio,
-		};
 	}
 
 	function useHeadSnapshotCache(model?: ModelCostLike | null): boolean {
-		const persisted = manager !== null && isNativeBridge(manager) && manager.observedHeadSnapshotCache;
-		return observedHeadSnapshotCache || persisted || isHeadSnapshotCacheModel(model);
+		const persisted = sst.manager !== null && isNativeBridge(sst.manager) && sst.manager.observedHeadSnapshotCache;
+		return sst.observedHeadSnapshotCache || persisted || isHeadSnapshotCacheModel(model);
 	}
 
 	function resetGateState(): void {
-		stagedThisTurn = false;
-		turnsOverSoftBudget = 0;
-		graceUntilTurn = null;
-		consecutiveBlockedTurns = 0;
-		lastBlockedTurn = null;
-		lastGateRecovery = null;
-		lastCuratedTurn = null;
-		consecutiveColdMissTurns = 0;
-		justSwitchedModel = false;
-		observedHeadSnapshotCache = false;
-		observedBilledCacheWrite = false;
-		pendingLivelockNote = null;
-		livelockMonitor.reset();
-		stagedPreservedPrefixToks = 0;
-		stagedPreservedPrefixCount = 0;
-		checkPostEditCacheToks = 0;
-		lastAssistantTs = 0;
-		idleSweepEvaluatedTurn = null;
-		pendingPostCompactSweep = null;
-		growthEmaTokens = 3_500;
-		growthSumTokens = 3_500 * 3;
-		growthSamples = 3;
-		prevWarmCtxTokens = 0;
-		accumulatedExcessRentTokens = 0;
-		observedLandingEmaTokens = null;
-		lastSoftBudgetTokens = null;
-		budgetCacheKey = "";
-		budgetCacheVal = null;
-		lastBudgetWindow = null;
-		lastNudgeTurn = null;
-		lastNudgeReason = "voluntary";
-		lastFoldSummaryChars = 0;
-		singleCodemodeRun = 0;
-		observedFoldCount = 0;
-		lastIndexedEntryId = -1;
-		recentCommands = [];
-		recentFilesWindow = [];
-		foldedPrefixFiles = new Set<string>();
-		lastResetSignalTurn = undefined;
-		resetAdvised = false;
+		sst.stagedThisTurn = false;
+		sst.turnsOverSoftBudget = 0;
+		sst.graceUntilTurn = null;
+		sst.consecutiveBlockedTurns = 0;
+		sst.lastBlockedTurn = null;
+		sst.lastGateRecovery = null;
+		sst.lastCuratedTurn = null;
+		sst.consecutiveColdMissTurns = 0;
+		sst.justSwitchedModel = false;
+		sst.observedHeadSnapshotCache = false;
+		sst.observedBilledCacheWrite = false;
+		sst.pendingLivelockNote = null;
+		sst.livelockMonitor.reset();
+		sst.stagedPreservedPrefixToks = 0;
+		sst.stagedPreservedPrefixCount = 0;
+		sst.checkPostEditCacheToks = 0;
+		sst.lastAssistantTs = 0;
+		sst.idleSweepEvaluatedTurn = null;
+		sst.pendingPostCompactSweep = null;
+		sst.growthEmaTokens = 3_500;
+		sst.growthSumTokens = 3_500 * 3;
+		sst.growthSamples = 3;
+		sst.prevWarmCtxTokens = 0;
+		sst.accumulatedExcessRentTokens = 0;
+		sst.observedLandingEmaTokens = null;
+		sst.lastSoftBudgetTokens = null;
+		sst.budgetCacheKey = "";
+		sst.budgetCacheVal = null;
+		sst.lastBudgetWindow = null;
+		sst.lastNudgeTurn = null;
+		sst.lastNudgeReason = "voluntary";
+		sst.lastFoldSummaryChars = 0;
+		sst.singleCodemodeRun = 0;
+		sst.observedFoldCount = 0;
+		sst.lastIndexedEntryId = -1;
+		sst.recentCommands = [];
+		sst.recentFilesWindow = [];
+		sst.foldedPrefixFiles = new Set<string>();
+		sst.lastResetSignalTurn = undefined;
+		sst.resetAdvised = false;
 	}
 
 	function recordObservedFold(turn: number, applied: TranscriptEditEvent, assistantOutputTokens: number): void {
-		observedFoldCount += 1;
+		sst.observedFoldCount += 1;
 		if (applied.tokensAfterEst != null && applied.tokensAfterEst > 0) {
-			observedLandingEmaTokens =
-				observedLandingEmaTokens == null
+			sst.observedLandingEmaTokens =
+				sst.observedLandingEmaTokens == null
 					? applied.tokensAfterEst
-					: Math.round(0.5 * observedLandingEmaTokens + 0.5 * applied.tokensAfterEst);
+					: Math.round(0.5 * sst.observedLandingEmaTokens + 0.5 * applied.tokensAfterEst);
 		}
-		const trigger = lastNudgeTurn != null && turn - lastNudgeTurn <= 3 ? lastNudgeReason : "voluntary";
-		appendTelemetry({
+		const trigger = sst.lastNudgeTurn != null && turn - sst.lastNudgeTurn <= 3 ? sst.lastNudgeReason : "voluntary";
+		appendTelemetry(sst, {
 			type: "fold",
 			turn,
 			trigger,
@@ -1339,46 +1124,46 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			itemsBefore: applied.itemsBefore,
 			itemsAfter: applied.itemsAfter,
 			ranges: applied.ranges,
-			summaryChars: lastFoldSummaryChars,
-			summaryOutputTokensEst: Math.ceil(lastFoldSummaryChars / 3.8),
+			summaryChars: sst.lastFoldSummaryChars,
+			summaryOutputTokensEst: Math.ceil(sst.lastFoldSummaryChars / 3.8),
 			assistantOutputTokens,
-			observedLandingEma: observedLandingEmaTokens,
+			observedLandingEma: sst.observedLandingEmaTokens,
 		});
-		lastFoldSummaryChars = 0;
+		sst.lastFoldSummaryChars = 0;
 	}
 
 	function recordSuccessfulCuration(currentTurn: number): void {
-		turnsOverSoftBudget = 0;
-		consecutiveBlockedTurns = 0;
-		lastBlockedTurn = null;
-		lastCuratedTurn = currentTurn;
-		graceUntilTurn = currentTurn + POST_EDIT_GRACE_TURNS;
-		accumulatedExcessRentTokens = 0;
-		prevWarmCtxTokens = 0;
-		lastSoftBudgetTokens = null;
-		lastBudgetWindow = null;
-		lastNudgeTurn = null;
-		lastNudgeReason = "voluntary";
+		sst.turnsOverSoftBudget = 0;
+		sst.consecutiveBlockedTurns = 0;
+		sst.lastBlockedTurn = null;
+		sst.lastCuratedTurn = currentTurn;
+		sst.graceUntilTurn = currentTurn + POST_EDIT_GRACE_TURNS;
+		sst.accumulatedExcessRentTokens = 0;
+		sst.prevWarmCtxTokens = 0;
+		sst.lastSoftBudgetTokens = null;
+		sst.lastBudgetWindow = null;
+		sst.lastNudgeTurn = null;
+		sst.lastNudgeReason = "voluntary";
 	}
 
 	function recordModelSwitch(currentTurn: number, nativeBridge: boolean): void {
 		// Mark the upcoming turn as a model-switch prime so its expected 0-cacheRead prefill
 		// is not misclassified in turn_end as a user-idle TTL expiry.
-		justSwitchedModel = true;
+		sst.justSwitchedModel = true;
 		// Clear prior-model excess rent, cache-mode probe, and EOQ hysteresis so stale state
 		// from another provider/window cannot trigger false ski-rental nudges on turn 1.
-		accumulatedExcessRentTokens = 0;
-		prevWarmCtxTokens = 0;
-		observedHeadSnapshotCache = false;
-		observedBilledCacheWrite = false;
-		lastSoftBudgetTokens = null;
-		lastBudgetWindow = null;
+		sst.accumulatedExcessRentTokens = 0;
+		sst.prevWarmCtxTokens = 0;
+		sst.observedHeadSnapshotCache = false;
+		sst.observedBilledCacheWrite = false;
+		sst.lastSoftBudgetTokens = null;
+		sst.lastBudgetWindow = null;
 		// Grant 1 turn of grace on model downsize (e.g. 1M -> 200k) so the agent receives
 		// an updated [m] meter & suggestedCallArg before CURATE GATE blocks tool calls.
 		// On NativeSessionBridge, syncFromSession() increments meta.turn when the next
 		// assistant message is appended (before tool_call), so 1 grace turn needs turn + 2.
 		const graceOffset = nativeBridge ? 2 : 1;
-		graceUntilTurn = Math.max(graceUntilTurn ?? 0, currentTurn + graceOffset);
+		sst.graceUntilTurn = Math.max(sst.graceUntilTurn ?? 0, currentTurn + graceOffset);
 	}
 
 	function evaluateOverSoftState(
@@ -1395,12 +1180,12 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			ctxTok >= softFloorTokens &&
 			!useHeadSnapshotCache(model) &&
 			shouldTriggerSkiRental({
-				accumulatedExcessRentTokens,
+				accumulatedExcessRentTokens: sst.accumulatedExcessRentTokens,
 				currentCtxTokens: ctxTok,
 				landingTokens: bud.landingTokens,
 				cacheDiscount: bud.cacheDiscount,
 				foldRewriteCostTokens: bud.foldRewriteCostTokens,
-				expectedRemainingCalls: remainingCalls(meta),
+				expectedRemainingCalls: remainingCalls(sst, meta),
 			});
 		const overSoft = win > 0 && (ctxTok >= bud.softBudgetTokens || skiTriggered);
 		return { skiTriggered, overSoft };
@@ -1417,40 +1202,40 @@ let lastAutoFrameTurn: number | undefined = undefined;
 	): string {
 		const ratio = getContextFillRatio(meta);
 		const ctxTok = meta.contextEstimate ?? meta.lastContextTokens;
-		const bud = computeEffectiveBudget(meta, entries, model);
+		const bud = computeEffectiveBudget(sst, meta, entries, model);
 
 		// Update running-mean per-turn growth & online ski-rental excess-rent accumulator on warm non-edit turns
 		if (!didEdit && !hadStagedEdit && ctxTok > 0) {
-			if (prevWarmCtxTokens > 0 && ctxTok > prevWarmCtxTokens) {
-				const delta = ctxTok - prevWarmCtxTokens;
-				growthSumTokens += delta;
-				growthSamples += 1;
-				growthEmaTokens = Math.round(growthSumTokens / growthSamples);
+			if (sst.prevWarmCtxTokens > 0 && ctxTok > sst.prevWarmCtxTokens) {
+				const delta = ctxTok - sst.prevWarmCtxTokens;
+				sst.growthSumTokens += delta;
+				sst.growthSamples += 1;
+				sst.growthEmaTokens = Math.round(sst.growthSumTokens / sst.growthSamples);
 			}
-			prevWarmCtxTokens = ctxTok;
+			sst.prevWarmCtxTokens = ctxTok;
 			if (!useHeadSnapshotCache(model) && ctxTok > bud.landingTokens) {
-				accumulatedExcessRentTokens += ctxTok - bud.landingTokens;
+				sst.accumulatedExcessRentTokens += ctxTok - bud.landingTokens;
 			}
 		}
 
 		const { skiTriggered, overSoft } = evaluateOverSoftState(meta, ctxTok, bud, model);
 		if (overSoft) {
-			lastNudgeTurn = meta.turn;
-			lastNudgeReason = skiTriggered ? "ski-rental" : "nudge";
+			sst.lastNudgeTurn = meta.turn;
+			sst.lastNudgeReason = skiTriggered ? "ski-rental" : "nudge";
 		}
 		if (!overSoft) {
-			turnsOverSoftBudget = 0;
+			sst.turnsOverSoftBudget = 0;
 		} else if (!didEdit && !hadStagedEdit) {
-			turnsOverSoftBudget += 1;
+			sst.turnsOverSoftBudget += 1;
 		}
 
 		const targetTok = bud.targetPostPruneTokens;
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
-		const penaltyFactor = computeCachePenaltyFactor(model, observedBilledCacheWrite);
+		const penaltyFactor = computeCachePenaltyFactor(model, sst.observedBilledCacheWrite);
 		const headSnapshotCache = useHeadSnapshotCache(model);
-		const postEditCooldown = lastCuratedTurn !== null && meta.turn - lastCuratedTurn <= 3;
-		const isModelSwitchPrime = justSwitchedModel;
-		justSwitchedModel = false;
+		const postEditCooldown = sst.lastCuratedTurn !== null && meta.turn - sst.lastCuratedTurn <= 3;
+		const isModelSwitchPrime = sst.justSwitchedModel;
+		sst.justSwitchedModel = false;
 		const promptToks = (assistant.usage?.input ?? 0) + (assistant.usage?.cacheRead ?? 0);
 		const turnWasUncached =
 			!isModelSwitchPrime &&
@@ -1459,7 +1244,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			!postEditCooldown &&
 			promptToks >= 40_000 &&
 			(assistant.usage?.cacheRead ?? 0) < promptToks * 0.25;
-		consecutiveColdMissTurns = turnWasUncached ? consecutiveColdMissTurns + 1 : 0;
+		sst.consecutiveColdMissTurns = turnWasUncached ? sst.consecutiveColdMissTurns + 1 : 0;
 		// ContextPilot Proposition 6 (w-aware cold-cache rule):
 		// - On explicit write-premium caches (w > 1, e.g. Anthropic), a single post-idle cold miss can
 		//   profitably fold immediately when (w-1)*ctx > w*s + overhead.
@@ -1472,14 +1257,14 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				landingTokens: bud.landingTokens,
 				cacheWriteRatio: bud.cacheWriteRatio,
 			});
-		const coldCache = consecutiveColdMissTurns >= 2 || writePremiumColdFold;
-		appendTelemetry({
+		const coldCache = sst.consecutiveColdMissTurns >= 2 || writePremiumColdFold;
+		appendTelemetry(sst, {
 			type: "turn",
 			turn: meta.turn,
 			ctxTokens: ctxTok,
 			softBudgetTokens: bud.softBudgetTokens,
 			landingTokens: bud.landingTokens,
-			growthPerTurn: growthEmaTokens,
+			growthPerTurn: sst.growthEmaTokens,
 			cacheDiscount: bud.cacheDiscount,
 			cacheWriteRatio: bud.cacheWriteRatio,
 			foldRewriteCostTokens: bud.foldRewriteCostTokens,
@@ -1488,22 +1273,22 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			overSoft,
 			skiTriggered,
 			coldCache,
-			observedLandingEma: observedLandingEmaTokens,
+			observedLandingEma: sst.observedLandingEmaTokens,
 		});
 		const allowBelowGateCheck = !headSnapshotCache || coldCache || turnWasUncached;
 		const inPostEditCooldown = !coldCache && postEditCooldown;
-		const supersededToolCallIds = pagingEngine?.getSupersededToolCallIds();
+		const supersededToolCallIds = sst.pagingEngine?.getSupersededToolCallIds();
 		const plan = overSoft
 			? planSurgicalCuration(entries, excessTok, { penaltyFactor, headSnapshotCache, supersededToolCallIds })
 			: null;
 		let statusLine = formatMeterWithFill(meta, {
 			idSpan,
 			nudge: overSoft,
-			turnsOverSoftBudget,
+			turnsOverSoftBudget: sst.turnsOverSoftBudget,
 			landmarks: plan?.landmarks,
 			suggestedCallArg: plan?.suggestedCallArg,
-			escalationNote: overSoft ? (buildGateEscalationNote(lastGateRecovery, meta.turn) ?? undefined) : undefined,
-			staleMemoryCount: ledgerStaleCountCache,
+			escalationNote: overSoft ? (buildGateEscalationNote(sst.lastGateRecovery, meta.turn) ?? undefined) : undefined,
+			staleMemoryCount: sst.ledgerStaleCountCache,
 			effectiveBudgetTokens: bud.softBudgetTokens,
 			effectiveHardGateTokens: bud.hardGateTokens,
 			effectiveTargetTokens: bud.targetPostPruneTokens,
@@ -1529,20 +1314,20 @@ let lastAutoFrameTurn: number | undefined = undefined;
 							supersededToolCallIds,
 						});
 			const bulkyTotal = oppPlan.outputs.reduce((s, o) => s + o.estTokens, 0);
-			const note = buildOpportunisticNote(oppPlan, bulkyTotal, opportunisticNotices + 1, {
+			const note = buildOpportunisticNote(oppPlan, bulkyTotal, sst.opportunisticNotices + 1, {
 				coldCache,
-				cacheDiscount: computeEffectiveCacheDiscount(model, observedBilledCacheWrite),
+				cacheDiscount: computeEffectiveCacheDiscount(model, sst.observedBilledCacheWrite),
 			});
 			if (note) {
-				opportunisticNotices += 1;
+				sst.opportunisticNotices += 1;
 				statusLine += "\n" + note;
 			}
 		} else if (overSoft || ctxTok < bud.softBudgetTokens * 0.5) {
-			opportunisticNotices = 0;
+			sst.opportunisticNotices = 0;
 		}
 		const recentTouchFiles = [
 			...new Set(
-				recentFilesWindow
+				sst.recentFilesWindow
 					.filter((w) => w.turn >= meta.turn - 8)
 					.flatMap((w) => w.files),
 			),
@@ -1551,19 +1336,19 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			turn: meta.turn,
 			transcriptEdits: meta.transcriptEdits,
 			fillRatio: ratio ?? 0,
-			recentCommands,
+			recentCommands: sst.recentCommands,
 			recentFiles: recentTouchFiles,
-			foldedPrefixFiles: [...foldedPrefixFiles],
-			lastSignalTurn: lastResetSignalTurn,
+			foldedPrefixFiles: [...sst.foldedPrefixFiles],
+			lastSignalTurn: sst.lastResetSignalTurn,
 		});
 		if (resetAdvice.signal && resetAdvice.tip) {
-			lastResetSignalTurn = meta.turn;
-			resetAdvised = true;
+			sst.lastResetSignalTurn = meta.turn;
+			sst.resetAdvised = true;
 			statusLine += "\n" + resetAdvice.tip;
 		}
-		if (pendingLivelockNote) {
-			statusLine += "\n" + pendingLivelockNote;
-			pendingLivelockNote = null;
+		if (sst.pendingLivelockNote) {
+			statusLine += "\n" + sst.pendingLivelockNote;
+			sst.pendingLivelockNote = null;
 		}
 		return statusLine;
 	}
@@ -1574,9 +1359,9 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		const onImageUnavailable = () => {
 			if (ctx.hasUI) ctx.ui.notify("Sawtooth: some saved images are unavailable. Using text placeholders.", "warning");
 		};
-		if (!manager || manager.sessionDir !== sessionDir || isNativeBridge(manager) !== wantNative) {
+		if (!sst.manager || sst.manager.sessionDir !== sessionDir || isNativeBridge(sst.manager) !== wantNative) {
 			if (wantNative) {
-				manager = new NativeSessionBridge({
+				sst.manager = new NativeSessionBridge({
 					sessionManager: ctx.sessionManager,
 					sessionDir,
 					cwd: ctx.cwd,
@@ -1592,19 +1377,19 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				if (!loadFromDisk || !tm.loadExistingState(ctx.model)) {
 					tm.resetFromMessages(getBranchMessages(ctx));
 				}
-				manager = tm;
+				sst.manager = tm;
 			}
-		} else if (isNativeBridge(manager)) {
-			manager.configure({
+		} else if (isNativeBridge(sst.manager)) {
+			sst.manager.configure({
 				sessionManager: ctx.sessionManager,
 				cwd: ctx.cwd,
 				contextWindow: ctx.model?.contextWindow ?? null,
 			});
-			manager.syncFromSession(ctx.sessionManager, ctx.model);
+			sst.manager.syncFromSession(ctx.sessionManager, ctx.model);
 		} else {
-			manager.configure({ cwd: ctx.cwd, contextWindow: ctx.model?.contextWindow ?? null, onImageUnavailable });
+			sst.manager.configure({ cwd: ctx.cwd, contextWindow: ctx.model?.contextWindow ?? null, onImageUnavailable });
 		}
-		return manager;
+		return sst.manager;
 	}
 
 	// ---- Native Curation + Lossless Recall Tool (works directly & inside codemode) ------ //
@@ -1627,11 +1412,11 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			}
 
 			// Consume a queued /frame span once it is fully curatable (batch-boundary piggyback).
-			if (pendingFrame) {
+			if (sst.pendingFrame) {
 				const entriesNow = m.getActiveEntries(ctx.model);
-				if (decideFrameFold(entriesNow, pendingFrame.start, pendingFrame.end)) {
-					inputs.push({ start: pendingFrame.start, end: pendingFrame.end, summary: pendingFrame.summary });
-					pendingFrame = null;
+				if (decideFrameFold(entriesNow, sst.pendingFrame.start, sst.pendingFrame.end)) {
+					inputs.push({ start: sst.pendingFrame.start, end: sst.pendingFrame.end, summary: sst.pendingFrame.summary });
+					sst.pendingFrame = null;
 				}
 			}
 
@@ -1679,20 +1464,20 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			const hasMemoryAction = Boolean(params.memoryAction && (params.memoryAction.verify || params.memoryAction.archive));
 			const runMemoryAction = (): string => {
 				if (!hasMemoryAction) return "";
-				if (!memStore) return "[m] memoryAction skipped: memory store disabled";
+				if (!sst.memStore) return "[m] memoryAction skipped: memory store disabled";
 				const act = params.memoryAction!;
 				const msgs: string[] = [];
 				let changed = false;
 				if (act.verify) {
 					let targets: MemoryEntry[] = [];
 					if (act.verify === "all") {
-						targets = memStore.mems.filter((mm) => {
+						targets = sst.memStore.mems.filter((mm) => {
 							const st = verifyMemory(mm, ctx.cwd);
 							return st === "MODIFIED-SYMBOL-PRESENT" || st === "STALE";
 						});
 						if (targets.length === 0) msgs.push("memoryAction verify: no drifted/stale anchors");
 					} else {
-						const f = findMemoryById(memStore.mems, act.verify);
+						const f = findMemoryById(sst.memStore.mems, act.verify);
 						if (f.ambiguous) msgs.push(`memoryAction verify: ambiguous id (${f.ambiguous.slice(0, 4).join(", ")})`);
 						else if (f.mem) targets = [f.mem];
 						else msgs.push(`memoryAction verify: no memory matches "${act.verify}"`);
@@ -1704,7 +1489,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					}
 				}
 				if (act.archive) {
-					const res = archiveMemoryById(act.archive, memStore.slug.slug);
+					const res = archiveMemoryById(act.archive, sst.memStore.slug.slug);
 					if (res.ok) changed = true;
 					msgs.push(res.message);
 				}
@@ -1712,7 +1497,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					refreshMemStoreIfChanged(true);
 					const { projectDir } = ensureRecordStore(ctx);
 					refreshLedgerFooterCache(ctx.cwd, projectDir);
-					memorySyncStateCache = "dirty";
+					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
 				}
 				return msgs.join("\n");
@@ -1787,7 +1572,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				for (const inp of enrichedInputs) {
 					if (inp.summary?.trim()) {
 						const files = extractRepoFileTokens(inp.summary);
-						for (const f of files) foldedPrefixFiles.add(f.split("#")[0]!);
+						for (const f of files) sst.foldedPrefixFiles.add(f.split("#")[0]!);
 						foldStore.upsertDoc({
 							docId: `${foldSessionId}:fold:${inp.start}-${inp.end}`,
 							sessionId: foldSessionId,
@@ -1801,16 +1586,16 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					}
 				}
 				foldStore.flushIfDirty();
-				lastFoldSummaryChars = enrichedInputs.reduce((s, inp) => s + (inp.summary?.length ?? 0), 0);
+				sst.lastFoldSummaryChars = enrichedInputs.reduce((s, inp) => s + (inp.summary?.length ?? 0), 0);
 				const staged = m.stageCompactionPatches(enrichedInputs, ctx.model);
 				const earliestStagedId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
 				const preservedPrefixEntries = entriesBeforeStage.filter((e) => e.id < earliestStagedId);
-				stagedPreservedPrefixCount = preservedPrefixEntries.length;
-				stagedPreservedPrefixToks = preservedPrefixEntries.reduce(
+				sst.stagedPreservedPrefixCount = preservedPrefixEntries.length;
+				sst.stagedPreservedPrefixToks = preservedPrefixEntries.reduce(
 					(s, e) => s + estimateTokensFromChars(entryTextPreview(e).chars),
 					0,
 				);
-				stagedThisTurn = true;
+				sst.stagedThisTurn = true;
 				recordSuccessfulCuration(m.meta.turn);
 				const rangeDesc = staged.edits
 					.map((e) => {
@@ -1884,7 +1669,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				if (ratioNow !== null && ratioNow < SOFT_BUDGET_RATIO) {
 					const earliestId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
 					const netSavedTok = estimateTokensFromChars(Math.max(0, staged.charsBefore - staged.charsAfter));
-					const penaltyFactor = computeCachePenaltyFactor(ctx.model, observedBilledCacheWrite);
+					const penaltyFactor = computeCachePenaltyFactor(ctx.model, sst.observedBilledCacheWrite);
 					const headSnapshotCache = useHeadSnapshotCache(ctx.model);
 					const facts = computeStagedFoldFacts(entriesBeforeStage, earliestId, netSavedTok, penaltyFactor, {
 						headSnapshotCache,
@@ -1898,25 +1683,25 @@ let lastAutoFrameTurn: number | undefined = undefined;
 								(m.meta.contextEstimate ?? m.meta.lastContextTokens) -
 									Math.round((m.meta.contextWindow ?? 0) * TARGET_POST_PRUNE_RATIO),
 							),
-							{ penaltyFactor, headSnapshotCache, supersededToolCallIds: pagingEngine?.getSupersededToolCallIds() },
+							{ penaltyFactor, headSnapshotCache, supersededToolCallIds: sst.pagingEngine?.getSupersededToolCallIds() },
 						),
 					);
 					if (advisory) responseText += "\n" + advisory;
 				}
-				if (pendingFrame) {
-					responseText += `\n[m] frame pending (#${pendingFrame.start}..#${pendingFrame.end}): still hot; folds at next batch boundary`;
+				if (sst.pendingFrame) {
+					responseText += `\n[m] frame pending (#${sst.pendingFrame.start}..#${sst.pendingFrame.end}): still hot; folds at next batch boundary`;
 				}
 				if (ledgerAck) {
 					responseText += `\n${ledgerAck}`;
-				} else if (memStore && memStore.repoEditsThisSession > 0) {
+				} else if (sst.memStore && sst.memStore.repoEditsThisSession > 0) {
 					const foldSummaries = enrichedInputs
 						.map((inp) => inp.summary ?? "")
 						.filter(Boolean)
 						.join("\n");
-					const touchedFiles = Array.from(foldedPrefixFiles).slice(0, 8);
-					const cands = extractFoldCandidates(foldSummaries, touchedFiles, ctx.cwd, memStore.mems);
+					const touchedFiles = Array.from(sst.foldedPrefixFiles).slice(0, 8);
+					const cands = extractFoldCandidates(foldSummaries, touchedFiles, ctx.cwd, sst.memStore.mems);
 					if (cands.length > 0) {
-						const added = stageMemoryCandidates(memStore.slug.slug, cands);
+						const added = stageMemoryCandidates(sst.memStore.slug.slug, cands);
 						if (added.length > 0) {
 							responseText += `\n[m] staged ${added.length} memory candidate(s) (0 durable facts saved in fold) — persist key rules/decisions via compact_context({ledger:[...]}) or /memory candidates`;
 						}
@@ -1925,11 +1710,11 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const memoryActionAck = runMemoryAction();
 				if (memoryActionAck) responseText += `\n${memoryActionAck}`;
 				// Piggyback stale-memory suggestion on an already-scheduled fold result (0 new injection events).
-				if (memStore) {
+				if (sst.memStore) {
 					const { projectDir } = ensureRecordStore(ctx);
 					refreshLedgerFooterCache(ctx.cwd, projectDir);
-					if (ledgerStaleCountCache > 0) {
-						responseText += `\n[m] suggest: ${ledgerStaleCountCache} stale memory anchor(s) — optional compact_context({memoryAction:{verify:"all"}}); skip if mid-task`;
+					if (sst.ledgerStaleCountCache > 0) {
+						responseText += `\n[m] suggest: ${sst.ledgerStaleCountCache} stale memory anchor(s) — optional compact_context({memoryAction:{verify:"all"}}); skip if mid-task`;
 					}
 				}
 				if (Array.isArray(params.recall) && params.recall.length === 2) {
@@ -1974,7 +1759,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			// 0) L2 full memory detail drill-down (read_ref({id:"mem:<id>"}))
 			if (/^mem:/i.test(rawId) && !targetSessionId) {
 				refreshMemStoreIfChanged();
-				const allMems = memStore ? loadProjectAndGlobalMemories(memStore.slug.slug, undefined, true) : [];
+				const allMems = sst.memStore ? loadProjectAndGlobalMemories(sst.memStore.slug.slug, undefined, true) : [];
 				const found = findMemoryById(allMems, rawId);
 				if (found.ambiguous) {
 					return {
@@ -2009,7 +1794,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			// 1) Repo-verified Project Ledger read (native memory store + optional team .pi/sawtooth-ledger.md)
 			if (rawId === "ledger" && !targetSessionId) {
 				const { projectDir } = ensureRecordStore(ctx);
-				const sourceLabel = memStore ? `memory:${memStore.slug.slug}` : resolveLedgerPath(ctx.cwd, projectDir);
+				const sourceLabel = sst.memStore ? `memory:${sst.memStore.slug.slug}` : resolveLedgerPath(ctx.cwd, projectDir);
 				const entries = loadMergedLedgerEntries(ctx.cwd, projectDir);
 				if (entries.length === 0) {
 					refreshLedgerFooterCache(ctx.cwd, projectDir);
@@ -2073,9 +1858,9 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			if (rawId === "handoff" && !targetSessionId) {
 				const { projectDir } = ensureRecordStore(ctx);
 				refreshMemStoreIfChanged();
-				let handoff = memStore ? readHandoffMemory(memStore.mems, ctx.cwd) : readHandoffPacket(projectDir, ctx.cwd);
-				if (!handoff.found && memStore) handoff = readHandoffPacket(projectDir, ctx.cwd);
-				handoffPending = false;
+				let handoff = sst.memStore ? readHandoffMemory(sst.memStore.mems, ctx.cwd) : readHandoffPacket(projectDir, ctx.cwd);
+				if (!handoff.found && sst.memStore) handoff = readHandoffPacket(projectDir, ctx.cwd);
+				sst.handoffPending = false;
 				if (!handoff.found) {
 					emitMemoryUi(ctx, {
 						kind: "recall",
@@ -2129,7 +1914,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					const teamPath = resolveTeamLedgerPath(ctx.cwd);
 					const localLedgerEntries = teamPath && existsSync(teamPath)
 						? parseLedger(readFileSync(teamPath, "utf8"))
-						: !memStore
+						: !sst.memStore
 							? (() => {
 									const lp = resolveLedgerPath(ctx.cwd, projectDir);
 									return existsSync(lp) ? parseLedger(readFileSync(lp, "utf8")) : [];
@@ -2147,9 +1932,9 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						);
 					}
 				}
-				if (memStore && (scope === "all" || scope === "ledger")) {
+				if (sst.memStore && (scope === "all" || scope === "ledger")) {
 					refreshMemStoreIfChanged();
-					const memHits = searchMemories(memStore.mems, ctx.cwd, rawQuery, limit * 2, { trackUsage: true });
+					const memHits = searchMemories(sst.memStore.mems, ctx.cwd, rawQuery, limit * 2, { trackUsage: true });
 					const conflicts = detectSearchConflicts(memHits);
 					if (conflicts.length > 0) {
 						const summary = conflicts
@@ -2205,7 +1990,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					sections.length > 0
 						? sections.join("\n\n")
 						: "(no matching ledger notes or prior session records)";
-				appendTelemetry({
+				appendTelemetry(sst, {
 					type: "continuity_search",
 					query: rawQuery,
 					scope,
@@ -2266,7 +2051,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 
 			// 5) Current-session L3/L2 paging read & cache-safe pin
 			const res = pe.pageInAndPin(rawId, params.startLine, params.endLine);
-			appendTelemetry({
+			appendTelemetry(sst, {
 				type: "paging_read_ref",
 				refId: res.refId,
 				found: res.found,
@@ -2325,8 +2110,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					? event.content
 					: "";
 			const failed = Boolean(evAny.isError) || isShellErrorOutput(event.toolName, outBlocks);
-			recentCommands.push({ command: cmdStr, failed, turn: m.meta.turn });
-			if (recentCommands.length > 12) recentCommands = recentCommands.slice(-12);
+			sst.recentCommands.push({ command: cmdStr, failed, turn: m.meta.turn });
+			if (sst.recentCommands.length > 12) sst.recentCommands = sst.recentCommands.slice(-12);
 			if (failed && cmdStr) {
 				const { store, sessionId } = ensureRecordStore(ctx);
 				const snippet = `${cmdStr}\n${outBlocks}`;
@@ -2366,7 +2151,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 							lines: receipt.rawLines,
 						});
 					}
-					appendTelemetry({
+					appendTelemetry(sst, {
 						type: "epr",
 						toolName: event.toolName,
 						rawBytes: receipt.rawBytes,
@@ -2410,7 +2195,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 								lines: receipt.rawLines,
 							});
 						}
-						appendTelemetry({
+						appendTelemetry(sst, {
 							type: "epr",
 							toolName: "codemode",
 							rawBytes: receipt.rawBytes,
@@ -2435,14 +2220,14 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			const hasBatchConstruct = /Promise\.all(?:Settled)?\b|\b(?:for|while)\s*\([^)]*\)[\s\S]{0,160}\btools\.\w+\s*\(/.test(codeStr);
 			const isBatched = toolCallRefs > 1 || hasBatchConstruct;
 			if (isBatched) {
-				singleCodemodeRun = 0;
+				sst.singleCodemodeRun = 0;
 			} else {
-				singleCodemodeRun++;
-				const nudgeInterval = singleCodemodeRun > 6 ? 2 : 3;
-				if (singleCodemodeRun >= 3 && singleCodemodeRun % nudgeInterval === 0) {
+				sst.singleCodemodeRun++;
+				const nudgeInterval = sst.singleCodemodeRun > 6 ? 2 : 3;
+				if (sst.singleCodemodeRun >= 3 && sst.singleCodemodeRun % nudgeInterval === 0) {
 					const toolMatch = codeStr.match(/\btools\.(\w+)\s*\(/);
 					const toolHint = toolMatch ? ` (e.g. combine ${toolMatch[1]} calls)` : "";
-					const nudge = `\n[sawtooth] ${singleCodemodeRun} single-call turns in a row${toolHint} — batch independent calls via Promise.all in one codemode script to cut round-trips ~50%.`;
+					const nudge = `\n[sawtooth] ${sst.singleCodemodeRun} single-call turns in a row${toolHint} — batch independent calls via Promise.all in one codemode script to cut round-trips ~50%.`;
 					if (Array.isArray(currentContent) && currentContent.length > 0) {
 						const last = currentContent[currentContent.length - 1] as { type?: string; text?: string };
 						if (last && last.type === "text" && typeof last.text === "string") {
@@ -2469,33 +2254,33 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				? currentContent
 				: "";
 		const isFailedAction = Boolean(evAny.isError) || isShellErrorOutput(event.toolName, resultRawText);
-		livelockMonitor.recordWriteLikeAction(event.toolName, evAny.input, isFailedAction);
+		sst.livelockMonitor.recordWriteLikeAction(event.toolName, evAny.input, isFailedAction);
 		// Count both direct and nested (codemode) edit/write completions so GovMem
 		// fold-candidate staging and session-shutdown milestones work in codemode sessions.
-		if (memStore && !isFailedAction && (event.toolName === "edit" || event.toolName === "write")) {
-			memStore.repoEditsThisSession++;
+		if (sst.memStore && !isFailedAction && (event.toolName === "edit" || event.toolName === "write")) {
+			sst.memStore.repoEditsThisSession++;
 		}
 		if (!evAny.parentToolCallId && event.toolName !== "compact_context") {
-			livelockMonitor.recordReadLikeOutput(event.toolName, resultRawText);
-			if (memStore) {
+			sst.livelockMonitor.recordReadLikeOutput(event.toolName, resultRawText);
+			if (sst.memStore) {
 				if (isFailedAction) {
-					memStore.consecutiveToolErrors++;
-					if (memStore.consecutiveToolErrors >= 2 && memStore.struggleNotesSent < 2) {
+					sst.memStore.consecutiveToolErrors++;
+					if (sst.memStore.consecutiveToolErrors >= 2 && sst.memStore.struggleNotesSent < 2) {
 						refreshMemStoreIfChanged();
 						const touched = extractTouchedPathsFromToolCall(event.toolName, evAny.input);
-						const sNotes = struggleRecall(memStore.mems, ctx.cwd, touched, resultRawText, memStore.shownIds, 2, { trackUsage: true });
+						const sNotes = struggleRecall(sst.memStore.mems, ctx.cwd, touched, resultRawText, sst.memStore.shownIds, 2, { trackUsage: true });
 						if (sNotes.length > 0) {
-							memStore.struggleNotesSent += sNotes.length;
+							sst.memStore.struggleNotesSent += sNotes.length;
 							m.queueNote(sNotes.join("\n"));
 							emitMemoryUi(ctx, {
 								kind: "fault_in",
 								label: "⚡ struggle",
-								summary: `${sNotes.length} hint(s) after ${memStore.consecutiveToolErrors} errors`,
+								summary: `${sNotes.length} hint(s) after ${sst.memStore.consecutiveToolErrors} errors`,
 							});
 						}
 					}
 				} else {
-					memStore.consecutiveToolErrors = 0;
+					sst.memStore.consecutiveToolErrors = 0;
 				}
 			}
 		}
@@ -2512,10 +2297,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		});
 		if (recorded.didWrapHsa && recorded.wrappedContent) {
 			replacedContent = recorded.wrappedContent;
-			appendTelemetry({ type: "hsa_empty", toolName: event.toolName });
+			appendTelemetry(sst, { type: "hsa_empty", toolName: event.toolName });
 		}
 		if (recorded.detectedFault) {
-			appendTelemetry({
+			appendTelemetry(sst, {
 				type: "paging_fault",
 				toolName: event.toolName,
 				artifactKey: recorded.pinnedArtifactKey ?? null,
@@ -2534,15 +2319,15 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		// v6.0: 0-turn native memory fault-in — verified memory notes whose prov anchors
 		// match the file being read/edited surface once per session as a tail note
 		// (0 extra turns, prefix-cache-safe, capped at 4 notes/session).
-		if (memStore && memStore.notesSent < 4) {
+		if (sst.memStore && sst.memStore.notesSent < 4) {
 			const paths = extractTouchedPathsFromToolCall(event.toolName, event.input);
 			if (paths.length > 0) {
 				refreshMemStoreIfChanged();
-				if (memStore.mems.length > 0) {
-					const budgetLeft = Math.min(2, 4 - memStore.notesSent);
-					const notes = memoryFaultIn(memStore.mems, ctx.cwd, paths, memStore.shownIds, budgetLeft, { trackUsage: true });
+				if (sst.memStore.mems.length > 0) {
+					const budgetLeft = Math.min(2, 4 - sst.memStore.notesSent);
+					const notes = memoryFaultIn(sst.memStore.mems, ctx.cwd, paths, sst.memStore.shownIds, budgetLeft, { trackUsage: true });
 					if (notes.length > 0) {
-						memStore.notesSent += notes.length;
+						sst.memStore.notesSent += notes.length;
 						m.queueNote(notes.join("\n"));
 						const firstNote = notes[0] ?? "";
 						const badge = firstNote.startsWith("[mem ~sym]")
@@ -2571,8 +2356,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						});
 					}
 					// v6.2 MemHouse: surface a compact unchecked/re-verify cue when touching a file with a STALE memory (max 2/session)
-					if (memStore.staleNotedIds.size < 2) {
-						const staleHits = findStaleMemoriesForPaths(memStore.mems, ctx.cwd, paths, memStore.staleNotedIds, 1);
+					if (sst.memStore.staleNotedIds.size < 2) {
+						const staleHits = findStaleMemoriesForPaths(sst.memStore.mems, ctx.cwd, paths, sst.memStore.staleNotedIds, 1);
 						if (staleHits.length > 0) {
 							m.queueNote(staleHits[0]!.note);
 						}
@@ -2583,26 +2368,26 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		pollMemorySyncStampUi(ctx);
 		const ratio = getContextFillRatio(m.meta);
 		const activeForGate = m.getActiveEntries(ctx.model);
-		const bud = computeEffectiveBudget(m.meta, activeForGate, ctx.model);
+		const bud = computeEffectiveBudget(sst, m.meta, activeForGate, ctx.model);
 		const ctxTokGate = m.meta.contextEstimate ?? m.meta.lastContextTokens;
 		const { overSoft } = evaluateOverSoftState(m.meta, ctxTokGate, bud, ctx.model);
 		const overCeiling = (m.meta.contextWindow ?? 0) > 0 && ctxTokGate >= bud.hardGateTokens;
-		const stallTriggered = overSoft && turnsOverSoftBudget >= OVER_BUDGET_GRACE_TURNS;
+		const stallTriggered = overSoft && sst.turnsOverSoftBudget >= OVER_BUDGET_GRACE_TURNS;
 		if (overCeiling || stallTriggered) {
-			lastNudgeTurn = m.meta.turn;
-			lastNudgeReason = "gate";
+			sst.lastNudgeTurn = m.meta.turn;
+			sst.lastNudgeReason = "gate";
 		}
 
 		if (!overCeiling && !stallTriggered) {
-			consecutiveBlockedTurns = 0;
-			lastBlockedTurn = null;
+			sst.consecutiveBlockedTurns = 0;
+			sst.lastBlockedTurn = null;
 			return;
 		}
 
 		if (
-			stagedThisTurn ||
-			(graceUntilTurn !== null && m.meta.turn < graceUntilTurn) ||
-			livelockMonitor.isBreakerGraceActive(m.meta.turn)
+			sst.stagedThisTurn ||
+			(sst.graceUntilTurn !== null && m.meta.turn < sst.graceUntilTurn) ||
+			sst.livelockMonitor.isBreakerGraceActive(m.meta.turn)
 		) {
 			return;
 		}
@@ -2620,16 +2405,16 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			if (hasSiblingCompaction) return;
 		}
 
-		if (lastBlockedTurn !== m.meta.turn && consecutiveBlockedTurns >= MAX_CONSECUTIVE_BLOCKED_TURNS) {
-			consecutiveBlockedTurns = 0;
-			lastBlockedTurn = null;
-			graceUntilTurn = m.meta.turn + 1;
+		if (sst.lastBlockedTurn !== m.meta.turn && sst.consecutiveBlockedTurns >= MAX_CONSECUTIVE_BLOCKED_TURNS) {
+			sst.consecutiveBlockedTurns = 0;
+			sst.lastBlockedTurn = null;
+			sst.graceUntilTurn = m.meta.turn + 1;
 			return;
 		}
 
-		if (lastBlockedTurn !== m.meta.turn) {
-			consecutiveBlockedTurns += 1;
-			lastBlockedTurn = m.meta.turn;
+		if (sst.lastBlockedTurn !== m.meta.turn) {
+			sst.consecutiveBlockedTurns += 1;
+			sst.lastBlockedTurn = m.meta.turn;
 		}
 
 		const entries = activeForGate;
@@ -2639,15 +2424,15 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		const targetTok = bud.targetPostPruneTokens;
 		const excessTok = Math.max(4_000, ctxTok - targetTok);
 		const plan = planSurgicalCuration(entries, excessTok, {
-			penaltyFactor: computeCachePenaltyFactor(ctx.model, observedBilledCacheWrite),
+			penaltyFactor: computeCachePenaltyFactor(ctx.model, sst.observedBilledCacheWrite),
 			headSnapshotCache: useHeadSnapshotCache(ctx.model),
-			supersededToolCallIds: pagingEngine?.getSupersededToolCallIds(),
+			supersededToolCallIds: sst.pagingEngine?.getSupersededToolCallIds(),
 		});
-		const escalation = buildGateEscalationNote(lastGateRecovery, m.meta.turn);
+		const escalation = buildGateEscalationNote(sst.lastGateRecovery, m.meta.turn);
 		const pct = formatFillPercent(ratio) ?? `>=${SOFT_PCT_LABEL}`;
 		const why = overCeiling
 			? `${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) reached the ${HARD_PCT_LABEL} ceiling (${SOFT_PCT_LABEL} budget = ${formatCompactTokens(budTok)})`
-			: `${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) exceeded the ${SOFT_PCT_LABEL} working budget (${formatCompactTokens(budTok)}) for ${turnsOverSoftBudget} turns without curation`;
+			: `${formatCompactTokens(ctxTok)} (${pct} of ${formatCompactTokens(winTok)}) exceeded the ${SOFT_PCT_LABEL} working budget (${formatCompactTokens(budTok)}) for ${sst.turnsOverSoftBudget} turns without curation`;
 		const action =
 			event.toolName === "codemode"
 				? `Prepend at the top of your codemode script (0 extra turns): await tools.compact_context(${plan.suggestedCallArg});`
@@ -2665,48 +2450,48 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		ctx.ui.setFooter((tui, theme, footerData) => {
 			const refreshGit = () => {
 				const now = Date.now();
-				if (gitProbeInFlight || now - lastGitProbeAt < 2000) return;
-				lastGitProbeAt = now;
-				gitProbeInFlight = true;
+				if (sst.gitProbeInFlight || now - sst.lastGitProbeAt < 2000) return;
+				sst.lastGitProbeAt = now;
+				sst.gitProbeInFlight = true;
 				execFile("git", ["status", "--porcelain=v2", "--branch"], { cwd: ctx.sessionManager.getCwd(), timeout: 3000 }, (err, stdout) => {
-					gitProbeInFlight = false;
-					gitStatusCache = err ? null : parseGitStatus(stdout);
+					sst.gitProbeInFlight = false;
+					sst.gitStatusCache = err ? null : parseGitStatus(stdout);
 					tui.requestRender();
 				});
 			};
-			footerGitRefresh = refreshGit;
+			sst.footerGitRefresh = refreshGit;
 			const unsub = footerData.onBranchChange(() => { refreshGit(); tui.requestRender(); });
 			refreshGit();
 			const paint: FooterPaint = (kind, text) =>
 				theme.fg(kind === "dim" ? "dim" : kind === "ok" ? "success" : kind === "warn" ? "warning" : "error", text);
 			return {
 				dispose() {
-					footerGitRefresh = null;
+					sst.footerGitRefresh = null;
 					unsub();
 				},
 				invalidate() {},
 				render(width: number): string[] {
-					const meta = manager ? manager.meta : createInitialMeta(ctx.model?.contextWindow ?? null);
+					const meta = sst.manager ? sst.manager.meta : createInitialMeta(ctx.model?.contextWindow ?? null);
 					return renderSawtoothFooter({
 						width,
 						cwd: ctx.sessionManager.getCwd(),
 						home: process.env.HOME || process.env.USERPROFILE || null,
 						branch: footerData.getGitBranch(),
-						gitStatus: gitStatusCache,
+						gitStatus: sst.gitStatusCache,
 						sessionName: ctx.sessionManager.getSessionName(),
 						meta,
 						softRatio: SOFT_BUDGET_RATIO,
 						hardRatio: HARD_GATE_RATIO,
-						foldCount: observedFoldCount,
-						pinCount: pagingEngine ? pagingEngine.getStats().pinnedCount : 0,
-						memoryCount: ledgerCountCache,
-						memoryStaleCount: ledgerStaleCountCache,
-						memorySyncState: memorySyncStateCache,
-						memorySyncCount: memorySyncCountCache,
-						handoffPending,
-						resetAdvised,
-						emergencySweeps: emergencySweepCount,
-						livelockActive: livelockMonitor.isLivelockWarningActive(),
+						foldCount: sst.observedFoldCount,
+						pinCount: sst.pagingEngine ? sst.pagingEngine.getStats().pinnedCount : 0,
+						memoryCount: sst.ledgerCountCache,
+						memoryStaleCount: sst.ledgerStaleCountCache,
+						memorySyncState: sst.memorySyncStateCache,
+						memorySyncCount: sst.memorySyncCountCache,
+						handoffPending: sst.handoffPending,
+						resetAdvised: sst.resetAdvised,
+						emergencySweeps: sst.emergencySweepCount,
+						livelockActive: sst.livelockMonitor.isLivelockWarningActive(),
 						modelId: ctx.model?.id ?? null,
 						modelProvider: ctx.model?.provider ?? null,
 						reasoning: Boolean(ctx.model?.reasoning),
@@ -2719,17 +2504,16 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			};
 		});
 	}
-	let sessionDate = formatSessionDate();
 
 	pi.on("session_start", (_event, ctx) => {
-		sessionDate = formatSessionDate();
-		if (recordStore) recordStore.flushIfDirty();
-		manager = null;
-		pagingEngine = null;
-		pagingSessionDir = null;
-		recordStore = null;
-		recordStoreKey = null;
-		lcpMeter.reset();
+		sst.sessionDate = formatSessionDate();
+		if (sst.recordStore) sst.recordStore.flushIfDirty();
+		sst.manager = null;
+		sst.pagingEngine = null;
+		sst.pagingSessionDir = null;
+		sst.recordStore = null;
+		sst.recordStoreKey = null;
+		sst.lcpMeter.reset();
 		resetGateState();
 		// Always attempt the persisted-state load: a fresh process continuing a session
 		// fires reason "startup" (not "resume"/"reload"), and skipping the disk load there
@@ -2740,9 +2524,9 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		// the correct fallback there.
 		const m = ensureManager(ctx, true);
 		const { projectDir, sessionId } = ensureRecordStore(ctx);
-		emergencySweepCount = 0;
-		handoffPending = false;
-		lastAutoFrameTurn = undefined;
+		sst.emergencySweepCount = 0;
+		sst.handoffPending = false;
+		sst.lastAutoFrameTurn = undefined;
 		// Seed lastAssistantTs from persisted session branch so process restarts after idle gaps
 		// still detect expired provider prompt caches on the first resumed turn.
 		try {
@@ -2753,24 +2537,24 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					const rawTs = ent.timestamp ?? ent.message.timestamp;
 					const parsed = typeof rawTs === "number" ? rawTs : typeof rawTs === "string" ? Date.parse(rawTs) : NaN;
 					if (Number.isFinite(parsed) && parsed > 0) {
-						lastAssistantTs = parsed;
+						sst.lastAssistantTs = parsed;
 						break;
 					}
 				}
 			}
 		} catch { /* ignore */ }
-		transcriptPathChecked = null;
-		transcriptPathExists = false;
+		sst.transcriptPathChecked = null;
+		sst.transcriptPathExists = false;
 		// v6.0 native memory store: zero external binaries, single git spawn + persisted root cache,
 		// auto-migrate any legacy LEDGER.md / HANDOFF.md once, and load memories in-process.
-		memStore = null;
+		sst.memStore = null;
 		const memHome = memoryStoreHome();
-		lastSeenSyncStampMtimeMs = -1;
-		lastSeenSyncStampTs = -1;
+		sst.lastSeenSyncStampMtimeMs = -1;
+		sst.lastSeenSyncStampTs = -1;
 		if (!isMemoryStoreEnabled()) {
 			stopSyncStampWatcher();
-			memorySyncStateCache = "off";
-			memorySyncCountCache = 0;
+			sst.memorySyncStateCache = "off";
+			sst.memorySyncCountCache = 0;
 			emitMemoryUi(ctx, {
 				kind: "disabled",
 				label: "○ off",
@@ -2780,7 +2564,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			const slug = resolveProjectSlug(ctx.cwd, memHome);
 			if (slug) {
 				const mig = migrateLegacyProjectContinuity(ctx.cwd, projectDir, memHome);
-				memStore = {
+				sst.memStore = {
 					slug,
 					mems: loadProjectAndGlobalMemories(slug.slug, memHome),
 					stamp: computeMemoryStoreStamp(slug.slug, memHome),
@@ -2793,14 +2577,14 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					repoEditsThisSession: 0,
 				};
 				const stamp = readMemorySyncStamp(memHome);
-				memorySyncStateCache = stamp ? (stamp.ok ? "ok" : "error") : undefined;
-				memorySyncCountCache = 0;
+				sst.memorySyncStateCache = stamp ? (stamp.ok ? "ok" : "error") : undefined;
+				sst.memorySyncCountCache = 0;
 				pollMemorySyncStampUi(ctx, memHome, false);
-				const syncLabel = memorySyncStateCache === "error" ? "sync error" : memorySyncStateCache === "ok" ? "sync ok" : "local";
+				const syncLabel = sst.memorySyncStateCache === "error" ? "sync error" : sst.memorySyncStateCache === "ok" ? "sync ok" : "local";
 				emitMemoryUi(ctx, {
-					kind: memorySyncStateCache === "error" ? "sync_error" : "startup",
-					label: memorySyncStateCache === "error" ? "✗ sync" : "● ready",
-					summary: `${slug.slug} · ${memStore.mems.length} ${memStore.mems.length === 1 ? "memory" : "memories"} · ${syncLabel}`,
+					kind: sst.memorySyncStateCache === "error" ? "sync_error" : "startup",
+					label: sst.memorySyncStateCache === "error" ? "✗ sync" : "● ready",
+					summary: `${slug.slug} · ${sst.memStore.mems.length} ${sst.memStore.mems.length === 1 ? "memory" : "memories"} · ${syncLabel}`,
 					details: {
 						home: memHome,
 						identity: slug.how,
@@ -2819,29 +2603,29 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			}
 		}
 		refreshLedgerFooterCache(ctx.cwd, projectDir);
-		const handoff = memStore ? readHandoffMemory(memStore.mems, ctx.cwd) : readHandoffPacket(projectDir, ctx.cwd);
+		const handoff = sst.memStore ? readHandoffMemory(sst.memStore.mems, ctx.cwd) : readHandoffPacket(projectDir, ctx.cwd);
 		if (
 			handoff.found &&
 			(handoff.ageMs ?? Number.POSITIVE_INFINITY) < 24 * 3600 * 1000 &&
 			handoff.previousSessionId !== sessionId
 		) {
-			handoffPending = true;
+			sst.handoffPending = true;
 			const notice = `[m] handoff baton from ${handoff.previousSessionId ?? "prior session"} available via read_ref({id:"handoff"})`;
 			m.queueNote(notice);
 			if (ctx.hasUI) ctx.ui.notify(notice, "info");
 		}
-		if (footerEnabled) installSawtoothFooter(ctx);
+		if (sst.footerEnabled) installSawtoothFooter(ctx);
 	});
 
 	function attemptAutoFrameFold(ctx: ExtensionContext, m: SawtoothBackend): void {
 		const entries = m.getActiveEntries(ctx.model);
-		const effBudget = computeEffectiveBudget(m.meta, entries, ctx.model);
+		const effBudget = computeEffectiveBudget(sst, m.meta, entries, ctx.model);
 		const plan = planAutoFrameFold(entries, computeAdaptiveMinBatchTokens(m.meta.contextWindow ?? 0), {
-			resetAdvised,
-			stagedThisTurn,
+			resetAdvised: sst.resetAdvised,
+			stagedThisTurn: sst.stagedThisTurn,
 			turn: m.meta.turn,
-			lastAutoFrameTurn,
-			penaltyFactor: computeCachePenaltyFactor(ctx.model, observedBilledCacheWrite),
+			lastAutoFrameTurn: sst.lastAutoFrameTurn,
+			penaltyFactor: computeCachePenaltyFactor(ctx.model, sst.observedBilledCacheWrite),
 			headSnapshotCache: useHeadSnapshotCache(ctx.model),
 			softBudgetTokens: effBudget.softBudgetTokens,
 		});
@@ -2850,34 +2634,34 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		const staged = m.stageCompactionPatches([{ start: plan.start, end: plan.end, summary }], ctx.model);
 		if (staged.edits.length === 0) return;
 		const autoEarliestId = Math.min(...staged.edits.map((e) => e.appliedRange[0]!));
-		stagedPreservedPrefixCount = entries.filter((e) => e.id < autoEarliestId).length;
-		stagedThisTurn = true;
-		lastAutoFrameTurn = m.meta.turn;
-		resetAdvised = false;
+		sst.stagedPreservedPrefixCount = entries.filter((e) => e.id < autoEarliestId).length;
+		sst.stagedThisTurn = true;
+		sst.lastAutoFrameTurn = m.meta.turn;
+		sst.resetAdvised = false;
 		recordSuccessfulCuration(m.meta.turn);
 		m.queueNote("[m] auto-frame folded cold exploration #" + plan.start + "..#" + plan.end + " (topic shift; " + staged.entriesBefore + "->" + staged.entriesAfter + " entries)");
 	}
 
 	pi.on("agent_end", (_event, ctx) => {
-		pagingEngine?.flushCheckpointIfDirty();
-		recordStore?.flushIfDirty();
+		sst.pagingEngine?.flushCheckpointIfDirty();
+		sst.recordStore?.flushIfDirty();
 		pollMemorySyncStampUi(ctx);
-		if (manager) {
-			try { attemptAutoFrameFold(ctx, manager); } catch { /* automation must never break a turn */ }
+		if (sst.manager) {
+			try { attemptAutoFrameFold(ctx, sst.manager); } catch { /* automation must never break a turn */ }
 		}
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		stopSyncStampWatcher();
 		if (ctx.hasUI && typeof ctx.ui.setFooter === "function") ctx.ui.setFooter(undefined);
-		if (manager && !isNativeBridge(manager)) manager.saveState();
-		if (pagingEngine) pagingEngine.saveCheckpoint();
-		if (recordStore) recordStore.flushIfDirty();
-		if (manager && manager.meta.turn >= 2) {
-			try { compileHandoffBaton(ctx, manager); } catch { /* shutdown must never throw */ }
-			if (memStore && memStore.repoEditsThisSession >= 2 && manager.meta.turn >= 4) {
+		if (sst.manager && !isNativeBridge(sst.manager)) sst.manager.saveState();
+		if (sst.pagingEngine) sst.pagingEngine.saveCheckpoint();
+		if (sst.recordStore) sst.recordStore.flushIfDirty();
+		if (sst.manager && sst.manager.meta.turn >= 2) {
+			try { compileHandoffBaton(ctx, sst.manager); } catch { /* shutdown must never throw */ }
+			if (sst.memStore && sst.memStore.repoEditsThisSession >= 2 && sst.manager.meta.turn >= 4) {
 				try {
-					const active = manager.getActiveEntries(ctx.model);
+					const active = sst.manager.getActiveEntries(ctx.model);
 					let latestFold = "";
 					for (let i = active.length - 1; i >= 0; i--) {
 						if (isCondensedSummaryEntry(active[i]!)) {
@@ -2887,15 +2671,15 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					}
 					const repo = collectRepoSnapshot(ctx.cwd);
 					const touchedFiles = Array.from(
-						new Set([...recentFilesWindow.flatMap((w) => w.files), ...foldedPrefixFiles]),
+						new Set([...sst.recentFilesWindow.flatMap((w) => w.files), ...sst.foldedPrefixFiles]),
 					).slice(0, 6);
 					saveMilestoneMemory(
-						memStore.slug.slug,
-						memStore.slug.name,
+						sst.memStore.slug.slug,
+						sst.memStore.slug.name,
 						{
 							sessionId: ctx.sessionManager.getSessionId() || "session",
-							title: `Milestone (${repo.branch ?? "session"}, ${manager.meta.turn}t, ${memStore.repoEditsThisSession} edits)`,
-							summary: latestFold || `Completed ${manager.meta.turn} turns with ${memStore.repoEditsThisSession} file edit(s).`,
+							title: `Milestone (${repo.branch ?? "session"}, ${sst.manager.meta.turn}t, ${sst.memStore.repoEditsThisSession} edits)`,
+							summary: latestFold || `Completed ${sst.manager.meta.turn} turns with ${sst.memStore.repoEditsThisSession} file edit(s).`,
 							files: touchedFiles,
 							branch: repo.branch ?? undefined,
 							gitHead: repo.head ?? undefined,
@@ -2905,34 +2689,34 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				} catch { /* shutdown must never throw */ }
 			}
 		}
-		if (memStore) {
+		if (sst.memStore) {
 			try { triggerBackgroundMemorySync("push"); } catch { /* shutdown must never throw */ }
 		}
-		memStore = null;
-		manager = null;
-		pagingEngine = null;
-		pagingSessionDir = null;
-		recordStore = null;
-		recordStoreKey = null;
-		ledgerCountCache = 0;
-		ledgerStaleCountCache = 0;
-		handoffPending = false;
-		emergencySweepCount = 0;
-		activeFrame = null;
-		pendingFrame = null;
-		lastAutoFrameTurn = undefined;
-		lcpMeter.reset();
+		sst.memStore = null;
+		sst.manager = null;
+		sst.pagingEngine = null;
+		sst.pagingSessionDir = null;
+		sst.recordStore = null;
+		sst.recordStoreKey = null;
+		sst.ledgerCountCache = 0;
+		sst.ledgerStaleCountCache = 0;
+		sst.handoffPending = false;
+		sst.emergencySweepCount = 0;
+		sst.activeFrame = null;
+		sst.pendingFrame = null;
+		sst.lastAutoFrameTurn = undefined;
+		sst.lcpMeter.reset();
 		resetGateState();
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		resetGateState();
-		lcpMeter.reset();
-		livelockMonitor.reset();
-		emergencySweepCount = 0;
-		lastAutoFrameTurn = undefined;
-		activeFrame = null;
-		pendingFrame = null;
+		sst.lcpMeter.reset();
+		sst.livelockMonitor.reset();
+		sst.emergencySweepCount = 0;
+		sst.lastAutoFrameTurn = undefined;
+		sst.activeFrame = null;
+		sst.pendingFrame = null;
 		const m = ensureManager(ctx);
 		if (isNativeBridge(m)) {
 			m.discardStaged();
@@ -2943,19 +2727,19 @@ let lastAutoFrameTurn: number | undefined = undefined;
 	});
 
 	pi.on("model_select", (event) => {
-		if (manager) {
-			recordModelSwitch(manager.meta.turn, isNativeBridge(manager));
+		if (sst.manager) {
+			recordModelSwitch(sst.manager.meta.turn, isNativeBridge(sst.manager));
 		} else {
-			justSwitchedModel = true;
-			accumulatedExcessRentTokens = 0;
-			prevWarmCtxTokens = 0;
-			observedHeadSnapshotCache = false;
-			observedBilledCacheWrite = false;
-			lastSoftBudgetTokens = null;
-			lastBudgetWindow = null;
+			sst.justSwitchedModel = true;
+			sst.accumulatedExcessRentTokens = 0;
+			sst.prevWarmCtxTokens = 0;
+			sst.observedHeadSnapshotCache = false;
+			sst.observedBilledCacheWrite = false;
+			sst.lastSoftBudgetTokens = null;
+			sst.lastBudgetWindow = null;
 		}
-		manager?.configure({ contextWindow: event.model.contextWindow });
-		if (manager && !isNativeBridge(manager)) manager.saveState();
+		sst.manager?.configure({ contextWindow: event.model.contextWindow });
+		if (sst.manager && !isNativeBridge(sst.manager)) sst.manager.saveState();
 	});
 
 	pi.on("session_before_compact", (event) => {
@@ -2964,24 +2748,24 @@ let lastAutoFrameTurn: number | undefined = undefined;
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
-		if (!manager) return;
+		if (!sst.manager) return;
 		resetGateState();
-		lcpMeter.reset();
-		const compactWin = manager.meta.contextWindow ?? 0;
-		livelockMonitor.onCompactionEpoch({
-			turn: manager.meta.turn,
-			tokensBefore: manager.meta.contextEstimate ?? manager.meta.lastContextTokens,
-			softBudgetTokens: lastSoftBudgetTokens ?? Math.round(compactWin * 0.15),
+		sst.lcpMeter.reset();
+		const compactWin = sst.manager.meta.contextWindow ?? 0;
+		sst.livelockMonitor.onCompactionEpoch({
+			turn: sst.manager.meta.turn,
+			tokensBefore: sst.manager.meta.contextEstimate ?? sst.manager.meta.lastContextTokens,
+			softBudgetTokens: sst.lastSoftBudgetTokens ?? Math.round(compactWin * 0.15),
 			contextWindow: compactWin,
 		});
-		if (isNativeBridge(manager)) {
-			manager.discardStaged();
-			manager.syncFromSession(ctx.sessionManager, ctx.model);
-			manager.queueNote("[m] compacted; transcript resynced");
+		if (isNativeBridge(sst.manager)) {
+			sst.manager.discardStaged();
+			sst.manager.syncFromSession(ctx.sessionManager, ctx.model);
+			sst.manager.queueNote("[m] compacted; transcript resynced");
 		} else {
-			manager.resetFromMessages(getBranchMessages(ctx));
-			manager.queueNote("[m] compacted; transcript resynced");
-			manager.saveState();
+			sst.manager.resetFromMessages(getBranchMessages(ctx));
+			sst.manager.queueNote("[m] compacted; transcript resynced");
+			sst.manager.saveState();
 		}
 	});
 
@@ -2989,12 +2773,12 @@ let lastAutoFrameTurn: number | undefined = undefined;
 
 	pi.on("before_agent_start", (event, ctx) => {
 		const m = ensureManager(ctx);
-		livelockMonitor.recordUserPrompt();
+		sst.livelockMonitor.recordUserPrompt();
 		if (!event.systemPromptOptions) return;
 		const prevSections = event.systemPromptOptions.sections ?? {};
 		installCodemodeSectionCompactor(event.systemPromptOptions, {
 			...prevSections,
-			date: sessionDate,
+			date: sst.sessionDate,
 			transcript: buildTranscriptSection(m.transcriptPath),
 		});
 	});
@@ -3005,13 +2789,13 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		const m = ensureManager(ctx);
 		const pe = ensurePagingEngine(m.sessionDir, ctx.cwd);
 		const headSnapshotCache = useHeadSnapshotCache(ctx.model);
-		const cachePriceRatio = computeEffectiveCacheDiscount(ctx.model, observedBilledCacheWrite);
-		const cacheWriteMultiplier = computeCacheWriteRatio(ctx.model);
-		const remTurns = remainingCalls(m.meta);
+		const cachePriceRatio = computeEffectiveCacheDiscount(ctx.model, sst.observedBilledCacheWrite);
+		const cacheWriteMultiplier = computeCacheWriteRatio(sst, ctx.model);
+		const remTurns = remainingCalls(sst, m.meta);
 
 		const runPagingAndLcp = (msgs: AgentMessage[]): { messages: AgentMessage[]; changed: boolean } => {
 			const win = m.meta.contextWindow ?? ctx.model?.contextWindow ?? 0;
-			const effBudget = computeEffectiveBudget(m.meta, m.getActiveEntries(ctx.model), ctx.model);
+			const effBudget = computeEffectiveBudget(sst, m.meta, m.getActiveEntries(ctx.model), ctx.model);
 			const pagingRuntime = {
 				contextWindow: win,
 				cachePriceRatio,
@@ -3022,11 +2806,11 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				deferRentCheckpoint: true,
 				thinkingBilledInPrompt: ctx.model?.provider !== "google",
 				softBudgetTokens: effBudget.softBudgetTokens,
-				growthPerTurn: growthEmaTokens,
+				growthPerTurn: sst.growthEmaTokens,
 				freeSweep: (() => {
-					if (pendingPostCompactSweep) {
-						const spec = pendingPostCompactSweep;
-						pendingPostCompactSweep = null;
+					if (sst.pendingPostCompactSweep) {
+						const spec = sst.pendingPostCompactSweep;
+						sst.pendingPostCompactSweep = null;
 						return {
 							coldProbability: 1.0,
 							minCandidateIndex: spec.minCandidateIndex,
@@ -3034,10 +2818,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 							hotTurnsOverride: 2,
 						} satisfies FreeSweepSpec;
 					}
-					if (lastAssistantTs > 0 && idleSweepEvaluatedTurn !== m.meta.turn) {
-						idleSweepEvaluatedTurn = m.meta.turn;
+					if (sst.lastAssistantTs > 0 && sst.idleSweepEvaluatedTurn !== m.meta.turn) {
+						sst.idleSweepEvaluatedTurn = m.meta.turn;
 						const pCold = estimateIdleColdCacheProbability({
-							idleGapMs: Math.max(0, Date.now() - lastAssistantTs),
+							idleGapMs: Math.max(0, Date.now() - sst.lastAssistantTs),
 							modelId: ctx.model?.id,
 							provider: ctx.model?.provider,
 							cacheWriteMultiplier,
@@ -3058,8 +2842,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				pagingRuntime,
 			);
 			if (proj.didFlush) {
-				accumulatedExcessRentTokens = 0;
-				appendTelemetry({
+				sst.accumulatedExcessRentTokens = 0;
+				appendTelemetry(sst, {
 					type: "paging_flush",
 					turn: m.meta.turn,
 					reason: proj.gateDecision.reason,
@@ -3077,30 +2861,30 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				if (estTotal >= Math.floor(win * 0.92)) {
 					const emerg = pe.forceEmergencySweep(proj.messages, pagingRuntime);
 					if (emerg.foldedInBatch > 0) {
-						emergencySweepCount += 1;
+						sst.emergencySweepCount += 1;
 						didEmergencyModify = true;
 						proj = pe.projectMessages(
 							msgs as unknown as Array<AgentMessage & { toolCallId?: string; toolName?: string }>,
 							pagingRuntime,
 						);
-						appendTelemetry({
+						appendTelemetry(sst, {
 							type: "paging_emergency_sweep",
 							turn: m.meta.turn,
 							foldedInBatch: emerg.foldedInBatch,
 							reclaimedTokens: emerg.reclaimedTokens,
 						});
-						const llEmerg = livelockMonitor.onCompactionEpoch({
+						const llEmerg = sst.livelockMonitor.onCompactionEpoch({
 							turn: m.meta.turn,
 							tokensBefore: estTotal,
 							softBudgetTokens: Math.round(win * SOFT_BUDGET_RATIO),
 							contextWindow: win,
 						});
 						if (llEmerg.stage !== "healthy") {
-							if (llEmerg.note) pendingLivelockNote = llEmerg.note;
+							if (llEmerg.note) sst.pendingLivelockNote = llEmerg.note;
 							if (llEmerg.breakerGraceUntilTurn !== null) {
-								graceUntilTurn = Math.max(graceUntilTurn ?? 0, llEmerg.breakerGraceUntilTurn);
+								sst.graceUntilTurn = Math.max(sst.graceUntilTurn ?? 0, llEmerg.breakerGraceUntilTurn);
 							}
-							appendTelemetry({
+							appendTelemetry(sst, {
 								type: llEmerg.stage === "breaker" ? "livelock_detected" : "livelock_relief",
 								turn: m.meta.turn,
 								consecutiveStalledEpochs: llEmerg.consecutiveStalledEpochs,
@@ -3110,8 +2894,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					}
 				}
 			}
-			const lcp = lcpMeter.measure(proj.messages, { headSnapshotCache });
-			appendTelemetry({
+			const lcp = sst.lcpMeter.measure(proj.messages, { headSnapshotCache });
+			appendTelemetry(sst, {
 				type: "lcp",
 				turn: m.meta.turn,
 				promptTokens: lcp.promptTokens,
@@ -3131,15 +2915,15 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		}
 		const editCheck = m.detectAndApplyEdits(ctx.model);
 		if (editCheck.applied) {
-			pendingPostCompactSweep = {
-				minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : stagedPreservedPrefixCount,
+			sst.pendingPostCompactSweep = {
+				minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : sst.stagedPreservedPrefixCount,
 			};
-			stagedPreservedPrefixCount = 0;
+			sst.stagedPreservedPrefixCount = 0;
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
 			recordSuccessfulCuration(m.meta.turn);
 			const ratioAfter = getContextFillRatio(m.meta);
-			lastGateRecovery = ratioAfter !== null ? { turn: m.meta.turn, ratioAfter } : null;
-			opportunisticNotices = 0;
+			sst.lastGateRecovery = ratioAfter !== null ? { turn: m.meta.turn, ratioAfter } : null;
+			sst.opportunisticNotices = 0;
 		}
 		m.syncWithSourceMessages(event.messages);
 		m.flushNotes();
@@ -3149,10 +2933,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 	});
 
 	pi.on("turn_end", (event, ctx) => {
-		footerGitRefresh?.();
-		const hadStagedEdit = stagedThisTurn;
-		stagedThisTurn = false;
-		const currentManager = manager ?? ensureManager(ctx);
+		sst.footerGitRefresh?.();
+		const hadStagedEdit = sst.stagedThisTurn;
+		sst.stagedThisTurn = false;
+		const currentManager = sst.manager ?? ensureManager(ctx);
 		if (event.message.role !== "assistant") return;
 		const assistant = event.message as AssistantMessage;
 
@@ -3192,41 +2976,41 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				return;
 			}
 
-			lastAssistantTs = Date.now();
-			if ((assistant.usage?.cacheWrite ?? 0) > 0) observedBilledCacheWrite = true;
+			sst.lastAssistantTs = Date.now();
+			if ((assistant.usage?.cacheWrite ?? 0) > 0) sst.observedBilledCacheWrite = true;
 			recordTurnUsage(currentManager.meta, assistant.usage, ctx.model?.contextWindow ?? null);
-			if (checkPostEditCacheToks >= 15_000) {
-				if ((assistant.usage?.cacheRead ?? 0) < checkPostEditCacheToks * 0.25) {
-					observedHeadSnapshotCache = true;
+			if (sst.checkPostEditCacheToks >= 15_000) {
+				if ((assistant.usage?.cacheRead ?? 0) < sst.checkPostEditCacheToks * 0.25) {
+					sst.observedHeadSnapshotCache = true;
 					currentManager.markObservedHeadSnapshotCache();
 				}
-				checkPostEditCacheToks = 0;
+				sst.checkPostEditCacheToks = 0;
 			}
 			const { activeEntries, appliedEdit } = currentManager.prepareTurnEnd(ctx.model);
 			if (appliedEdit) {
-				checkPostEditCacheToks = stagedPreservedPrefixToks;
-				stagedPreservedPrefixToks = 0;
-				pendingPostCompactSweep = {
-					minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : stagedPreservedPrefixCount,
+				sst.checkPostEditCacheToks = sst.stagedPreservedPrefixToks;
+				sst.stagedPreservedPrefixToks = 0;
+				sst.pendingPostCompactSweep = {
+					minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : sst.stagedPreservedPrefixCount,
 				};
-				stagedPreservedPrefixCount = 0;
+				sst.stagedPreservedPrefixCount = 0;
 				recordObservedFold(currentManager.meta.turn, appliedEdit, assistant.usage?.output ?? 0);
 				recordSuccessfulCuration(currentManager.meta.turn);
 				if (getContextFillRatio(currentManager.meta) !== null && getContextFillRatio(currentManager.meta)! < SOFT_BUDGET_RATIO) {
-					resetAdvised = false;
+					sst.resetAdvised = false;
 				}
-				const llFold = livelockMonitor.onCompactionEpoch({
+				const llFold = sst.livelockMonitor.onCompactionEpoch({
 					turn: currentManager.meta.turn,
 					tokensBefore: appliedEdit.tokensBefore ?? currentManager.meta.lastContextTokens,
-					softBudgetTokens: lastSoftBudgetTokens ?? Math.round((currentManager.meta.contextWindow ?? 0) * SOFT_BUDGET_RATIO),
+					softBudgetTokens: sst.lastSoftBudgetTokens ?? Math.round((currentManager.meta.contextWindow ?? 0) * SOFT_BUDGET_RATIO),
 					contextWindow: currentManager.meta.contextWindow ?? 0,
 				});
 				if (llFold.stage !== "healthy") {
-					if (llFold.note) pendingLivelockNote = llFold.note;
+					if (llFold.note) sst.pendingLivelockNote = llFold.note;
 					if (llFold.breakerGraceUntilTurn !== null) {
-						graceUntilTurn = Math.max(graceUntilTurn ?? 0, llFold.breakerGraceUntilTurn);
+						sst.graceUntilTurn = Math.max(sst.graceUntilTurn ?? 0, llFold.breakerGraceUntilTurn);
 					}
-					appendTelemetry({
+					appendTelemetry(sst, {
 						type: llFold.stage === "breaker" ? "livelock_detected" : "livelock_relief",
 						turn: currentManager.meta.turn,
 						consecutiveStalledEpochs: llFold.consecutiveStalledEpochs,
@@ -3234,9 +3018,9 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					});
 				}
 				const ratioAfter = getContextFillRatio(currentManager.meta);
-				lastGateRecovery = ratioAfter !== null ? { turn: currentManager.meta.turn, ratioAfter } : null;
-				opportunisticNotices = 0;
-				consecutiveColdMissTurns = 0;
+				sst.lastGateRecovery = ratioAfter !== null ? { turn: currentManager.meta.turn, ratioAfter } : null;
+				sst.opportunisticNotices = 0;
+				sst.consecutiveColdMissTurns = 0;
 			}
 
 			const statusLine = evaluateTurnEndStatus(
@@ -3250,7 +3034,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			);
 
 			indexActiveDeltaEntries(ctx, currentManager, Boolean(appliedEdit));
-			if (appliedEdit) recordStore?.flushIfDirty();
+			if (appliedEdit) sst.recordStore?.flushIfDirty();
 			const drafts = currentManager.finalizeTurnEnd(event, statusLine, appliedEdit);
 			if (canEmitBoundary && drafts.length > 0) {
 				return { entries: [...event.entries, ...drafts] };
@@ -3289,43 +3073,43 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			return;
 		}
 
-		lastAssistantTs = Date.now();
-		if ((assistant.usage?.cacheWrite ?? 0) > 0) observedBilledCacheWrite = true;
+		sst.lastAssistantTs = Date.now();
+		if ((assistant.usage?.cacheWrite ?? 0) > 0) sst.observedBilledCacheWrite = true;
 		recordTurnUsage(legacy.meta, assistant.usage, ctx.model?.contextWindow ?? null);
-		if (checkPostEditCacheToks >= 15_000) {
-			if ((assistant.usage?.cacheRead ?? 0) < checkPostEditCacheToks * 0.25) {
-				observedHeadSnapshotCache = true;
+		if (sst.checkPostEditCacheToks >= 15_000) {
+			if ((assistant.usage?.cacheRead ?? 0) < sst.checkPostEditCacheToks * 0.25) {
+				sst.observedHeadSnapshotCache = true;
 			}
-			checkPostEditCacheToks = 0;
+			sst.checkPostEditCacheToks = 0;
 		}
 		legacy.markAccepted();
 
 		const editCheck = legacy.detectAndApplyEdits(ctx.model);
 		if (editCheck.applied) {
-			checkPostEditCacheToks = stagedPreservedPrefixToks;
-			stagedPreservedPrefixToks = 0;
-			pendingPostCompactSweep = {
-				minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : stagedPreservedPrefixCount,
+			sst.checkPostEditCacheToks = sst.stagedPreservedPrefixToks;
+			sst.stagedPreservedPrefixToks = 0;
+			sst.pendingPostCompactSweep = {
+				minCandidateIndex: useHeadSnapshotCache(ctx.model) ? 0 : sst.stagedPreservedPrefixCount,
 			};
-			stagedPreservedPrefixCount = 0;
+			sst.stagedPreservedPrefixCount = 0;
 			pi.appendEntry<TranscriptEditEvent>(EDIT_ENTRY_TYPE, editCheck.applied);
 			recordObservedFold(legacy.meta.turn, editCheck.applied, assistant.usage?.output ?? 0);
 			recordSuccessfulCuration(legacy.meta.turn);
 			if (getContextFillRatio(legacy.meta) !== null && getContextFillRatio(legacy.meta)! < SOFT_BUDGET_RATIO) {
-				resetAdvised = false;
+				sst.resetAdvised = false;
 			}
-			const llLegacy = livelockMonitor.onCompactionEpoch({
+			const llLegacy = sst.livelockMonitor.onCompactionEpoch({
 				turn: legacy.meta.turn,
 				tokensBefore: editCheck.applied.tokensBefore ?? legacy.meta.lastContextTokens,
-				softBudgetTokens: lastSoftBudgetTokens ?? Math.round((legacy.meta.contextWindow ?? 0) * SOFT_BUDGET_RATIO),
+				softBudgetTokens: sst.lastSoftBudgetTokens ?? Math.round((legacy.meta.contextWindow ?? 0) * SOFT_BUDGET_RATIO),
 				contextWindow: legacy.meta.contextWindow ?? 0,
 			});
 			if (llLegacy.stage !== "healthy") {
-				if (llLegacy.note) pendingLivelockNote = llLegacy.note;
+				if (llLegacy.note) sst.pendingLivelockNote = llLegacy.note;
 				if (llLegacy.breakerGraceUntilTurn !== null) {
-					graceUntilTurn = Math.max(graceUntilTurn ?? 0, llLegacy.breakerGraceUntilTurn);
+					sst.graceUntilTurn = Math.max(sst.graceUntilTurn ?? 0, llLegacy.breakerGraceUntilTurn);
 				}
-				appendTelemetry({
+				appendTelemetry(sst, {
 					type: llLegacy.stage === "breaker" ? "livelock_detected" : "livelock_relief",
 					turn: legacy.meta.turn,
 					consecutiveStalledEpochs: llLegacy.consecutiveStalledEpochs,
@@ -3333,9 +3117,9 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				});
 			}
 			const ratioAfter = getContextFillRatio(legacy.meta);
-			lastGateRecovery = ratioAfter !== null ? { turn: legacy.meta.turn, ratioAfter } : null;
-			opportunisticNotices = 0;
-			consecutiveColdMissTurns = 0;
+			sst.lastGateRecovery = ratioAfter !== null ? { turn: legacy.meta.turn, ratioAfter } : null;
+			sst.opportunisticNotices = 0;
+			sst.consecutiveColdMissTurns = 0;
 		}
 
 		const activeBeforeTurn = legacy.getActiveEntries(ctx.model);
@@ -3352,7 +3136,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		);
 		legacy.appendTurn(assistant, event.toolResults, statusLine);
 		indexActiveDeltaEntries(ctx, legacy, Boolean(editCheck.applied));
-		if (editCheck.applied) recordStore?.flushIfDirty();
+		if (editCheck.applied) sst.recordStore?.flushIfDirty();
 
 		if (!legacy.meta.editedPending) legacy.markAccepted();
 		legacy.saveState();
@@ -3364,7 +3148,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		indexActiveDeltaEntries(ctx, m, true);
 		const { store, projectDir, sessionId } = ensureRecordStore(ctx);
 		store.flushIfDirty();
-		pagingEngine?.flushCheckpointIfDirty();
+		sst.pagingEngine?.flushCheckpointIfDirty();
 		const entries = loadMergedLedgerEntries(ctx.cwd, projectDir);
 		const musts = entries.filter((e) => e.kind === "MUST");
 		const deadEnds = entries.filter(
@@ -3412,10 +3196,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			deadEnds,
 			nextStep,
 		};
-		if (memStore) {
-			const saved = saveHandoffMemory(memStore.slug.slug, memStore.slug.name, packetInput, ctx.cwd);
+		if (sst.memStore) {
+			const saved = saveHandoffMemory(sst.memStore.slug.slug, sst.memStore.slug.name, packetInput, ctx.cwd);
 			refreshMemStoreIfChanged(true);
-			memorySyncStateCache = "dirty";
+			sst.memorySyncStateCache = "dirty";
 			triggerBackgroundMemorySync("push");
 			emitMemoryUi(ctx, {
 				kind: "handoff",
@@ -3423,7 +3207,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				summary: "saved session baton",
 				details: { ...(saved.path ? { path: saved.path } : {}), ...(saved.archived.length > 0 ? { archived: saved.archived.join(", ") } : {}) },
 			});
-			return saved.path ?? `memory:${memStore.slug.slug}/${saved.id}`;
+			return saved.path ?? `memory:${sst.memStore.slug.slug}/${saved.id}`;
 		}
 		return writeHandoffPacket(projectDir, packetInput);
 	}
@@ -3432,7 +3216,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		handler: async (args, ctx) => {
 			const m = ensureManager(ctx);
 			const handoffPath = compileHandoffBaton(ctx, m, args.trim() || undefined);
-			resetAdvised = false;
+			sst.resetAdvised = false;
 			if (ctx.hasUI) ctx.ui.notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`, "info");
 		},
 	});
@@ -3440,7 +3224,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 		description: "Inspect or search repo-verified project facts (status|search <query>)",
 		handler: async (args, ctx) => {
 			const { projectDir } = ensureRecordStore(ctx);
-			const sourceLabel = memStore ? `memory:${memStore.slug.slug}` : resolveLedgerPath(ctx.cwd, projectDir);
+			const sourceLabel = sst.memStore ? `memory:${sst.memStore.slug.slug}` : resolveLedgerPath(ctx.cwd, projectDir);
 			const trimmed = args.trim();
 			const merged = loadMergedLedgerEntries(ctx.cwd, projectDir);
 			if (trimmed.toLowerCase().startsWith("search ")) {
@@ -3477,10 +3261,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			if (/^ui(?:\s|$)/i.test(trimmed)) {
 				const mode = trimmed.slice(2).trim().toLowerCase();
 				if (mode === "off" || mode === "events" || mode === "all") {
-					memoryUiVerbosity = mode;
-					notify(`memory UI verbosity: ${memoryUiVerbosity}`);
+					sst.memoryUiVerbosity = mode;
+					notify(`memory UI verbosity: ${sst.memoryUiVerbosity}`);
 				} else {
-					notify(`memory UI verbosity: ${memoryUiVerbosity} (usage: /memory ui off|events|all)`);
+					notify(`memory UI verbosity: ${sst.memoryUiVerbosity} (usage: /memory ui off|events|all)`);
 				}
 				return;
 			}
@@ -3488,8 +3272,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const remoteUrl = trimmed.slice(4).trim() || undefined;
 				const res = initMemoryGitSync(remoteUrl);
 				refreshMemStoreIfChanged(true);
-				memorySyncStateCache = res.ok ? "ok" : "error";
-				memorySyncCountCache = 0;
+				sst.memorySyncStateCache = res.ok ? "ok" : "error";
+				sst.memorySyncCountCache = 0;
 				pollMemorySyncStampUi(ctx, memoryStoreHome(), false);
 				emitMemoryUi(ctx, {
 					kind: res.ok ? "sync" : "sync_error",
@@ -3503,8 +3287,8 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			if (/^sync(?:\s|$)/i.test(trimmed)) {
 				const res = syncMemoryNow();
 				refreshMemStoreIfChanged(true);
-				memorySyncStateCache = res.ok ? "ok" : "error";
-				memorySyncCountCache = 0;
+				sst.memorySyncStateCache = res.ok ? "ok" : "error";
+				sst.memorySyncCountCache = 0;
 				pollMemorySyncStampUi(ctx, memoryStoreHome(), false);
 				emitMemoryUi(ctx, {
 					kind: res.ok ? "sync" : "sync_error",
@@ -3518,7 +3302,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			if (/^handoff(?:\s|$)/i.test(trimmed)) {
 				const m = ensureManager(ctx);
 				const handoffPath = compileHandoffBaton(ctx, m, trimmed.slice(7).trim() || undefined);
-				resetAdvised = false;
+				sst.resetAdvised = false;
 				notify(`Wrote handoff baton to ${handoffPath} (read_ref({id:"handoff"}) in next session).`);
 				return;
 			}
@@ -3573,7 +3357,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const { projectDir } = ensureRecordStore(ctx);
 				refreshLedgerFooterCache(ctx.cwd, projectDir);
 				if (res.outcome === "saved") {
-					memorySyncStateCache = "dirty";
+					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
 				}
 				emitMemoryUi(ctx, {
@@ -3591,7 +3375,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					notify("Usage: /memory show <id-or-prefix>", "warning");
 					return;
 				}
-				const allMems = memStore ? loadProjectAndGlobalMemories(memStore.slug.slug, undefined, true) : [];
+				const allMems = sst.memStore ? loadProjectAndGlobalMemories(sst.memStore.slug.slug, undefined, true) : [];
 				const found = findMemoryById(allMems, needle);
 				if (found.ambiguous) {
 					notify(`Ambiguous ID "${needle}": ${found.ambiguous.join(", ")}`, "warning");
@@ -3606,16 +3390,16 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			}
 			if (/^archive(?:\s|$)/i.test(trimmed)) {
 				const needle = trimmed.slice(7).trim();
-				if (!needle || !memStore) {
+				if (!needle || !sst.memStore) {
 					notify("Usage: /memory archive <id-or-prefix>", "warning");
 					return;
 				}
-				const res = archiveMemoryById(needle, memStore.slug.slug);
+				const res = archiveMemoryById(needle, sst.memStore.slug.slug);
 				refreshMemStoreIfChanged(true);
 				const { projectDir } = ensureRecordStore(ctx);
 				refreshLedgerFooterCache(ctx.cwd, projectDir);
 				if (res.ok) {
-					memorySyncStateCache = "dirty";
+					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
 				}
 				notify(res.message, res.ok ? "info" : "warning");
@@ -3623,35 +3407,35 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			}
 			if (/^restore(?:\s|$)/i.test(trimmed)) {
 				const needle = trimmed.slice(7).trim();
-				if (!needle || !memStore) {
+				if (!needle || !sst.memStore) {
 					notify("Usage: /memory restore <id-or-prefix>", "warning");
 					return;
 				}
-				const res = restoreMemoryById(needle, memStore.slug.slug);
+				const res = restoreMemoryById(needle, sst.memStore.slug.slug);
 				refreshMemStoreIfChanged(true);
 				const { projectDir } = ensureRecordStore(ctx);
 				refreshLedgerFooterCache(ctx.cwd, projectDir);
 				if (res.ok) {
-					memorySyncStateCache = "dirty";
+					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
 				}
 				notify(res.message, res.ok ? "info" : "warning");
 				return;
 			}
 			if (/^candidates(?:\s|$)/i.test(trimmed)) {
-				if (!memStore) {
+				if (!sst.memStore) {
 					notify("Memory store is disabled.", "warning");
 					return;
 				}
 				const sub = trimmed.slice(10).trim();
 				if (/^promote\s+/i.test(sub)) {
 					const cid = sub.slice(7).trim();
-					const pr = promoteMemoryCandidate(memStore.slug.slug, cid, ctx.cwd);
+					const pr = promoteMemoryCandidate(sst.memStore.slug.slug, cid, ctx.cwd);
 					if (pr.ok) {
 						refreshMemStoreIfChanged(true);
 						const { projectDir } = ensureRecordStore(ctx);
 						refreshLedgerFooterCache(ctx.cwd, projectDir);
-						memorySyncStateCache = "dirty";
+						sst.memorySyncStateCache = "dirty";
 						triggerBackgroundMemorySync("push");
 					}
 					notify(pr.message, pr.ok ? "info" : "warning");
@@ -3659,11 +3443,11 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				}
 				if (/^dismiss\s+/i.test(sub)) {
 					const cid = sub.slice(7).trim();
-					const dr = dismissMemoryCandidate(memStore.slug.slug, cid);
+					const dr = dismissMemoryCandidate(sst.memStore.slug.slug, cid);
 					notify(dr.message, dr.ok ? "info" : "warning");
 					return;
 				}
-				const cands = loadMemoryCandidates(memStore.slug.slug);
+				const cands = loadMemoryCandidates(sst.memStore.slug.slug);
 				if (cands.length === 0) {
 					notify("No staged memory candidates (state/candidates.json is empty).");
 					return;
@@ -3681,7 +3465,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				return;
 			}
 			if (/^verify(?:\s|$)/i.test(trimmed)) {
-				if (!memStore) {
+				if (!sst.memStore) {
 					notify("Memory store is disabled.", "warning");
 					return;
 				}
@@ -3692,13 +3476,13 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const overrideFiles = fileMatch ? [fileMatch[1]!] : undefined;
 				const needle = rest.replace(/--(force|all)\b/gi, "").replace(/--file\s+\S+/gi, "").trim();
 				const targets = all
-					? memStore.mems.filter((m) => {
+					? sst.memStore.mems.filter((m) => {
 							const st = verifyMemory(m, ctx.cwd);
 							return st === "MODIFIED-SYMBOL-PRESENT" || st === "STALE";
 						})
 					: (() => {
 							if (!needle) return [];
-							const f = findMemoryById(memStore.mems, needle);
+							const f = findMemoryById(sst.memStore.mems, needle);
 							return f.mem ? [f.mem] : [];
 						})();
 				if (targets.length === 0) {
@@ -3710,26 +3494,26 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const { projectDir } = ensureRecordStore(ctx);
 				refreshLedgerFooterCache(ctx.cwd, projectDir);
 				if (results.some((r) => r.ok && r.action !== "unchanged" && r.action !== "skipped")) {
-					memorySyncStateCache = "dirty";
+					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
 				}
 				notify(results.map((r) => r.message).join("\n"), results.every((r) => r.ok) ? "info" : "warning");
 				return;
 			}
 			if (/^prune(?:\s|$)/i.test(trimmed)) {
-				if (!memStore) {
+				if (!sst.memStore) {
 					notify("Memory store is disabled.", "warning");
 					return;
 				}
 				const apply = /--apply\b/i.test(trimmed);
 				const unvMatch = /--unverified-days\s+(\d+)/i.exec(trimmed);
 				const unverifiedDays = unvMatch ? Number.parseInt(unvMatch[1]!, 10) : undefined;
-				const rep = auditAndPruneMemories(memStore.slug.slug, ctx.cwd, { apply, unverifiedDays });
+				const rep = auditAndPruneMemories(sst.memStore.slug.slug, ctx.cwd, { apply, unverifiedDays });
 				if (apply && rep.archivedIds.length > 0) {
 					refreshMemStoreIfChanged(true);
 					const { projectDir } = ensureRecordStore(ctx);
 					refreshLedgerFooterCache(ctx.cwd, projectDir);
-					memorySyncStateCache = "dirty";
+					sst.memorySyncStateCache = "dirty";
 					triggerBackgroundMemorySync("push");
 				}
 				const unvNote = rep.staleUnverifiedFacts > 0 ? `, unverified_aging=${rep.staleUnverifiedFacts}` : "";
@@ -3763,10 +3547,10 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				const showArchive = /--archive\b/i.test(trimmed);
 				const onlyStale = /--stale\b/i.test(trimmed);
 				const onlyGlobal = /--global\b/i.test(trimmed);
-				let mems = memStore
+				let mems = sst.memStore
 					? showArchive
-						? loadProjectAndGlobalMemories(memStore.slug.slug, undefined, true).filter((m) => m.archived)
-						: memStore.mems
+						? loadProjectAndGlobalMemories(sst.memStore.slug.slug, undefined, true).filter((m) => m.archived)
+						: sst.memStore.mems
 					: [];
 				if (onlyGlobal) mems = mems.filter((m) => m.slugDir === "_global");
 				if (onlyStale) mems = mems.filter((m) => verifyMemory(m, ctx.cwd) === "STALE");
@@ -3786,13 +3570,13 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			}
 			refreshMemStoreIfChanged();
 			const st = getMemorySyncStatus();
-			const slugLabel = memStore ? `${memStore.slug.slug} (${memStore.slug.how})` : "disabled";
+			const slugLabel = sst.memStore ? `${sst.memStore.slug.slug} (${sst.memStore.slug.how})` : "disabled";
 			let verified = 0;
 			let symbolMod = 0;
 			let unverified = 0;
 			let stale = 0;
 			let sessions = 0;
-			for (const mem of memStore?.mems ?? []) {
+			for (const mem of sst.memStore?.mems ?? []) {
 				if (mem.type === "session") sessions++;
 				const v = verifyMemory(mem, ctx.cwd);
 				if (v === "VERIFIED-CURRENT") verified++;
@@ -3800,24 +3584,24 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				else if (v === "UNVERIFIED") unverified++;
 				else stale++;
 			}
-			if (!memStore) {
-				memorySyncStateCache = "off";
-				memorySyncCountCache = 0;
+			if (!sst.memStore) {
+				sst.memorySyncStateCache = "off";
+				sst.memorySyncCountCache = 0;
 			} else if (st.lastSyncOk === false) {
-				memorySyncStateCache = "error";
-				memorySyncCountCache = 0;
+				sst.memorySyncStateCache = "error";
+				sst.memorySyncCountCache = 0;
 			} else if (st.dirtyCount > 0) {
-				memorySyncStateCache = "dirty";
-				memorySyncCountCache = st.dirtyCount;
+				sst.memorySyncStateCache = "dirty";
+				sst.memorySyncCountCache = st.dirtyCount;
 			} else if (st.ahead > 0) {
-				memorySyncStateCache = "ahead";
-				memorySyncCountCache = st.ahead;
+				sst.memorySyncStateCache = "ahead";
+				sst.memorySyncCountCache = st.ahead;
 			} else if (st.behind > 0) {
-				memorySyncStateCache = "behind";
-				memorySyncCountCache = st.behind;
+				sst.memorySyncStateCache = "behind";
+				sst.memorySyncCountCache = st.behind;
 			} else {
-				memorySyncStateCache = "ok";
-				memorySyncCountCache = 0;
+				sst.memorySyncStateCache = "ok";
+				sst.memorySyncCountCache = 0;
 			}
 			const errPart = st.lastError ? `, lastErr=${singleLine(st.lastError, 80)}` : "";
 			const syncDesc = !st.gitInitialized
@@ -3825,7 +3609,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				: `git-sync: ${st.remote ?? "local-only"} (branch=${st.branch ?? "?"}, dirty=${st.dirtyCount}, ahead=${st.ahead}, behind=${st.behind}${errPart})`;
 			const sessPart = sessions > 0 ? `, sessions=${sessions}` : "";
 			notify(
-				`memory (${st.home}) | slug=${slugLabel} | loaded=${memStore?.mems.length ?? 0} (verified=${verified}, sym=${symbolMod}, unverified=${unverified}, stale=${stale}${sessPart}) | ${syncDesc}`,
+				`memory (${st.home}) | slug=${slugLabel} | loaded=${sst.memStore?.mems.length ?? 0} (verified=${verified}, sym=${symbolMod}, unverified=${unverified}, stale=${stale}${sessPart}) | ${syncDesc}`,
 				"info",
 			);
 		},
@@ -3841,30 +3625,30 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			};
 			if (!trimmed || /^status\b/i.test(trimmed)) {
 				notify(
-					activeFrame
-						? `frame open: ${activeFrame.label} (from #${activeFrame.startId})`
-						: pendingFrame
-							? `frame pending fold: #${pendingFrame.start}..#${pendingFrame.end}`
+					sst.activeFrame
+						? `frame open: ${sst.activeFrame.label} (from #${sst.activeFrame.startId})`
+						: sst.pendingFrame
+							? `frame pending fold: #${sst.pendingFrame.start}..#${sst.pendingFrame.end}`
 							: "no active frame",
 					);
 				return;
 			}
 			if (/^cancel\b/i.test(trimmed)) {
-				activeFrame = null;
-				pendingFrame = null;
+				sst.activeFrame = null;
+				sst.pendingFrame = null;
 				notify("frame cancelled");
 				return;
 			}
 			if (/^return\b/i.test(trimmed)) {
-				if (!activeFrame) {
+				if (!sst.activeFrame) {
 					notify("no open frame; use /frame <label> first");
 					return;
 				}
 				const finding = trimmed.replace(/^return\s*/i, "").trim();
-				const startId = activeFrame.startId;
+				const startId = sst.activeFrame.startId;
 				const endId = m.meta.nextEntryId - 1;
-				const label = activeFrame.label;
-				activeFrame = null;
+				const label = sst.activeFrame.label;
+				sst.activeFrame = null;
 				if (endId < startId) {
 					notify(`frame "${label}" closed (empty span)`);
 					return;
@@ -3874,30 +3658,30 @@ let lastAutoFrameTurn: number | undefined = undefined;
 				if (decideFrameFold(entries, startId, endId)) {
 					const staged = m.stageCompactionPatches([{ start: startId, end: endId, summary }], ctx.model);
 					const frameEarliestId = staged.edits.length > 0 ? Math.min(...staged.edits.map((e) => e.appliedRange[0]!)) : startId;
-					stagedPreservedPrefixCount = entries.filter((e) => e.id < frameEarliestId).length;
-					stagedThisTurn = true;
+					sst.stagedPreservedPrefixCount = entries.filter((e) => e.id < frameEarliestId).length;
+					sst.stagedThisTurn = true;
 					recordSuccessfulCuration(m.meta.turn);
 					notify(
 						`frame "${label}" folded #${startId}..#${endId} (${staged.entriesBefore}->${staged.entriesAfter} entries); applies next turn`,
 						);
 				} else {
-					pendingFrame = { start: startId, end: endId, summary };
+					sst.pendingFrame = { start: startId, end: endId, summary };
 					m.queueNote(`[m] frame "${label}" queued (#${startId}..#${endId}); folds at next batch boundary`);
 					notify(`frame "${label}" queued; still hot — folds at next batch boundary`);
 				}
 				return;
 			}
-			activeFrame = { startId: m.meta.nextEntryId, label: trimmed.slice(0, 80) };
-			notify(`frame open: ${activeFrame.label} (from #${activeFrame.startId}); /frame return <finding> to close`);
+			sst.activeFrame = { startId: m.meta.nextEntryId, label: trimmed.slice(0, 80) };
+			notify(`frame open: ${sst.activeFrame.label} (from #${sst.activeFrame.startId}); /frame return <finding> to close`);
 		},
 	});
 	pi.registerCommand("footer", {
 		description: "Toggle sawtooth footer (off restores stock pi footer)",
 		handler: async (_args, ctx) => {
-			footerEnabled = !footerEnabled;
-			if (footerEnabled) installSawtoothFooter(ctx);
+			sst.footerEnabled = !sst.footerEnabled;
+			if (sst.footerEnabled) installSawtoothFooter(ctx);
 			else if (ctx.hasUI && typeof ctx.ui.setFooter === "function") ctx.ui.setFooter(undefined);
-			if (ctx.hasUI) ctx.ui.notify(footerEnabled ? "Sawtooth footer enabled" : "Stock footer restored", "info");
+			if (ctx.hasUI) ctx.ui.notify(sst.footerEnabled ? "Sawtooth footer enabled" : "Stock footer restored", "info");
 		},
 	});
 	pi.registerCommand("transcript", {
@@ -3907,7 +3691,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 			switch ((rawSub ?? "").toLowerCase()) {
 				case "":
 				case "status": {
-					const m = manager ?? ensureManager(ctx);
+					const m = sst.manager ?? ensureManager(ctx);
 					const active = m.getActiveEntries(ctx.model);
 					const idSpan: [number, number] | null =
 						active.length > 0 ? [active[0]!.id, active[active.length - 1]!.id] : null;
@@ -3915,9 +3699,9 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					ctx.ui.notify(
 						[
 							`Transcript [${modeTag}]: ${m.transcriptPath}`,
-							`Entries: ${active.length} active (${m.getLogRecordCount()} lines) · edits: ${m.meta.transcriptEdits} · reverts: ${m.meta.transcriptReverts} · turns>=15%: ${turnsOverSoftBudget}/${OVER_BUDGET_GRACE_TURNS}`,
+							`Entries: ${active.length} active (${m.getLogRecordCount()} lines) · edits: ${m.meta.transcriptEdits} · reverts: ${m.meta.transcriptReverts} · turns>=15%: ${sst.turnsOverSoftBudget}/${OVER_BUDGET_GRACE_TURNS}`,
 							`Telemetry: ${formatFullMeterLine(m.meta)}`,
-							`Model meter: ${formatMeterWithFill(m.meta, { idSpan, turnsOverSoftBudget })}`,
+							`Model meter: ${formatMeterWithFill(m.meta, { idSpan, turnsOverSoftBudget: sst.turnsOverSoftBudget })}`,
 						].join("\n"),
 						"info",
 					);
@@ -3928,7 +3712,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 						ctx.ui.notify("/transcript edit requires an interactive UI.", "warning");
 						return;
 					}
-					const m = manager ?? ensureManager(ctx);
+					const m = sst.manager ?? ensureManager(ctx);
 					if (isNativeBridge(m)) {
 						ctx.ui.notify("Native v2 stores context_edit nodes directly in the Pi session tree; use compact_context or /tree.", "info");
 						return;
@@ -3949,7 +3733,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					return;
 				}
 				case "revert": {
-					const m = manager ?? ensureManager(ctx);
+					const m = sst.manager ?? ensureManager(ctx);
 					if (isNativeBridge(m)) {
 						ctx.ui.notify("Native v2 edits are tree nodes in SessionManager; use /tree to branch before an edit.", "info");
 						return;
@@ -3964,7 +3748,7 @@ let lastAutoFrameTurn: number | undefined = undefined;
 					return;
 				}
 				case "reset": {
-					const m = manager ?? ensureManager(ctx);
+					const m = sst.manager ?? ensureManager(ctx);
 					if (isNativeBridge(m)) {
 						m.discardStaged();
 						m.syncFromSession(ctx.sessionManager, ctx.model);
