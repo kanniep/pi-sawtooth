@@ -178,6 +178,26 @@ npm run sim -- --fast             # calibrated prefix-cache simulation
 
 ---
 
+## Quiet TUI (bundled)
+
+Two display-only extensions (merged from [pi-quiet](https://github.com/kanniep/pi-quiet)) live in `extensions/quiet/` and are registered in `pi.extensions`. They never touch tool execution or LLM context — **0 prompt tokens, 0 tool schemas**.
+
+### `compact-codemode.ts`
+Shrinks each `codemode` row from ~25 lines to one:
+- call: `codemode (14 lines) · tools.bash` (size + first nested call identity) + right-aligned start timestamp (`muted`).
+- result: `✓ 12 calls · world (+33 earlier) · 1.4s · $0.02` — outcome is the script's return value (last output line); earlier lines disclosed as `(+N earlier)`; errors always surface, prefixed with the failing call name.
+- running: `… running bash · 3/5 · 1.2s` (active nested call, done/total progress, live elapsed ticked every 250ms).
+- `ctrl+o` expands the full script, every nested call, and full output.
+
+### `round-summary.ts`
+When a round settles, appends a shaded status strip (never sent to the model):
+
+`⟲ 3 turns · 42.3s · in 12.5k · out 1.2k · cache 97% (156k) · $0.42` with the round's completion timestamp right-aligned. Usage sums every assistant message and any tool result reporting usage (nested codemode model calls included).
+
+Timestamps are local (`HH:MM:SS` for today, `YYYY-MM-DD HH:MM:SS` for older entries). Tests: `npm run test:quiet` (22 cases via `jiti` against real `pi-tui` components).
+
+---
+
 ## Further Reading
 
 - **[VERSIONS.md](./VERSIONS.md)** — tagged release history and test status.
