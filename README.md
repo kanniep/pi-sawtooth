@@ -8,60 +8,66 @@
 
 ## Compared to Stock Pi
 
-Live paired benchmark on Gemini 4 Neon (5 blocks × 22-milestone coding sessions, 110 milestones per arm, 100% solved in every arm):
+### 60-Session Real-World Benchmark (17,972 turns)
+Measured with `scripts/measure-vs-stock.ts` using exact per-turn billed pricing and observed cache misses (for Stock Pi, Sawtooth footers & 111 overhead turns are stripped and paged stubs are expanded back to full original size):
 
-| Setup | Avg Cost / Session | Avg Turns | Peak Context | Extra Summarizer Bill |
+| Setup | Total Cost | vs Stock Default | Avg Context | Compactions / Folds | Recall |
+|---|---:|---:|---:|---:|---|
+| Stock Pi — Default (90%) | $1,429.62 | baseline | 344.8k | 26 lossy | Lossy |
+| Stock Pi — Tuned (20%) | $644.57 | −54.9% | 107.4k | 166 lossy | Lossy |
+| Stock Pi — Matched (15%) | $574.25 | −59.8% | 87.0k | 252 lossy | Lossy |
+| Stock Pi — Optimal (10%) | $520.63 | −63.6% | 65.5k | 451 lossy | Lossy |
+| **pi-sawtooth** *(recorded v4–v6)* | **$538.25** | **−62.4%** (`−$891`) | **84.5k** (−75.5%) | 372 lossless | **Lossless** |
+| **pi-sawtooth** *(v6.x EOQ coordinated)* | **$393.71** | **−72.5%** (`−$1,036`) | **44.3k** (−87.1%) | 676 lossless | **Lossless** |
+
+- **Long sessions** (19 folded sessions, 12,838 turns): **−65.8% recorded / −73.9% EOQ** vs Stock Default (`$423.77 / $323.05` vs `$1,238.81`), avg context **433.5k → 95.0k (−78.1%)**.
+- **Beats every Stock Pi threshold with EOQ:** **−38.9%** vs Tuned (20%), **−31.4%** vs Matched (15%), **−24.4%** vs Optimal (10%) — **57W / 0L** across sessions without destructive compaction.
+- **Live paired benchmark (v2 baseline, Gemini 4 Neon, 5×22 milestones, 100% solved):** **−21.8%** vs Stock Default (`$4.32` vs `$5.52`, half peak context `162k` vs `306k`), **−18.3%** vs built-in compaction @ 15% (`$5.28`, `8.2` fewer turns, `$0` external summarizer). Qwen4-Max pilot: **−52.8%** vs Stock Default.
+
+### v6.17 Paging & Runtime Benchmarks
+
+**Sealed Holdout vs v5.0** (`npm run bench:holdout`, 30 unseen sessions, 5 provider regimes):
+
+| Provider Regime | Billed Cost Δ | Context Area Δ | Win / Loss | Recall Faults |
 |---|---:|---:|---:|---:|
-| **pi-sawtooth** *(v2 baseline, 15% budget)* | **$4.32** | **93.8** | **162k** | **$0.00** |
-| Stock Pi — built-in compaction @ 15% | $5.28 | 102.0 | 167k | $0.46 |
-| Stock Pi — default no compaction (1M) | $5.52 | 88.8 | 306k | $0.00 |
+| **OpenAI** (LCP 0.10/1.00, 200k) | **−22.72%** | −28.87% | **23W / 7L** (`p=0.0052`) | 154 → 7 (**−95.5%**) |
+| **DeepSeek** (LCP 0.02/1.00, 128k) | **−22.48%** | −22.34% | **16W / 7L** | 20 → 3 (**−85.0%**) |
+| **Claude** (LCP 0.10/1.25, 200k) | **−22.33%** | −29.16% | **22W / 7L** (`p=0.0081`) | 96 → 7 (**−92.7%**) |
+| **Qwen** (LCP 0.10/1.00, 1M) | **−20.89%** | −29.90% | **23W / 7L** (`p=0.0052`) | 154 → 7 (**−95.5%**) |
+| **Gemini** (HeadSnap 0.05/1.00, 1M) | **−12.23%** | −29.08% | **17W / 8L** | 61 → 6 (**−90.2%**) |
 
-- **vs stock default (no compaction):** **−21.8% cost** (`−$1.20/session`, 95% CI `[−$1.71, −$0.85]`, `p = 0.0313`, 5/5 blocks), **half the peak context** (`162k` vs `306k`), and `−44%` cache-read volume.
-- **vs built-in compaction @ 15%:** **−18.3% cost** (`−$0.97/session`, `p = 0.0313`, 5/5 blocks), **8.2 fewer turns**, **37.5% fewer file re-reads**, and no external summarizer call.
-- **LCP provider pilot (Qwen4-Max):** **−52.8% cost** vs stock default (`$2.70` vs `$5.71`); stock built-in compaction dropped a standing-rule charter (2/3 rules kept) while pi-sawtooth kept 3/3.
-- **Tool-heavy workloads:** programmatic paging alone cuts offline 120-step coding cost by **−28% to −56%** depending on provider.
+*Plus **Idle-TTL Bayesian Free Sweep** (empirical across 60 sessions): 76 triggers, **86.8% precision**, **+$9.26** net saved (+1.76M input + 44.4M cacheRead tokens).*
 
-*Live multi-block table is the v2 baseline; v4.3 adds a further **−3.0% to −5.2%** savings vs v4.2 across 47 held-out real sessions on 5 provider cache regimes. v5.0 keeps token cost flat (`+0.0%` offline delta) while cutting per-turn CPU overhead by **17.9x–25.4x** and checkpoint writes by **−99.2%** vs `v4.4`+hygiene (`f251641`). v5.1 cuts false page faults by **−86.6% to −93.5%** and permanent pins by **−91.2% to −97.6%** across 100 held-out real sessions (`−0.92% to −1.03%` billed eq on Claude/OpenAI/Qwen, `p <= 2.1e-3`; `−4.69% to −5.05%` on the 27-session dev split) with **0 extra hotpath latency** (`0.328 ms/turn` at 200 turns). v5.3 adds headless auto-frame + auto-handoff automation with the paging governor unchanged (holdout flat vs v5.2, `0.259 ms/turn` at 200 turns, `167/167` tests).*
+**Speed, I/O & Quality** (`bench:hotpath`, `bench:lifecycle`, `bench:memory`):
+
+| Metric | Result |
+|---|---|
+| Hot-path projection (200t / 300t warm) | **1.34 ms** (`8.32x`) / **1.49 ms** (`8.26x`), **−95.8%** checkpoint bytes |
+| Extension hook latency (250t stress) | `tool_result` **0.30 ms** p50, `turn_end` **1.20 ms** p50, **0** mid-turn disk writes |
+| Native memory store | **100%** morphological & identifier recall, **5.29 ms** load+verify, **0** external binaries |
+| Test suite & typecheck | **242 / 242** passing, **0** TypeScript errors |
 
 ---
 
 ## Why Use It
 
-Standard compaction on long sessions usually falls into one of three traps:
-
-1. **No compaction** — context grows until the window fills; you keep paying cache rent on stale history and the model loses focus (*context rot*).
-2. **External auto-compaction** — a separate summarizer call costs extra money and often loses details, forcing the agent to re-read files over extra turns.
-3. **Per-turn masking** — editing old messages every turn breaks the cached prefix and can make costs *worse*.
+Standard compaction on long sessions falls into one of three traps: **no compaction** (paying rent on stale history until context rot), **external auto-compaction** (extra summarizer bill + lost details causing file re-reads), or **per-turn masking** (breaking the prompt cache every turn).
 
 `pi-sawtooth` fixes all three:
-
-- **No extra summarizer bill.** The agent folds its own finished work inline during its normal turn.
-- **Cache-safe by design.** Edits are batched into one clean sweep (the "sawtooth" grow-then-fold shape), keeping prompt-cache hit rates high.
-- **Provider-aware.** Automatically handles both full-prefix caches (Gemini) and longest-prefix caches (Claude, Qwen, OpenAI).
-- **Lossless.** Raw history stays on disk and can be recalled on demand.
+- **Zero extra summarizer bill** — the agent folds finished spans inline during its normal turn.
+- **100% prefix-cache monotonic** — sweeps are batched so cached prefixes stay hot on both LCP (Claude, OpenAI, Qwen, DeepSeek) and head-snapshot (Gemini) caches.
+- **Lossless** — every paged tool result, call argument, image, and folded turn remains on disk for exact on-demand recall.
 
 ---
 
 ## How It Works
 
-- **LazySweep scheduling (`v4.3`)** — parameter-free rent-or-buy scheduler. It waits until keeping old tool output costs more than rewriting the cache, then folds the oldest profitable suffix in one sweep.
-- **Inline self-compaction** — when context hits the active budget (15% floor, EOQ-adjusted), the agent calls `compact_context(...)` itself. No separate model call, no extra turn.
-- **Protected hot tail** — recent turns and active tool calls are never compacted.
-- **4-anchor handoff summaries** — folds preserve file paths/symbols, decisions + rationale, verified vs open status, and the next step + standing rules.
-- **Programmatic tool paging** — bulky non-error tool outputs move to `refs/` and can be fetched back with `read_ref`; errors and hot outputs are exempt.
-- **Lossless recall** — folded messages remain on disk and are retrievable by span or grep.
-- **Local image snapshots** — `{"type":"image","path":"..."}` inputs are pinned to session-local snapshots across rewrites, resumes, and reverts; raw JSONL stays free of base64 payloads.
-- **Per-turn fast path (`v5.0`)** — content-verified `WeakMap` message token/fingerprint cache, 3-tier `O(1) / O(Δ) / O(N)` `syncFromSession`, turn-deduped/dirty-gated rent checkpoints, and a `>=92%` overflow emergency sweep.
-- **Two-tier cross-session continuity (`v5.0`, native store since `v6.0`)** — zero dynamic startup prompt tokens. Local BM25 session shards (`ProjectRecordStore`) and repo-verified durable facts (`MUST` verbatim check + live SHA-256/`#symbol` staleness verification) live in `~/.pi/agent/memory` (optional read-only team `.pi/LEDGER.md` still merged) and are pulled on demand via `read_ref` (`query`, `id:"ledger"`, `id:"handoff"`, `sessionId`) and updated via `compact_context({ledger:[...]})`.
-- **Edit-aware provenance & supersession (`v5.1`)** — canonical repo-relative path keys, separated read/write namespaces, full `cmd:`/`search:` SHA-256 keying, workspace-epoch fault isolation, and nested `codemode` child-call provenance eliminate 90%+ false page faults and let superseded snapshots exit the hot window after 2 turns without ever breaking prefix-cache monotonicity.
-- **Compaction livelock governor (`v5.1`)** — tracks unseen tool-output hashes and mutating writes across fold epochs (`arXiv:2612.29384`); applies Stage-1 temporary working-set relief on epoch 2 and a Stage-2 loop-breaker warning (`LL!`) on epoch `>= 3`, plus live `usage.cacheWrite > 0` surcharge detection and deterministic unverified-path fold warnings.
-- **U-curve reset advisor (`v5.0`)** — emits a cooldown-gated `[m]` tip when multi-fold depth, repeated failed commands, or topic shifts indicate a fresh session is cleaner (and clears automatically after a clean fold below budget).
-- **Hardened paging & shell-mutation coherence (`v5.2`)** — exact head-snapshot suffix pricing, a solo-flush floor for superseded early-band refs, and narrow shell-mutation supersession (`git checkout/reset/pull/...`, `sed -i`/`rm`/`mv`/redirects, install-class commands) that preserves legitimate build-log fault pinning. EPR receipts prioritize error/failure signals and archive losslessly for `read_ref({id:"epr_<sha8>"})` recall.
-- **Image paging & scoped exploration (`v5.2`)** — large image tool results are archived and folded with a recall handle; `read_ref` returns the image block on demand. `/frame open|return|status|cancel` scopes an exploration span and folds it on return with **zero** tool-schema bloat. F2 plan-anchor extraction and unverified-symbol fold warnings guard summary fidelity.
-- **Modular economics & planner (`v5.2`)** — cache pricing/budget policy (`extensions/economics.ts`) and the two-regime curation planner (`extensions/planner.ts`) are extracted from `index.ts` as pure, independently testable modules.
-- **Headless automation (`v5.3`)** — on a detected topic shift the governor auto-folds the cold exploration span behind the last condensed summary (`planAutoFrameFold`, cutoff-guarded, 8-turn cooldown, `2×` min-batch floor) at `agent_end`, and `session_shutdown` compiles a lossless `/handoff` baton for the next session. Both reuse `compact_context`/`read_ref` with **zero** new tool schemas and **zero** startup prompt bloat; the deterministic paging gate is unchanged.
-- **Native zero-dependency memory engine (`v6.0`–`v6.3`)** — self-contained markdown+YAML memory store (`~/.pi/agent/memory`, `extensions/memory-store.ts` + `extensions/memory-sync.ts`, plus standalone `sawtooth-memory` CLI for Claude Code / Codex hooks) with **0** external binaries. Separates 4 non-derivable durable categories (`user`, `feedback`, `project`, `reference`) so standing rules never decay on code refactors, combines a 12-rule fail-closed secret scanner + `<private>...</private>` firewall, bi-temporal `supersedes:` lineage, deterministic `slot` + conditional `scope` isolation, `[conflict-check]` cues, MemHouse stale-on-touch + `git mv` rename detection, GovMem `needs-review` fold candidate staging (`state/candidates.json`, zero blind auto-promotion), REM bounded milestone records + in-loop struggle-gate recall, reversible `archive/` + `restore`, L2 drill-down (`read_ref({id:"mem:<id>"})`), zero-LLM `/memory prune`, BM25F + stemming + `WeakMap` scale caches (**2.65 ms** fault-in / **50.1 ms** search at 5,000 memories), Token-Jaccard MMR & AMIE anti-crowding utility, 3-tier SHA-256/`#symbol` verification (**100%** stale suppression), and `v6.3` lifecycle closure: `/memory verify` re-hashes drifted `~sym` anchors in place and follows `git mv` renames (refusing genuinely broken anchors without `--file`/`--force`), `/memory doctor` runs real diagnostics (unreadable files, drifted/stale anchors, staged candidates, legacy store, sync health), and `sawtooth-memory hook user-prompt` emits relevance-gated verified recall for Claude Code / Codex prompt hooks (silent on noise). Benchmarks (`$0` API spend): **−24 chars (−6 tok)** startup prompt vs `v5.3`, **99.55%–99.96%** token-rent reduction, **100%** morphological/identifier recall, **0** prefix-cache breaks, **0** external binaries.
-- **`[m]` budget meter** — shows context fill and suggests when to curate; includes a 3-turn grace window and a hard ceiling guard.
+- **EOQ sawtooth folding & `[m]` meter** — enforces a 15% working-memory floor (EOQ-raised when cheaper on 200k–1M windows), folds inline via `compact_context` with 4-anchor summaries, guards a protected hot tail, and prevents compaction livelocks (`LL!`) and `>=92%` overflow emergencies.
+- **Cache-aware LazySweep + free sweeps** — rent-or-buy scheduler batches cold paging only when break-even is reached, plus **Idle-TTL Bayesian free sweeps** when provider cache TTLs expire (DeepSeek exempt) and **post-compact piggyback sweeps** right after a fold.
+- **Full-spectrum lossless paging** — pages bulky non-error `toolResult`s (`#obs_NNN`), cold `toolCall` arguments (`#call_NNN` for `codemode`/`write`/`edit`), cold images, and prunes cold `thinking` blocks. Edit-aware supersession (including single-file `codemode` reads/writes and shell mutations) evicts stale snapshots early while pinning faulted refs; `read_ref` recalls anything verbatim.
+- **Zero-bloat runtime fast path** — content-verified `WeakMap` caches, deferred disk writes (**0** mid-turn I/O), and `O(1)/O(Δ)` session sync keep per-turn overhead near ~1 ms.
+- **Scoped exploration & handoffs** — `/frame open|return` and automatic topic-shift consolidation fold finished exploration spans cleanly; `/handoff` compiles a repo-verified baton for the next session with zero new tool schemas.
+- **Native cross-session memory (`~/.pi/agent/memory`)** — zero-dependency markdown+YAML store with **0** startup prompt bloat and **0** external binaries: 4 durable categories (`user`, `feedback`, `project`, `reference`), 12-rule secret scanner, SHA-256/`#symbol` staleness verification & `git mv` tracking, BM25F + MMR/AMIE retrieval, struggle-gate recall, GovMem candidate review, and background multi-machine git sync.
 
 ---
 
