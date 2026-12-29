@@ -35,39 +35,6 @@ import {
 	STRUCTURAL_STUB_MIN_CHARS,
 } from "./structural-stub.ts";
 
-export const IMAGE_TOKENS_EST = 1_500;
-const IMAGE_MAX_BYTES = 4_000_000;
-
-interface StoredSidecar {
-	role: AgentMessage["role"];
-	meta: Record<string, unknown>;
-	signatures?: Record<number, Record<string, unknown>>;
-}
-
-interface MessageFields {
-	role?: string;
-	content: unknown;
-	toolCallId?: string;
-	toolName?: string;
-	isError?: boolean;
-}
-
-export interface TranscriptMessageRecord extends MessageFields {
-	kind: "message";
-	id: number;
-	role: string;
-}
-
-export interface TranscriptPatchRecord {
-	kind: "patch";
-	id: number;
-	start: number;
-	end: number;
-	replacements: MessageFields[];
-}
-
-export type TranscriptLogRecord = TranscriptMessageRecord | TranscriptPatchRecord;
-
 interface ResolvedEntry {
 	record: TranscriptMessageRecord;
 	sidecar?: StoredSidecar;
@@ -136,14 +103,6 @@ export interface RecallEntriesResult {
 
 // Store the binding on the attachment itself. A rewrite can reuse both a record id
 // and a filename for a new attachment. A null digest never follows a reused path.
-interface ImageSnapshot {
-	path: string;
-	digest: string | null;
-	retry?: boolean;
-}
-
-type LoadImage = (path: string, snapshot?: ImageSnapshot) => ImageContent | TextContent;
-
 interface PersistedState {
 	meta: SawtoothMeta;
 	sidecars: Record<number, StoredSidecar>;
@@ -156,15 +115,6 @@ interface LastGoodSnapshot {
 	sidecars: Record<number, StoredSidecar>;
 	nextEntryId: number;
 }
-
-const EMPTY_USAGE: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
 
 export function sha256(data: Buffer | string): string {
 	return createHash("sha256").update(data).digest("hex");
@@ -179,10 +129,6 @@ function atomicWrite(filePath: string, content: string | Buffer): void {
 		if ((err as NodeJS.ErrnoException).code !== "EEXIST") rmSync(tmp, { force: true });
 		throw err;
 	}
-}
-
-function isObj(v: unknown): v is Record<string, unknown> {
-	return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
 function isExcludedBash(msg: AgentMessage): boolean {
@@ -204,138 +150,6 @@ export function getMessageIdentityKey(message: AgentMessage): string {
 				? String(m.command ?? "")
 				: JSON.stringify(m.content ?? "");
 	return `${message.role}:${ts}:${sha256(extra).slice(0, 12)}`;
-}
-
-export function detectImageMime(buf: Buffer): string | null {
-	if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
-	if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
-	if (buf.length >= 6 && /^GIF8[79]a/.test(buf.subarray(0, 6).toString("ascii"))) return "image/gif";
-	if (buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") {
-		return "image/webp";
-	}
-	return null;
-}
-
-interface ImageFile {
-	bytes: Buffer;
-	mimeType: string;
-}
-
-function readImageFile(file: string, maxBytes: number): ImageFile {
-	const stat = statSync(file, { throwIfNoEntry: false });
-	if (!stat) throw new Error(`image not found: ${file}`);
-	if (!stat.isFile()) throw new Error(`not an image file: ${file}`);
-	if (stat.size > maxBytes) throw new Error(`image exceeds ${maxBytes} bytes: ${file}`);
-	const bytes = readFileSync(file);
-	if (bytes.length > maxBytes) throw new Error(`image exceeds ${maxBytes} bytes: ${file}`);
-	const mimeType = detectImageMime(bytes);
-	if (!mimeType) throw new Error(`unsupported image format: ${file}`);
-	return { bytes, mimeType };
-}
-
-function parseDataUrl(url: string): { mimeType: string; data: string } | null {
-	const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(url.trim());
-	return match ? { mimeType: match[1]!, data: match[2]!.replace(/\s+/g, "") } : null;
-}
-
-function isImageBlock(item: unknown): item is Record<string, unknown> & { type: "image" | "input_image" | "image_url" } {
-	return isObj(item) && (item.type === "image" || item.type === "input_image" || item.type === "image_url");
-}
-
-function imagePath(part: Record<string, unknown>): string | undefined {
-	return typeof part.path === "string" && part.path.trim() ? part.path.trim().replace(/^@/, "") : undefined;
-}
-
-function snapshotFor(part: Record<string, unknown>, path: string): ImageSnapshot | undefined {
-	const snapshot = part.snapshot;
-	if (!isObj(snapshot) || snapshot.path !== path) return undefined;
-	const { digest } = snapshot;
-	if (digest !== null && (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) return undefined;
-	return { path, digest, retry: snapshot.retry === true };
-}
-
-function normalizeImageBlock(part: Record<string, unknown>, loadImage: LoadImage): ImageContent | TextContent {
-	const path = imagePath(part);
-	if (path !== undefined) return loadImage(path, snapshotFor(part, path));
-
-	const src = isObj(part.source) ? part.source : part;
-	if (typeof src.data === "string" && src.data.length > 0) {
-		const raw = src.data.trim();
-		const fromUrl = raw.startsWith("data:") ? parseDataUrl(raw) : null;
-		const data = fromUrl ? fromUrl.data : raw.replace(/\s+/g, "");
-		const mimeType =
-			(typeof src.mimeType === "string" && src.mimeType) ||
-			(typeof src.mime_type === "string" && src.mime_type) ||
-			(typeof src.media_type === "string" && src.media_type) ||
-			fromUrl?.mimeType ||
-			detectImageMime(Buffer.from(data.slice(0, 64), "base64")) ||
-			"image/png";
-		return { type: "image", mimeType, data };
-	}
-
-	const urlField = part.image_url;
-	const urlStr = typeof urlField === "string" ? urlField : isObj(urlField) && typeof urlField.url === "string" ? urlField.url : null;
-	const parsed = urlStr ? parseDataUrl(urlStr) : null;
-	if (parsed) return { type: "image", ...parsed };
-
-	throw new Error("invalid image block: provide path or base64 data");
-}
-
-function normalizeTextOrImage(raw: unknown, requireArray: boolean, loadImage: LoadImage): string | Array<TextContent | ImageContent> {
-	if (!Array.isArray(raw)) {
-		const text = typeof raw === "string" ? raw : raw == null ? "" : String(raw);
-		return requireArray ? [{ type: "text", text }] : text;
-	}
-	const blocks: Array<TextContent | ImageContent> = [];
-	for (const item of raw) {
-		if (typeof item === "string") {
-			blocks.push({ type: "text", text: item });
-		} else if (isObj(item)) {
-			if (isImageBlock(item)) {
-				blocks.push(normalizeImageBlock(item, loadImage));
-			} else if (typeof item.text === "string" && (!item.type || item.type === "text" || item.type === "input_text" || item.type === "output_text")) {
-				blocks.push({ type: "text", text: item.text, ...(typeof item.textSignature === "string" ? { textSignature: item.textSignature } : {}) });
-			}
-		}
-	}
-	return !requireArray && blocks.length === 1 && blocks[0]?.type === "text" && !blocks[0].textSignature ? blocks[0].text : blocks;
-}
-
-function normalizeAssistantContent(raw: unknown): Array<TextContent | ThinkingContent | ToolCall> {
-	if (!Array.isArray(raw)) return [{ type: "text", text: typeof raw === "string" ? raw : raw == null ? "" : String(raw) }];
-	const blocks: Array<TextContent | ThinkingContent | ToolCall> = [];
-	for (const item of raw) {
-		if (typeof item === "string") {
-			blocks.push({ type: "text", text: item });
-		} else if (isObj(item)) {
-			if (item.type === "toolCall" && typeof item.id === "string" && typeof item.name === "string") {
-				blocks.push({
-					type: "toolCall",
-					id: item.id,
-					name: item.name,
-					arguments: isObj(item.arguments) ? (item.arguments as ToolCall["arguments"]) : {},
-					...(typeof item.thoughtSignature === "string" ? { thoughtSignature: item.thoughtSignature } : {}),
-					...(typeof item.namespace === "string" ? { namespace: item.namespace } : {}),
-				});
-			} else if (item.type === "thinking" && typeof item.thinking === "string") {
-				blocks.push({
-					type: "thinking",
-					thinking: item.thinking,
-					...(typeof item.thinkingSignature === "string" ? { thinkingSignature: item.thinkingSignature } : {}),
-					...(typeof item.redacted === "boolean" ? { redacted: item.redacted } : {}),
-				});
-			} else if (typeof item.text === "string" && (!item.type || item.type === "text" || item.type === "output_text")) {
-				blocks.push({ type: "text", text: item.text, ...(typeof item.textSignature === "string" ? { textSignature: item.textSignature } : {}) });
-			}
-		}
-	}
-	return blocks;
-}
-
-function unwrapSingleText(content: unknown): unknown {
-	return Array.isArray(content) && content.length === 1 && isObj(content[0]) && content[0].type === "text" && typeof content[0].text === "string" && !content[0].textSignature
-		? content[0].text
-		: content;
 }
 
 export function measureTextAndImages(messages: AgentMessage[]): { chars: number; images: number } {
@@ -509,190 +323,6 @@ export function validateToolPairing(entries: ActiveEntry[]): string | null {
 	return null;
 }
 
-function serializeRecord(rec: TranscriptLogRecord): string {
-	const pickFields = (f: MessageFields) => ({
-		...(f.role !== undefined ? { role: f.role } : {}),
-		...(f.toolCallId !== undefined ? { toolCallId: f.toolCallId } : {}),
-		...(f.toolName !== undefined ? { toolName: f.toolName } : {}),
-		content: f.content,
-		...(f.isError ? { isError: true } : {}),
-	});
-	if (rec.kind === "message") return JSON.stringify({ id: rec.id, ...pickFields(rec) });
-	const obj: Record<string, unknown> = { id: rec.id, replaces: [rec.start, rec.end] };
-	if (rec.replacements.length === 1) Object.assign(obj, pickFields(rec.replacements[0]!));
-	else if (rec.replacements.length > 1) obj.items = rec.replacements;
-	return JSON.stringify(obj);
-}
-
-export function decomposeMessage(id: number, message: AgentMessage): { record: TranscriptMessageRecord; sidecar: StoredSidecar } {
-	const raw = message as unknown as Record<string, unknown>;
-	const ts = typeof raw.timestamp === "number" ? raw.timestamp : Date.now();
-
-	if (message.role === "assistant") {
-		const signatures: Record<number, Record<string, unknown>> = {};
-		const compactContent = (message as AssistantMessage).content.map((block, i) => {
-			if (block.type === "thinking") {
-				if (block.thinkingSignature || block.redacted !== undefined) {
-					signatures[i] = {
-						...(block.thinkingSignature ? { thinkingSignature: block.thinkingSignature } : {}),
-						...(block.redacted !== undefined ? { redacted: block.redacted } : {}),
-					};
-				}
-				return { type: "thinking", thinking: block.thinking };
-			}
-			if (block.type === "toolCall") {
-				if (block.thoughtSignature) signatures[i] = { thoughtSignature: block.thoughtSignature };
-				return { type: "toolCall", id: block.id, name: block.name, arguments: block.arguments, ...(block.namespace ? { namespace: block.namespace } : {}) };
-			}
-			if (block.textSignature) signatures[i] = { textSignature: block.textSignature };
-			return { type: "text", text: block.text };
-		});
-		const { role: _r, content: _c, ...meta } = raw;
-		return {
-			record: { kind: "message", id, role: "assistant", content: compactContent },
-			sidecar: { role: "assistant", meta: { ...meta, timestamp: ts }, ...(Object.keys(signatures).length ? { signatures } : {}) },
-		};
-	}
-
-	if (message.role === "toolResult") {
-		const tr = message as ToolResultMessage;
-		return {
-			record: {
-				kind: "message",
-				id,
-				role: "toolResult",
-				toolCallId: tr.toolCallId,
-				toolName: tr.toolName,
-				content: unwrapSingleText(tr.content),
-				...(tr.isError ? { isError: true } : {}),
-			},
-			sidecar: { role: "toolResult", meta: { timestamp: ts } },
-		};
-	}
-
-	if (message.role === "bashExecution") {
-		const bm = raw as { command?: string; output?: string; exitCode?: number };
-		const text = `Ran \`${bm.command ?? ""}\`\n${bm.output ?? ""}${bm.exitCode !== undefined ? `\n[exit ${bm.exitCode}]` : ""}`;
-		return { record: { kind: "message", id, role: "user", content: text }, sidecar: { role: "user", meta: { timestamp: ts } } };
-	}
-
-	if (message.role === "compactionSummary" || message.role === "branchSummary") {
-		const { role: _r, summary, ...meta } = raw;
-		return {
-			record: { kind: "message", id, role: "user", content: typeof summary === "string" ? summary : "" },
-			sidecar: { role: message.role, meta: { ...meta, timestamp: ts } },
-		};
-	}
-
-	if (message.role === "custom") {
-		const { role: _r, content, ...meta } = raw;
-		return {
-			record: { kind: "message", id, role: "user", content: unwrapSingleText(content) },
-			sidecar: { role: "custom", meta: { ...meta, timestamp: ts } },
-		};
-	}
-
-	return {
-		record: { kind: "message", id, role: "user", content: "content" in raw ? unwrapSingleText(raw.content) : JSON.stringify(message) },
-		sidecar: { role: "user", meta: { timestamp: ts } },
-	};
-}
-
-function rehydrateMessage(
-	record: TranscriptMessageRecord,
-	sidecar: StoredSidecar | undefined,
-	activeModel: Model<any> | undefined,
-	loadImage: LoadImage,
-): AgentMessage {
-	const ts = typeof sidecar?.meta.timestamp === "number" ? sidecar.meta.timestamp : Date.now();
-
-	if (record.role === "user" && sidecar) {
-		if (sidecar.role === "custom") {
-			return { customType: "sawtooth-note", display: false, ...sidecar.meta, role: "custom", content: normalizeTextOrImage(record.content, false, loadImage), timestamp: ts } as AgentMessage;
-		}
-		if ((sidecar.role === "compactionSummary" || sidecar.role === "branchSummary") && typeof record.content === "string") {
-			return { ...sidecar.meta, role: sidecar.role, summary: record.content, timestamp: ts } as AgentMessage;
-		}
-	}
-
-	if (record.role === "assistant") {
-		const content = normalizeAssistantContent(record.content);
-		for (const [idx, props] of Object.entries(sidecar?.signatures ?? {})) {
-			const target = content[Number(idx)] as unknown as Record<string, unknown> | undefined;
-			if (!target) continue;
-			for (const [k, v] of Object.entries(props)) if (target[k] === undefined) target[k] = v;
-		}
-		return {
-			api: activeModel?.api ?? "openai-responses",
-			provider: activeModel?.provider ?? "openai",
-			model: activeModel?.id ?? "unknown",
-			usage: EMPTY_USAGE,
-			stopReason: content.some((b) => b.type === "toolCall") ? "toolUse" : "stop",
-			...sidecar?.meta,
-			role: "assistant",
-			content,
-			timestamp: ts,
-		} as AssistantMessage;
-	}
-
-	if (record.role === "toolResult" || record.role === "tool") {
-		return {
-			role: "toolResult",
-			toolCallId: record.toolCallId ?? "",
-			toolName: record.toolName ?? "bash",
-			content: normalizeTextOrImage(record.content, true, loadImage) as Array<TextContent | ImageContent>,
-			isError: Boolean(record.isError),
-			timestamp: ts,
-		} as ToolResultMessage;
-	}
-
-	return { role: "user", content: normalizeTextOrImage(record.content, false, loadImage), timestamp: ts } as UserMessage;
-}
-
-function extractMessageFields(obj: Record<string, unknown>, defaultRole?: string): MessageFields {
-	return {
-		...(typeof obj.role === "string" ? { role: obj.role } : defaultRole ? { role: defaultRole } : {}),
-		content: obj.content ?? "",
-		...(typeof obj.toolCallId === "string" ? { toolCallId: obj.toolCallId } : {}),
-		...(typeof obj.toolName === "string" ? { toolName: obj.toolName } : {}),
-		...(obj.isError === true ? { isError: true } : {}),
-	};
-}
-
-function parseRawObject(raw: unknown, fallbackId: number): TranscriptLogRecord {
-	if (!isObj(raw)) throw new Error("each entry must be a JSON object");
-	const id = typeof raw.id === "number" && Number.isInteger(raw.id) && raw.id >= 0 ? raw.id : fallbackId;
-
-	if (raw.replaces !== undefined) {
-		const rep = raw.replaces;
-		const validNum = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0;
-		let start: number;
-		let end: number;
-		if (validNum(rep)) {
-			start = end = rep;
-		} else if (Array.isArray(rep) && rep.length === 2 && validNum(rep[0]) && validNum(rep[1])) {
-			[start, end] = rep;
-		} else {
-			throw new Error("replaces must be [start, end] of non-negative integer entry IDs");
-		}
-
-		const replacements: MessageFields[] = [];
-		const list = Array.isArray(raw.items) ? raw.items : Array.isArray(raw.messages) ? raw.messages : null;
-		if (list) {
-			for (const item of list) {
-				if (!isObj(item)) throw new Error("each replacement in items must be a JSON object");
-				replacements.push(extractMessageFields(item, "user"));
-			}
-		} else if (raw.drop !== true && raw.content !== undefined && raw.content !== null && raw.content !== "") {
-			replacements.push(extractMessageFields(raw));
-		}
-		return { kind: "patch", id, start, end, replacements };
-	}
-
-	return { kind: "message", id, ...extractMessageFields(raw, "user"), role: typeof raw.role === "string" ? raw.role : "user" };
-}
-
-/** True when a legacy v1 session directory already has persisted shadow edits in .state/state.json. */
 export function hasLegacyShadowEdits(sessionDir: string): boolean {
 	const statePath = join(sessionDir, ".state", "state.json");
 	if (!existsSync(statePath)) return false;
@@ -1535,3 +1165,10 @@ export class TranscriptManager {
 		this.savedPrefixSha = sha256(buf);
 	}
 }
+
+import { IMAGE_TOKENS_EST, IMAGE_MAX_BYTES, isObj, readImageFile, isImageBlock, imagePath, snapshotFor } from "./transcript-images.ts";
+import type { ImageSnapshot, LoadImage, ImageFile } from "./transcript-images.ts";
+import { serializeRecord, decomposeMessage, rehydrateMessage, parseRawObject } from "./transcript-records.ts";
+import type { StoredSidecar, TranscriptMessageRecord, TranscriptPatchRecord, TranscriptLogRecord } from "./transcript-records.ts";
+export * from "./transcript-images.ts";
+export * from "./transcript-records.ts";
