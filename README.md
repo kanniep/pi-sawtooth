@@ -42,10 +42,10 @@ Measured with `scripts/measure-vs-stock.ts` using exact per-turn billed pricing 
 
 | Metric | Result |
 |---|---|
-| Hot-path projection (200t / 300t warm) | **1.34 ms** (`8.32x`) / **1.49 ms** (`8.26x`), **−95.8%** checkpoint bytes |
-| Extension hook latency (250t stress) | `tool_result` **0.30 ms** p50, `turn_end` **1.20 ms** p50, **0** mid-turn disk writes |
+| Hot-path projection (200t / 300t warm) | **0.89 ms** (`5.10x`) / **1.41 ms** (`4.69x`), **−95.8%** checkpoint bytes |
+| Extension hook latency (200t stress) | `tool_result` **0.23 ms** p50, `turn_end` **0.65 ms** p50, **0** mid-turn disk writes |
 | Native memory store | **100%** morphological & identifier recall, **5.29 ms** load+verify, **0** external binaries |
-| Test suite & typecheck | **264 / 264** passing (242 sawtooth + 22 quiet), **0** TypeScript errors |
+| Test suite & typecheck | **284 / 284** passing (262 sawtooth + 22 quiet), **0** TypeScript errors |
 
 ### v6.18–v6.20 — Deeper Fault-Free Savings + Quiet TUI
 
@@ -58,9 +58,21 @@ Measured with `scripts/measure-vs-stock.ts` using exact per-turn billed pricing 
 | Dev (30 sessions) | **-1.60%** | 43 → 43 | 0 |
 | Holdout (30 sessions) | **-1.12%** | 30 → 30 | 0 |
 
-All 5 regimes improve; 100% prefix-monotonic, 0 new tool schemas, 0 startup bloat. The fault-free optimization space is now exhausted (remaining cost is rent-before-break-even + hot working set + necessary cache busts).
-
 **v6.20** bundles the display-only [Quiet TUI](#quiet-tui-bundled) (`extensions/quiet/`) via a history-preserving merge of [pi-quiet](https://github.com/kanniep/pi-quiet) and rolls up the v6.18/v6.19 savings into the first GitHub release since v6.17 — **264/264** tests, **0** new tool schemas, **0** prompt tokens, no engine change.
+
+### SafeSunk Paging, HeadSnap Inline EPR & TUI Hardening (Post-v6.20)
+
+Modularizes `v4-paging.ts` into `extensions/{paging-gate,paging-provenance,tui-safe}.ts` (crash-proof `safeRenderLines`/`safeTuiComponent` wrappers + `sanitizeTerminalInlineText` across footer & Quiet TUI + `npm run check:pin`), lowers pre-cache EPR thresholds (`bash >= 2 KiB`, `codemode >= 6 KiB` with `1,600 B` inline budget & 30% reduction guard), adds canonical recursive `stableStringify` + `ask_user_question` fold exemption + `cmd:<650B` zero-fault guard, and introduces **HeadSnap-aware SafeSunk paging** (sunk `thinking` at age>=1, `callArg` piggyback at age>=4, full-prefix HeadSnap piggyback on flushes, and zero-bust HeadSnap inline EPR projection for `>=3 KiB` tool results).
+
+**Single-shot Sealed Holdout-30 & Dev-30** (`node scripts/replay-v51-holdout.ts --mode prod`, `$0` API spend):
+
+| Regime | Holdout Δ vs `v6.20` | Holdout Δ vs `v5.0` | Holdout W/L (`p` vs `v6.20`) | Holdout Faults (`v5.0 → v6.20 → now`) | Dev-30 Δ vs `v6.20` (Faults) |
+|---|---:|---:|---:|---:|---:|
+| **Gemini** (HeadSnap 0.05/1.00, 1M) | **−18.94%** (**−21.07%** ProdEq) | **−40.29%** (**−39.72%** ProdEq) | **27W / 3L** (`8.43e-6`) | `53 → 5 → 2` (**−60%** vs `v6.20`) | **−12.31%** / **−15.44%** ProdEq (`6 → 0`) |
+| **OpenAI** (LCP 0.10/1.00, 200k) | **−3.26%** | **−39.85%** | **26W / 4L** (`5.95e-5`) | `147 → 6 → 5` (**−16.7%**) | **−3.54%** (`8 → 0`) |
+| **Qwen** (LCP 0.10/1.00, 1M) | **−3.26%** | **−38.50%** | **26W / 4L** (`5.95e-5`) | `147 → 6 → 5` (**−16.7%**) | **−3.40%** (`8 → 0`) |
+| **Claude** (LCP 0.10/1.25, 200k) | **−2.05%** | **−37.72%** | **23W / 3L** (`8.80e-5`) | `89 → 7 → 5` (**−28.6%**) | **−3.03%** (`7 → 0`) |
+| **DeepSeek** (LCP 0.02/1.00, 128k) | **−0.90%** | **−30.55%** | **17W / 7L** (`0.0639`) | `19 → 3 → 3` (**0%**) | **−2.36%** (`6 → 0`) |
 
 ---
 
