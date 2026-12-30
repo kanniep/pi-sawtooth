@@ -17,6 +17,8 @@ Status: **REACHED** (2026-12-29; verified on sealed holdout vs v5.0 `c9990bf` �
 > **Follow-on v6.26 (`88496e1`, 2026-12-30):** Wire-contract regression for the v6.25 thoughtSignature fix — folded blocks replayed through pi-ai's real `convertMessages` ($0 offline) with a negative control reproducing the rejected wire shape, plus a fold-mutates-only-arguments invariant. **293/293** tests. See VERSIONS.md.
 >
 > **Follow-on v6.27 (`4306398`, 2026-12-30):** Codemode wire-hygiene fixes from the t3b image-loss triage — `compact_context` codemode signature now declares `memoryAction` (drift-guard test), and the recall truncation marker hints `read_ref({id})` for large single-line blobs (no char cap). **295/295** tests.
+>
+> **Follow-on v6.28 (`56715a4`, 2026-12-30):** Zero-bloat `[m]` sensors — `!unverified` (successful edits pending a passing verification run) and `!err×N` (repeat-error breaker, surfaces at N>=2); O(1) state piggybacked on existing tool_result events, 0 extra tokens on healthy turns. **314/314** tests.
 
 ## Interpretation (Decision D1)
 "Improve the performance numbers by 20%" = **deepen the verified Sealed Holdout billed-cost savings (vs v5.0 `c9990bf`) by 20% relative in every one of the 5 provider regimes**, measured by `npm run bench:holdout` (30 unseen sessions, 120-turn cap, $0 live API spend).
