@@ -351,9 +351,13 @@ export function applyFoldedCallArgToBlock(block: Record<string, unknown>, entry:
 	} else {
 		nextArgs = { ...args, oldText: `[Paged out #${entry.refId}]`, newText: entry.handle };
 	}
-	// Keep the original thoughtSignature when folding cold toolCall args: Gemini 3/4 validates
-	// per-part signatures on replayed functionCall history (400 INVALID_ARGUMENT when missing),
-	// and Pi-AI's skip_thought_signature_validator sentinel only covers current-turn unsigned calls.
+	// Keep the original thoughtSignature when folding cold toolCall args. Upstream contract
+	// (pi-ai google-shared.js protocol note): "signature-bearing parts must be preserved as-is".
+	// The generative-ai send path forwards per-part signatures only when present — no sentinel
+	// fallback (skip_thought_signature_validator lives in google-interactions.js and only covers
+	// current-turn unsigned calls). Stripping here 400'd replayed history: INVALID_ARGUMENT
+	// "Function call is missing a thought_signature in functionCall parts". Wire-level regression:
+	// test/sawtooth/fold-wire-signature.test.ts (runs pi-ai's real convertMessages, $0 offline).
 	return { ...block, arguments: nextArgs };
 }
 
