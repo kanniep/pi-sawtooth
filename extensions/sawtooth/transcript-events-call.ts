@@ -9,6 +9,8 @@ import { formatCompactTokens, formatFillPercent, getContextFillRatio } from "../
 import { evaluateOverSoftState, useHeadSnapshotCache } from "./gates.ts";
 import { HARD_PCT_LABEL, OVER_BUDGET_GRACE_TURNS, SOFT_PCT_LABEL, computeCachePenaltyFactor } from "../economics.ts";
 import { isCompactingToolCall } from "./tools.ts";
+import { preflightCodemode } from "./preflight.ts";
+import { dupKey, noteDuplicate, recordDupCall } from "./dup-guard.ts";
 import { type AssistantMessage } from "@earendil-works/pi-ai";
 import { buildGateEscalationNote, planSurgicalCuration } from "../planner.ts";
 
@@ -16,7 +18,30 @@ export function registerToolCallEvents(pi: ExtensionAPI, sst: SawtoothState): vo
 pi.on("tool_call", (event, ctx) => {
 	if ((event as { parentToolCallId?: string }).parentToolCallId) return;
 
+	// v6.29 A: parse-only preflight — a script that cannot compile as an async
+	// function body can never execute; block with the exact script line instead
+	// of a bare executor SyntaxError (zero false positives: sloppy-mode parse).
+	if (event.toolName === "codemode") {
+		const code = (event.input as { code?: unknown })?.code;
+		if (typeof code === "string") {
+			const pf = preflightCodemode(code);
+			if (!pf.ok) {
+				return {
+					block: true,
+					reason: `[sawtooth] preflight: codemode script does not parse — nothing executed. ${pf.message}${pf.line ? ` (script line ~${pf.line})` : ""}. Fix the syntax and resend.`,
+				};
+			}
+		}
+	}
+
 	const m = ensureManager(sst, ctx);
+	// v6.29 B: soft dup-call note (bash only, never blocks; one-shot per command).
+	const dk = dupKey(event.toolName, event.input);
+	if (dk !== null) {
+		const note = noteDuplicate(sst.dupGuard, dk, m.meta.turn);
+		if (note) m.queueNote(note);
+		recordDupCall(sst.dupGuard, dk, m.meta.turn, (event as { toolCallId?: string }).toolCallId);
+	}
 	// v6.0: 0-turn native memory fault-in — verified memory notes whose prov anchors
 	// match the file being read/edited surface once per session as a tail note
 	// (0 extra turns, prefix-cache-safe, capped at 4 notes/session).

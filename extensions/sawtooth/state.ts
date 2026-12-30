@@ -11,6 +11,7 @@ import type { ProjectRecordStore } from "../project-record.ts";
 import type { MemoryEntry, ProjectSlug } from "../memory-store.ts";
 import type { NativeSessionBridge } from "../session-bridge.ts";
 import type { TranscriptManager } from "../transcript.ts";
+import { createDupGuard, type DupGuardState } from "./dup-guard.ts";
 
 export type SawtoothBackend = NativeSessionBridge | TranscriptManager;
 
@@ -70,6 +71,7 @@ export interface SawtoothState {
 	opportunisticNotices: number;
 	consecutiveColdMissTurns: number;
 	singleCodemodeRun: number;
+	dupGuard: DupGuardState;
 	justSwitchedModel: boolean;
 	observedHeadSnapshotCache: boolean;
 	observedBilledCacheWrite: boolean;
@@ -147,6 +149,7 @@ export function createSawtoothState(): SawtoothState {
 		opportunisticNotices: 0,
 		consecutiveColdMissTurns: 0,
 		singleCodemodeRun: 0,
+		dupGuard: createDupGuard(),
 		justSwitchedModel: false,
 		observedHeadSnapshotCache: false,
 		observedBilledCacheWrite: false,

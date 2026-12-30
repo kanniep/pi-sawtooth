@@ -24,7 +24,7 @@ const prevLead = process.env.PI_LEAD;
 const prevBg = process.env.PI_SAWTOOTH_DISABLE_BG_SYNC;
 process.env.PI_SAWTOOTH_MEMORY_DIR = home;
 process.env.PI_SAWTOOTH_DISABLE_BG_SYNC = "1";
-const slug = resolveProjectSlug(cwd).slug;
+const slug = resolveProjectSlug(cwd)!.slug;
 
 function restoreLead(): void {
 	if (prevLead === undefined) delete process.env.PI_LEAD;
