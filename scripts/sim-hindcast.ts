@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DEFAULT_CHARS_PER_TOKEN, DEFAULT_SYS_OVERHEAD_TOKENS, createRng } from "./sim-rng.ts";
 import { resolveSimModel } from "./sim-models.ts";
 import { KvPrefixCacheSimulator, buildChainedBlockHashes } from "./sim-cache.ts";
-import { extractArtifacts } from "./sim-run.ts";
+import { extractArtifacts } from "./sim-run-meters.ts";
 import { type WorkloadStep } from "./sim-workloads.ts";
 
 interface SessionCalibration {

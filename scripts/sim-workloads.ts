@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { createRng } from "./sim-rng.ts";
-import { extractArtifacts, sampleLocalityReference } from "./sim-run.ts";
+import { extractArtifacts } from "./sim-run-meters.ts";
+import { sampleLocalityReference } from "./sim-run.ts";
 
 export type AgentPolicyName =
 	| "baseline-none" // unmanaged raw trajectory (native overflow backstop only)
