@@ -218,7 +218,6 @@ export interface MemoryDoctorReport {
 		stale: number;
 		sessions: number;
 		global: number;
-		leads: number;
 		candidates: number;
 		unreadable: number;
 	};
@@ -232,7 +231,7 @@ export function diagnoseMemoryStore(cwd: string, home = memoryStoreHome()): Memo
 	const slugObj = resolveProjectSlug(cwd, home);
 	const slug = slugObj?.slug ?? "unknown";
 	const mems = slugObj ? loadProjectAndGlobalMemories(slugObj.slug, home, false) : [];
-	const counts = { total: mems.length, verified: 0, sym: 0, unverified: 0, stale: 0, sessions: 0, global: 0, leads: 0, candidates: 0, unreadable: 0 };
+	const counts = { total: mems.length, verified: 0, sym: 0, unverified: 0, stale: 0, sessions: 0, global: 0, candidates: 0, unreadable: 0 };
 	const issues: MemoryDoctorIssue[] = [];
 	const slugDir = join(home, "memories", slug);
 	if (existsSync(slugDir)) {
@@ -253,7 +252,6 @@ export function diagnoseMemoryStore(cwd: string, home = memoryStoreHome()): Memo
 	}
 	for (const m of mems) {
 		if (m.slugDir === "_global") counts.global++;
-		if (m.slugDir === "_leads") counts.leads++;
 		if (m.type === "session") {
 			counts.sessions++;
 			// Historical session snapshots (handoffs, milestones, migrated sessions) are aged by prune,
@@ -298,7 +296,7 @@ export function diagnoseMemoryStore(cwd: string, home = memoryStoreHome()): Memo
 
 export function formatMemoryDoctorReport(rep: MemoryDoctorReport): string {
 	const lines = [
-		`memory doctor (${rep.home}) | slug=${rep.slug} | total=${rep.counts.total} (verified=${rep.counts.verified}, sym=${rep.counts.sym}, unverified=${rep.counts.unverified}, stale=${rep.counts.stale}, sessions=${rep.counts.sessions}, global=${rep.counts.global}, leads=${rep.counts.leads}, candidates=${rep.counts.candidates}, unreadable=${rep.counts.unreadable})`,
+		`memory doctor (${rep.home}) | slug=${rep.slug} | total=${rep.counts.total} (verified=${rep.counts.verified}, sym=${rep.counts.sym}, unverified=${rep.counts.unverified}, stale=${rep.counts.stale}, sessions=${rep.counts.sessions}, global=${rep.counts.global}, candidates=${rep.counts.candidates}, unreadable=${rep.counts.unreadable})`,
 		...(rep.baseHome ? [`base-store: ${rep.baseHome} (read-only layered)`] : []),
 		rep.sync.gitInitialized
 			? `git-sync: ${rep.sync.remote ?? "local-only"} (branch=${rep.sync.branch ?? "?"}, dirty=${rep.sync.dirtyCount}, ahead=${rep.sync.ahead}, behind=${rep.sync.behind})`

@@ -277,7 +277,6 @@ export interface SaveHumanMemoryInput {
 	scope?: string;
 	category?: MemoryCategory;
 	global?: boolean;
-	leads?: boolean;
 	cwd: string;
 	home?: string;
 	session?: string;
@@ -286,10 +285,7 @@ export interface SaveHumanMemoryInput {
 
 export function saveHumanMemory(input: SaveHumanMemoryInput): SaveMemoryResult & { slug: string } {
 	const home = input.home ?? memoryStoreHome();
-	if (input.leads && process.env.PI_LEAD !== "1") {
-		return { outcome: "error", id: "", slug: "", superseded: [], archived: [], error: "Only lead sessions (PI_LEAD=1) can write _leads memories" };
-	}
-	const slugObj = input.leads ? { slug: "_leads", name: "leads" } : input.global ? { slug: "_global", name: "global" } : resolveProjectSlug(input.cwd, home);
+	const slugObj = input.global ? { slug: "_global", name: "global" } : resolveProjectSlug(input.cwd, home);
 	if (!slugObj) {
 		return { outcome: "error", id: "", slug: "", superseded: [], archived: [], error: "Could not resolve project slug" };
 	}
@@ -326,7 +322,7 @@ export function saveHumanMemory(input: SaveHumanMemoryInput): SaveMemoryResult &
 			createdRaw: now.toISOString(),
 			source: "pi-sawtooth",
 			session: input.session,
-			branch: input.global || input.leads ? undefined : input.branch,
+			branch: input.global ? undefined : input.branch,
 			slot: input.slot?.trim().toLowerCase() || undefined,
 			scope: input.scope?.trim().toLowerCase() || undefined,
 			category: cat,

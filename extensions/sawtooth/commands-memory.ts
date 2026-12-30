@@ -12,7 +12,7 @@ import { singleLine } from "../memory-ui.ts";
 export function registerMemoryCommands(pi: ExtensionAPI, sst: SawtoothState): void {
 pi.registerCommand("memory", {
 	description:
-		"Native memory store (/memory status|doctor | list [--stale|--global|--leads|--archive] | show <id> | save [--global] [--leads] [--file p#sym] [--tags a,b] <text> | archive|restore <id> | prune [--apply] | handoff [next] | migrate [sid] | init [remote] | sync | ui off|events|all)",
+		"Native memory store (/memory status|doctor | list [--stale|--global|--archive] | show <id> | save [--global] [--file p#sym] [--tags a,b] <text> | archive|restore <id> | prune [--apply] | handoff [next] | migrate [sid] | init [remote] | sync | ui off|events|all)",
 	handler: async (args, ctx) => {
 		const trimmed = args.trim();
 		const notify = (msg: string, level: "info" | "warning" = "info"): void => {
@@ -70,7 +70,6 @@ pi.registerCommand("memory", {
 			const rest = trimmed.slice(4).trim();
 			const tokens = rest.split(/\s+/);
 			let isGlobal = false;
-			let isLeads = false;
 			const files: string[] = [];
 			const tags: string[] = [];
 			let slot: string | undefined;
@@ -80,7 +79,6 @@ pi.registerCommand("memory", {
 			for (let i = 0; i < tokens.length; i++) {
 				const tok = tokens[i]!;
 				if (tok === "--global" || tok === "-g") isGlobal = true;
-				else if (tok === "--leads") isLeads = true;
 				else if ((tok === "--file" || tok === "-f") && i + 1 < tokens.length) files.push(tokens[++i]!);
 				else if ((tok === "--tags" || tok === "-t") && i + 1 < tokens.length) tags.push(...tokens[++i]!.split(","));
 				else if (tok === "--slot" && i + 1 < tokens.length) slot = tokens[++i]!;
@@ -93,7 +91,7 @@ pi.registerCommand("memory", {
 			}
 			const text = textParts.join(" ").trim();
 			if (!text) {
-				notify("Usage: /memory save [--global] [--leads] [--category user|feedback|project|reference] [--file path#sym] [--tags a,b] [--slot k] [--scope s] <text>", "warning");
+				notify("Usage: /memory save [--global] [--category user|feedback|project|reference] [--file path#sym] [--tags a,b] [--slot k] [--scope s] <text>", "warning");
 				return;
 			}
 			const res = saveHumanMemory({
@@ -104,7 +102,6 @@ pi.registerCommand("memory", {
 				scope: memScope,
 				category,
 				global: isGlobal,
-				leads: isLeads,
 				cwd: ctx.cwd,
 				session: ctx.sessionManager.getSessionId() || undefined,
 			});
@@ -126,7 +123,7 @@ pi.registerCommand("memory", {
 			emitMemoryUi(sst, ctx, {
 				kind: res.outcome === "saved" ? "save" : "dup",
 				label: res.outcome === "saved" ? "↑ saved" : "= dup",
-				summary: `${isLeads ? "LEADS" : isGlobal ? "GLOBAL" : "NOTE"} · "${singleLine(text, 72)}"`,
+				summary: `${isGlobal ? "GLOBAL" : "NOTE"} · "${singleLine(text, 72)}"`,
 				details: { id: res.id, slug: res.slug, ...(files.length ? { files: files.join(", ") } : {}) },
 			});
 			notify(`Memory ${res.outcome}: ${res.id} (${res.slug})`);
@@ -310,14 +307,12 @@ pi.registerCommand("memory", {
 			const showArchive = /--archive\b/i.test(trimmed);
 			const onlyStale = /--stale\b/i.test(trimmed);
 			const onlyGlobal = /--global\b/i.test(trimmed);
-			const onlyLeads = /--leads\b/i.test(trimmed);
 			let mems = sst.memStore
 				? showArchive
 					? loadProjectAndGlobalMemories(sst.memStore.slug.slug, undefined, true).filter((m) => m.archived)
 					: sst.memStore.mems
 				: [];
 			if (onlyGlobal) mems = mems.filter((m) => m.slugDir === "_global");
-			if (onlyLeads) mems = mems.filter((m) => m.slugDir === "_leads");
 			if (onlyStale) mems = mems.filter((m) => verifyMemory(m, ctx.cwd) === "STALE");
 			if (mems.length === 0) {
 				notify("memory: 0 matching memories for this workspace.");
@@ -325,7 +320,7 @@ pi.registerCommand("memory", {
 			}
 			const lines = mems.slice(0, 15).map((mem) => {
 				const v = formatMemoryStatusBadge(mem, verifyMemory(mem, ctx.cwd));
-				const scopeTag = mem.slugDir === "_global" ? "[global] " : mem.slugDir === "_leads" ? "[leads] " : "";
+				const scopeTag = mem.slugDir === "_global" ? "[global] " : "";
 				const archTag = mem.archived ? "[archived] " : "";
 				return `${archTag}${scopeTag}[${mem.type}] [${v}] ${sanitizeMemoryLine(mem.title, 84)} (${mem.id})`;
 			});

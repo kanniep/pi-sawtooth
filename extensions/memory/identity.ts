@@ -54,7 +54,7 @@ function listProjectDirs(home: string): string[] {
 	if (!existsSync(memRoot)) return [];
 	try {
 		return readdirSync(memRoot, { withFileTypes: true })
-			.filter((d) => d.isDirectory() && d.name !== "_global" && d.name !== "_leads")
+			.filter((d) => d.isDirectory() && d.name !== "_global")
 			.map((d) => d.name)
 			.sort();
 	} catch {

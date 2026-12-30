@@ -10,10 +10,10 @@
  *
  * Commands:
  *   status | doctor [--json]
- *   list [--global] [--leads] [--stale] [--archive] [--json]
+ *   list [--global] [--stale] [--archive] [--json]
  *   search <query> [--limit N] [--json]
  *   show <id-or-prefix>
- *   save [--global] [--leads] [--title T] [--file path#sym] [--tags a,b] <text>
+ *   save [--global] [--title T] [--file path#sym] [--tags a,b] <text>
  *   archive <id-or-prefix>
  *   restore <id-or-prefix>
  *   prune [--apply] [--days N] [--json]
@@ -115,10 +115,10 @@ function main(): void {
 				"Commands:",
 				"  status [--json]                                   Show store counts, provenance & sync status",
 				"  doctor [--json]                                   Diagnose unreadable files, drifted/stale anchors, candidates & sync",
-				"  list [--global] [--leads] [--stale] [--archive] [--json]    List memories for current repo",
+				"  list [--global] [--stale] [--archive] [--json]    List memories for current repo",
 				"  search <query> [--limit N] [--json]               IDF-BM25 + provenance-verified search",
 				"  show <id-or-prefix>                               Show full L2 memory details",
-				"  save [--global] [--leads] [--category user|feedback|project|reference] [--title T] [--file p#sym] [--tags a,b] [--slot k] [--scope s] <text>",
+				"  save [--global] [--category user|feedback|project|reference] [--title T] [--file p#sym] [--tags a,b] [--slot k] [--scope s] <text>",
 				"  candidates [promote <id> | dismiss <id>] [--json] Review GovMem needs-review candidates",
 				"  verify [<id> | --all] [--force] [--file p#sym]    Re-hash ~sym anchors / follow git mv renames",
 				"  archive <id-or-prefix>                            Move memory to reversible archive/",
@@ -190,11 +190,10 @@ function main(): void {
 	if (cmd === "status") {
 		const mems = loadProjectAndGlobalMemories(slug.slug, home, false);
 		const sync = getMemorySyncStatus(home);
-		const counts = { total: mems.length, verified: 0, sym: 0, unverified: 0, stale: 0, sessions: 0, global: 0, leads: 0 };
+		const counts = { total: mems.length, verified: 0, sym: 0, unverified: 0, stale: 0, sessions: 0, global: 0 };
 		for (const m of mems) {
 			if (m.type === "session") counts.sessions++;
 			if (m.slugDir === "_global") counts.global++;
-			if (m.slugDir === "_leads") counts.leads++;
 			const st = verifyMemory(m, cwd);
 			if (st === "VERIFIED-CURRENT") counts.verified++;
 			else if (st === "MODIFIED-SYMBOL-PRESENT") counts.sym++;
@@ -208,7 +207,7 @@ function main(): void {
 			console.log(
 				"memory (" + home + ") | slug=" + slug.slug + " (" + slug.how + ") | total=" + counts.total +
 				" (verified=" + counts.verified + ", sym=" + counts.sym + ", unverified=" + counts.unverified +
-				", stale=" + counts.stale + ", sessions=" + counts.sessions + ", global=" + counts.global + ", leads=" + counts.leads + ")",
+				", stale=" + counts.stale + ", sessions=" + counts.sessions + ", global=" + counts.global + ")",
 			);
 			console.log(
 				sync.gitInitialized
@@ -222,13 +221,11 @@ function main(): void {
 	if (cmd === "list") {
 		const showArchive = hasFlag(flags, "--archive");
 		const onlyGlobal = hasFlag(flags, "--global", "-g");
-		const onlyLeads = hasFlag(flags, "--leads");
 		const onlyStale = hasFlag(flags, "--stale");
 		let mems = showArchive
 			? loadProjectAndGlobalMemories(slug.slug, home, true).filter((m) => m.archived)
 			: loadProjectAndGlobalMemories(slug.slug, home, false);
 		if (onlyGlobal) mems = mems.filter((m) => m.slugDir === "_global");
-		if (onlyLeads) mems = mems.filter((m) => m.slugDir === "_leads");
 		if (onlyStale) mems = mems.filter((m) => verifyMemory(m, cwd) === "STALE");
 		if (asJson) {
 			console.log(JSON.stringify(mems.map((m) => ({ ...m, status: verifyMemory(m, cwd) })), null, 2));
@@ -237,7 +234,7 @@ function main(): void {
 		} else {
 			for (const m of mems) {
 				const st = formatMemoryStatusBadge(m, verifyMemory(m, cwd));
-				const scope = m.slugDir === "_global" ? "[global] " : m.slugDir === "_leads" ? "[leads] " : "";
+				const scope = m.slugDir === "_global" ? "[global] " : "";
 				const arch = m.archived ? "[archived] " : "";
 				console.log(arch + scope + "[" + m.type + "] [" + st + "] " + sanitizeMemoryLine(m.title, 90) + " (" + m.id + ")");
 			}
@@ -297,7 +294,7 @@ function main(): void {
 	if (cmd === "save") {
 		const text = positionals.join(" ").trim();
 		if (!text) {
-			console.error("Usage: sawtooth-memory save [--global] [--leads] [--title T] [--file path#sym] [--tags a,b] <text>");
+			console.error("Usage: sawtooth-memory save [--global] [--title T] [--file path#sym] [--tags a,b] <text>");
 			process.exitCode = 1;
 			return;
 		}
@@ -315,7 +312,6 @@ function main(): void {
 			scope: getFlag(flags, "--scope"),
 			category,
 			global: hasFlag(flags, "--global", "-g"),
-			leads: hasFlag(flags, "--leads"),
 			cwd,
 			home,
 		});
