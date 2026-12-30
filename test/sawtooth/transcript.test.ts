@@ -646,4 +646,27 @@ describe("TranscriptManager (append-only JSONL + range replacement)", () => {
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	it("recall truncation marker points large single-line blobs to read_ref (no char cap)", () => {
+		const root = makeTempDir();
+		try {
+			const mgr = new TranscriptManager({ sessionDir: join(root, "s-trunc"), cwd: root });
+			const blob = "A".repeat(12_000);
+			mgr.appendMessages([
+				makeUser("task", 1000),
+				makeAssistantToolCall("call_big", "base64 blob", 2000),
+				makeToolResult("call_big", blob, 3000),
+			]);
+			mgr.markAccepted();
+			const r = mgr.recallEntries(0, 2);
+			assert.equal(r.truncated, true);
+			assert.ok(r.text.includes("read_ref({id})"));
+			assert.ok(r.text.includes("no char cap"));
+			const r2 = mgr.recallEntries(0, 2, { maxChars: 500 });
+			assert.equal(r2.truncated, true);
+			assert.ok(r2.text.includes("truncated at 500"));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 });

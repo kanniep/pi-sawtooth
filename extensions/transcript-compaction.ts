@@ -279,7 +279,7 @@ export class TranscriptCompaction extends TranscriptPersist {
 			range: [lo, hi],
 			matchedIds,
 			truncated: true,
-			text: `${sliced}\n... [truncated at ${maxChars} of ${joined.length} chars across ${matchedIds.length} entries; narrow recall:[start,end] or pass grep:"..."]`,
+			text: `${sliced}\n... [truncated at ${maxChars} of ${joined.length} chars across ${matchedIds.length} entries; narrow recall:[start,end], pass grep:"...", or read_ref({id}) for large single-line blobs (no char cap)]`,
 		};
 	}
 

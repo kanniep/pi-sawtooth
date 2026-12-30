@@ -43,6 +43,20 @@ describe("prompt-hygiene", () => {
 		assert.equal(compactCodemodeSection(compacted), compacted);
 	});
 
+	it("compact_context signature includes memoryAction (schema drift guard)", () => {
+		const raw = [
+			"### `compact_context`",
+			"Curate working memory...",
+			"```ts",
+			"declare const tools: { compact_context(args: { replaces?: [number, number] }): Promise<string>; };",
+			"```",
+		].join("\n");
+		const compacted = compactCodemodeSection(raw);
+		assert.ok(compacted.includes("memoryAction?: { verify?: string; archive?: string }"));
+		assert.ok(compacted.includes("ledger?: Array<"));
+		assert.equal(compactCodemodeSection(compacted), compacted);
+	});
+
 	it("preserves preamble and unknown/MCP tool blocks verbatim", () => {
 		const raw = [
 			"Namespaces: mcp__github",
