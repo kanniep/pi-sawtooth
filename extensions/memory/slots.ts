@@ -303,7 +303,7 @@ function appendLayeredBaseFacts(
 }
 
 export function loadSlugMemories(slug: string, home = memoryStoreHome(), includeArchived = false): MemoryEntry[] {
-	const slugs = slug === "_global" ? ["_global"] : relatedSlugs(slug, home);
+	const slugs = slug === "_global" || slug === "_leads" ? [slug] : relatedSlugs(slug, home);
 	const all: MemoryEntry[] = [];
 	const seenIds = new Set<string>();
 	for (const s of slugs) {
@@ -336,7 +336,7 @@ export function loadProjectAndGlobalMemories(
 	home = memoryStoreHome(),
 	includeArchived = false,
 ): MemoryEntry[] {
-	const slugs = Array.from(new Set([...relatedSlugs(slug, home), "_global"]));
+	const slugs = Array.from(new Set([...relatedSlugs(slug, home), "_global", ...(process.env.PI_LEAD === "1" ? ["_leads"] : [])]));
 	const all: MemoryEntry[] = [];
 	const seenIds = new Set<string>();
 	for (const s of slugs) {

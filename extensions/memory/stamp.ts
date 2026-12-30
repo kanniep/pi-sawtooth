@@ -37,7 +37,7 @@ function computeSingleStoreStamp(slug: string, storeHome: string, extraSlugs?: r
 	const slugs =
 		cached && cached.memRootMtimeNs === rootMtimeNs
 			? cached.slugs
-			: Array.from(new Set([slug, ...(extraSlugs ?? []), ...(suffixMatch ? findSlugsBySuffix(suffixMatch[1]!, storeHome) : []), "_global"]));
+			: Array.from(new Set([slug, ...(extraSlugs ?? []), ...(suffixMatch ? findSlugsBySuffix(suffixMatch[1]!, storeHome) : []), "_global", ...(process.env.PI_LEAD === "1" ? ["_leads"] : [])]));
 
 	const parts: string[] = [String(rootMtimeNs)];
 	for (const s of slugs) {

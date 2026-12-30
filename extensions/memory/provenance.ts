@@ -27,6 +27,7 @@ export function formatMemoryStatusBadge(mem: MemoryEntry, status: MemoryVerifySt
 	if (mem.type === "session") return "SESSION";
 	if (
 		mem.slugDir === "_global" ||
+		mem.slugDir === "_leads" ||
 		mem.category === "user" ||
 		mem.category === "feedback" ||
 		mem.category === "reference" ||

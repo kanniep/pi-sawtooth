@@ -61,7 +61,7 @@ export function auditAndPruneMemories(
 	const pruneUnverified = typeof opts?.unverifiedDays === "number" && opts.unverifiedDays > 0;
 	const now = Date.now();
 	const usage = loadMemoryUsage(home);
-	const slugs = Array.from(new Set([...relatedSlugs(slug, home), "_global"]));
+	const slugs = Array.from(new Set([...relatedSlugs(slug, home), "_global", ...(process.env.PI_LEAD === "1" ? ["_leads"] : [])]));
 	const rawAll: MemoryEntry[] = [];
 	for (const s of slugs) {
 		rawAll.push(...loadSingleSlugDir(s, home, false));
