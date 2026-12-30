@@ -13,6 +13,8 @@ Status: **REACHED** (2026-12-29; verified on sealed holdout vs v5.0 `c9990bf` �
 > **Follow-on v6.24 (`0bf4604`, 2026-12-29):** Assistant text blocks are never folded into paging handles — removed all assistant-text folding paths while keeping thinking/tool-call/tool-result folding; legacy `foldedTextBlocks` checkpoints ignored. **289/289** tests. See VERSIONS.md.
 >
 > **Follow-on v6.25 (`873ec2e`, 2026-12-29):** Folded cold toolCall blocks keep their original `thoughtSignature` — Gemini 3/4 400s (INVALID_ARGUMENT) on replayed functionCall history missing the per-part signature; Pi-AI's `skip_thought_signature_validator` sentinel only covers current-turn unsigned calls. **289/289** tests. See VERSIONS.md.
+>
+> **Follow-on v6.26 (`88496e1`, 2026-12-30):** Wire-contract regression for the v6.25 thoughtSignature fix — folded blocks replayed through pi-ai's real `convertMessages` ($0 offline) with a negative control reproducing the rejected wire shape, plus a fold-mutates-only-arguments invariant. **293/293** tests. See VERSIONS.md.
 
 ## Interpretation (Decision D1)
 "Improve the performance numbers by 20%" = **deepen the verified Sealed Holdout billed-cost savings (vs v5.0 `c9990bf`) by 20% relative in every one of the 5 provider regimes**, measured by `npm run bench:holdout` (30 unseen sessions, 120-turn cap, $0 live API spend).

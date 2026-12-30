@@ -1,6 +1,6 @@
 # pi-sawtooth vs pi-vctx
 
-> **Scope note:** mechanism comparison frozen at `v4.2` (historical). Current `main` is **v6.25** (289/289 tests; sealed holdout −30.55% to −40.29% vs v5.0): since v4.2, pi-sawtooth has added lossless paging/EPR (v4.3–v6.21), HeadSnap-aware SafeSunk paging and zero-bust inline EPR, modular paging gate/provenance + TUI-safe rendering, and the native zero-dependency cross-session memory store (`~/.pi/agent/memory`, v6.0+) with provenance verification, layered base store, suggestion-only stale-memory maintenance, and rewrite/push-race-safe git sync — see `TECHNICAL.md` §§7–8, `MEASUREMENT.md` §3.9, and `README.md`.
+> **Scope note:** mechanism comparison frozen at `v4.2` (historical). Current `main` is **v6.26** (293/293 tests; sealed holdout −30.55% to −40.29% vs v5.0): since v4.2, pi-sawtooth has added lossless paging/EPR (v4.3–v6.21), HeadSnap-aware SafeSunk paging and zero-bust inline EPR, modular paging gate/provenance + TUI-safe rendering, and the native zero-dependency cross-session memory store (`~/.pi/agent/memory`, v6.0+) with provenance verification, layered base store, suggestion-only stale-memory maintenance, and rewrite/push-race-safe git sync — see `TECHNICAL.md` §§7–8, `MEASUREMENT.md` §3.9, and `README.md`.
 
 Comparison of `pi-sawtooth v4.2` and [`pi-vctx`](https://github.com/nethangabrielb/pi-vctx) (r/PiCodingAgent post: [pi-vctx: made a Pi extension that replaces LLM compaction with disk paging + KV cache break-even math](https://www.reddit.com/r/PiCodingAgent/s/KEXKKEbQXH)).
 
