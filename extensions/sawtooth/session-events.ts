@@ -4,7 +4,7 @@ import { formatSessionDate, installCodemodeSectionCompactor } from "../prompt-hy
 import { attemptAutoFrameFold, recordModelSwitch, resetGateState } from "./gates.ts";
 import { ensureManager, getBranchMessages } from "./backend.ts";
 import { ensureRecordStore, refreshLedgerFooterCache, startSyncStampWatcher } from "./ledger-store.ts";
-import { computeMemoryStoreStamp, isMemoryStoreEnabled, loadProjectAndGlobalMemories, memoryStoreHome, migrateLegacyProjectContinuity, readHandoffMemory, resolveProjectSlug, saveMilestoneMemory } from "../memory-store.ts";
+import { computeMemoryStoreStamp, isEphemeralWorkspace, isMemoryStoreEnabled, loadProjectAndGlobalMemories, memoryStoreHome, migrateLegacyProjectContinuity, readHandoffMemory, resolveProjectSlug, saveMilestoneMemory } from "../memory-store.ts";
 import { emitMemoryUi, pollMemorySyncStampUi, stopSyncStampWatcher } from "./memory-sync.ts";
 import { readMemorySyncStamp, triggerBackgroundMemorySync } from "../memory-sync.ts";
 import { collectRepoSnapshot, readHandoffPacket, sanitizeHandoffState } from "../project-ledger.ts";
@@ -112,6 +112,14 @@ pi.on("session_start", (_event, ctx) => {
 			} else {
 				triggerBackgroundMemorySync("pull", memHome);
 			}
+		} else if (isEphemeralWorkspace(ctx.cwd) && !isEphemeralWorkspace(memHome)) {
+			// v6.28.4: ephemeral workspace — project memory suppressed; no store
+			// writes, migration, or git sync. Local ledger/handoff still work.
+			emitMemoryUi(sst, ctx, {
+				kind: "disabled",
+				label: "○ tmp",
+				summary: "ephemeral workspace — project memory suppressed (PI_SAWTOOTH_ALLOW_TMP_MEMORY=1 to override)",
+			});
 		}
 	}
 	refreshLedgerFooterCache(sst, ctx.cwd, projectDir);

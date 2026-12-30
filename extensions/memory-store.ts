@@ -33,6 +33,7 @@ export {
 export {
 	fnv8,
 	findSlugsBySuffix,
+	isEphemeralWorkspace,
 	type ProjectSlug,
 	resolveProjectSlug
 } from "./memory/identity.ts";
