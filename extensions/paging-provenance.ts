@@ -351,10 +351,10 @@ export function applyFoldedCallArgToBlock(block: Record<string, unknown>, entry:
 	} else {
 		nextArgs = { ...args, oldText: `[Paged out #${entry.refId}]`, newText: entry.handle };
 	}
-	// Strip thoughtSignature when folding cold toolCall args so Gemini 3/4 uses Pi-AI's
-	// skip_thought_signature_validator sentinel and drops multi-KB stale signature blobs.
-	const { thoughtSignature: _droppedSig, ...rest } = block;
-	return { ...rest, arguments: nextArgs };
+	// Keep the original thoughtSignature when folding cold toolCall args: Gemini 3/4 validates
+	// per-part signatures on replayed functionCall history (400 INVALID_ARGUMENT when missing),
+	// and Pi-AI's skip_thought_signature_validator sentinel only covers current-turn unsigned calls.
+	return { ...block, arguments: nextArgs };
 }
 
 export { atomicWriteText } from "./lib.ts";

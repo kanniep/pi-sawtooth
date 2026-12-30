@@ -501,7 +501,7 @@ describe("v4.3 LazySweep: Parameter-Free Rent-or-Buy Scheduler (arXiv:2612.28038
 });
 
 describe("v6.9: Cold toolCall.arguments paging, generic pin self-heal, bounded checkpoints & summary coalescing", () => {
-	it("pages cold codemode/write/edit toolCall.arguments on flush, strips thoughtSignature, preserves errors/hot tail, and recalls losslessly via read_ref", () => {
+	it("pages cold codemode/write/edit toolCall.arguments on flush, preserves thoughtSignature, preserves errors/hot tail, and recalls losslessly via read_ref", () => {
 		const dir = mkdtempSync(join(tmpdir(), "sawtooth-v69-callargs-"));
 		try {
 			const eng = new VirtualPagingEngine(dir, {
@@ -587,12 +587,12 @@ describe("v6.9: Cold toolCall.arguments paging, generic pin self-heal, bounded c
 			assert.equal(proj.foldedInBatch, 2, "only cold non-error codemode + write toolCalls should fold");
 			assert.equal(eng.getStats().foldedCallArgsCount, 2);
 
-			// 1) Cold codemode folded -> valid JS comment stub, thoughtSignature stripped for Gemini safety
+			// 1) Cold codemode folded -> valid JS comment stub, thoughtSignature preserved for Gemini per-part validation
 			const cmBlocks = proj.messages[1]!.content as Array<Record<string, unknown>>;
 			const cmCall = cmBlocks[1]!;
 			const cmCode = (cmCall.arguments as { code: string }).code;
 			assert.ok(cmCode.startsWith("// [Paged out #call_"), cmCode);
-			assert.equal("thoughtSignature" in cmCall, false, "thoughtSignature must be stripped on folded cold toolCall");
+			assert.equal(cmCall.thoughtSignature, "SIG_COLD_BLOB_12345", "thoughtSignature must be preserved on folded cold toolCall");
 			assert.equal(cmBlocks[0]!.type, "thinking", "sibling thinking block untouched");
 
 			// 2) Cold write folded -> path preserved, content stubbed
