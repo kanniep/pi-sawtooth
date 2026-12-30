@@ -300,6 +300,20 @@ function adoptRewrittenRemote(home: string, remoteBranch: string, preserve: Read
 	return { ok: cm.ok, recomitted: cm.ok ? lines.length : 0 };
 }
 
+/**
+ * v6.28.2: on multi-agent hosts another live agent may archive/edit tracked
+ * memory files while our fetch/push is in flight. Commit newly-arrived
+ * .gitignore/memories changes before rebasing so rebase never aborts with
+ * "cannot rebase: You have unstaged changes"; --autostash covers anything
+ * still in flight at rebase time.
+ */
+function commitConcurrentHostChanges(home: string): void {
+	runGit(home, ["add", ".gitignore"]);
+	if (existsSync(join(home, "memories"))) runGit(home, ["add", "-A", "memories"]);
+	const st = runGit(home, ["status", "--porcelain", "--", ".gitignore", "memories"]);
+	if (st.ok && st.stdout) runGit(home, ["commit", "-q", "-m", "mem-sync: concurrent host change(s)"]);
+}
+
 export function syncMemoryNow(home = memoryStoreHome()): MemorySyncResult {
 	if (!existsSync(home) || !existsSync(join(home, ".git"))) {
 		return { ok: false, home, committed: 0, pulled: false, pushed: false, remote: null, message: "memory git sync not initialized at " + home + " (run /memory init <git-remote-url>)" };
@@ -360,7 +374,8 @@ export function syncMemoryNow(home = memoryStoreHome()): MemorySyncResult {
 				const behindRes = runGit(home, ["rev-list", "--count", "HEAD..origin/" + remoteBranch]);
 				const behindCount = Number.parseInt(behindRes.stdout, 10) || 0;
 				if (behindCount > 0) {
-					const rb = runGit(home, ["rebase", "-X", "ours", "origin/" + remoteBranch]);
+					commitConcurrentHostChanges(home);
+					const rb = runGit(home, ["rebase", "--autostash", "-X", "ours", "origin/" + remoteBranch]);
 					if (!rb.ok) {
 						runGit(home, ["rebase", "--abort"]);
 						const mg = runGit(home, ["merge", "--no-edit", "--allow-unrelated-histories", "-X", "ours", "origin/" + remoteBranch]);
@@ -387,7 +402,8 @@ export function syncMemoryNow(home = memoryStoreHome()): MemorySyncResult {
 			// fetch+rebase+push retry so a benign multi-machine race self-heals now
 			// instead of surfacing a ✗ sync footer until the next trigger.
 			if (runGit(home, ["fetch", "--quiet", "origin"], 20_000).ok) {
-				const rb = runGit(home, ["rebase", "-X", "ours", "origin/" + remoteBranch]);
+				commitConcurrentHostChanges(home);
+				const rb = runGit(home, ["rebase", "--autostash", "-X", "ours", "origin/" + remoteBranch]);
 				if (rb.ok) {
 					pulled = true;
 					pushRes = runGit(home, ["push", "--quiet", "-u", "origin", "HEAD:" + targetRef], 20_000);
@@ -433,22 +449,27 @@ export function triggerBackgroundMemorySync(mode: "pull" | "push", home = memory
 	const pushStep =
 		mode === "push"
 			? [
+					// v6.28.2: a failed initial rebase must not proceed to push.
+					'if [ "$OK" = "true" ]; then',
 					'if git push --quiet -u origin "HEAD:$BR" >/dev/null 2>.sync.err; then',
 					"  PUSHED=true",
 					"elif grep -Eq 'non-fast-forward|fetch first' .sync.err 2>/dev/null \\",
 					"  && git fetch --quiet origin 2>>.sync.err \\",
-					'  && git -c commit.gpgsign=false rebase -X ours "origin/$BR" >/dev/null 2>>.sync.err \\',
+					'  && { commit_dirty; git -c commit.gpgsign=false rebase --autostash -X ours "origin/$BR" >/dev/null 2>>.sync.err; } \\',
 					'  && git push --quiet -u origin "HEAD:$BR" >/dev/null 2>.sync.err; then',
 					"  PUSHED=true; PULLED=true",
 					"else",
 					"  git rebase --abort >/dev/null 2>&1 || true",
 					"  OK=false",
 					"fi",
+					"fi",
 				].join("\n")
 			: "";
 	const script = [
 		'mkdir ".sync.lock" 2>/dev/null || exit 0',
 		"trap 'rmdir \".sync.lock\" 2>/dev/null || true' EXIT",
+		// v6.28.2: commit concurrent host changes before any rebase (mirrors commitConcurrentHostChanges).
+		'commit_dirty() { git -c commit.gpgsign=false add .gitignore memories 2>/dev/null || true; CHG2=$(git status --porcelain -- .gitignore memories 2>/dev/null | wc -l | tr -d " "); if [ "${CHG2:-0}" -gt 0 ]; then git -c commit.gpgsign=false commit -q -m "mem-sync(' + host + '): concurrent" 2>>.sync.err || true; fi; }',
 		'OK=true; COMMITTED=0; PULLED=false; PUSHED=false; rm -f .sync.err',
 		'git -c commit.gpgsign=false add .gitignore memories 2>/dev/null || true',
 		'CHG=$(git status --porcelain -- .gitignore memories 2>/dev/null | wc -l | tr -d " ")',
@@ -464,7 +485,8 @@ export function triggerBackgroundMemorySync(mode: "pull" | "push", home = memory
 		'if git rev-parse --verify "refs/remotes/origin/$BR" >/dev/null 2>&1; then',
 		'  BEHIND=$(git rev-list --count "HEAD..origin/$BR" 2>/dev/null || echo 0)',
 		'  if [ "${BEHIND:-0}" -gt 0 ]; then',
-		'    if git -c commit.gpgsign=false rebase -X ours "origin/$BR" >/dev/null 2>.sync.err; then PULLED=true; else git rebase --abort >/dev/null 2>&1 || true; OK=false; fi',
+		'    commit_dirty',
+		'    if git -c commit.gpgsign=false rebase --autostash -X ours "origin/$BR" >/dev/null 2>.sync.err; then PULLED=true; else git rebase --abort >/dev/null 2>&1 || true; OK=false; fi',
 		"  fi",
 		"fi",
 		pushStep,

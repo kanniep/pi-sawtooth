@@ -94,12 +94,18 @@ export function isMutatingShellCommand(command: string): boolean {
  * arguments (git log --grep "rm") cannot false-positive.
  */
 const FILE_MUTATION_REDIRECT_RE = /(?:^|[^0-9])>>?(?!&)|\|\s*tee\b/;
+/** v6.28.2: quoted literals are data, not shell syntax — a > inside a sed
+ *  substitution argument must not look like a redirect. Handles escaped double
+ *  quotes; single-quoted text is literal in sh. Unclosed quotes stay as-is. */
+function stripQuotedLiterals(command: string): string {
+	return command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""');
+}
 const FILE_MUTATION_CMD_RE =
 	/(?:^|(?:&&|\|\||;|\|)\s*)(?:sed\s+-[a-z]*i|perl\s+-[a-z]*i|(?:rm|mv|cp|patch|truncate|dd)\s|git\s+(?:apply|cherry-pick|revert|checkout|reset|stash\s+pop|merge|rebase)\b)/i;
 export function isFileMutatingShellCommand(command: string): boolean {
 	const trimmed = command.trim();
 	if (!trimmed) return false;
-	return FILE_MUTATION_REDIRECT_RE.test(trimmed) || FILE_MUTATION_CMD_RE.test(trimmed);
+	return FILE_MUTATION_REDIRECT_RE.test(stripQuotedLiterals(trimmed)) || FILE_MUTATION_CMD_RE.test(trimmed);
 }
 
 // v6.28.1: env-assignment / time / timeout prefixes after segment boundaries;

@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { LivelockProgressMonitor, isVerificationCommand } from "../../extensions/livelock.ts";
+import { LivelockProgressMonitor, isFileMutatingShellCommand, isVerificationCommand } from "../../extensions/livelock.ts";
 import { isShellErrorOutput } from "../../extensions/paging-provenance.ts";
 import { createInitialMeta, formatMeterWithFill } from "../../extensions/meter.ts";
 
@@ -287,4 +287,35 @@ describe("v6.28.1: codemode bash JSON exit_code detection", () => {
 		assert.equal(isShellErrorOutput("read", '{"exit_code":1}'), false, "non-shell tools unaffected");
 	});
 });
+
+describe("v6.28.2 quoted literals are not redirects (!unverified dogfood fix)", () => {
+	it("read-only commands with > inside quotes do not trip", () => {
+		for (const cmd of [
+			'env | grep PI | sed "s/=.*/=<set>/"',
+			'echo "a -> b"',
+			'git log --format="%h -> %s"',
+			'rg "x > y" src/',
+			"echo 'a -> b'",
+			'echo "say \\"hi\\" ok"',
+			'printf "%s\\n" "a > b"',
+		]) {
+			assert.equal(isFileMutatingShellCommand(cmd), false, cmd);
+		}
+	});
+	it("real redirects outside quotes still detected", () => {
+		for (const cmd of [
+			'echo "hi" > out.txt',
+			"echo 'a -> b' >> log.txt",
+			'echo "a\\"b" > f.txt',
+			"cat x | tee out.txt",
+		]) {
+			assert.equal(isFileMutatingShellCommand(cmd), true, cmd);
+		}
+	});
+	it("fd duplication still ignored", () => {
+		assert.equal(isFileMutatingShellCommand("ls >&2"), false);
+		assert.equal(isFileMutatingShellCommand("cmd 2>&1"), false);
+	});
+});
+
 
