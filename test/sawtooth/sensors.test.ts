@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { LivelockProgressMonitor, isVerificationCommand } from "../../extensions/livelock.ts";
+import { isShellErrorOutput } from "../../extensions/paging-provenance.ts";
 import { createInitialMeta, formatMeterWithFill } from "../../extensions/meter.ts";
 
 const ERR = "Error: boom\n\tat fn (file.ts:1:1)";
@@ -56,12 +57,12 @@ describe("!unverified sensor (unverified-edit tracker)", () => {
 		assert.equal(m.hasUnverifiedEdits(), false);
 	});
 
-	it("mutating non-verification shell (npm install, git commit) sets the flag", () => {
+	it("file-mutating non-verification shell (rm, git apply) sets the flag", () => {
 		const m = new LivelockProgressMonitor();
-		m.recordToolSensors("bash", { command: "npm install left-pad" }, "added", false);
+		m.recordToolSensors("bash", { command: "rm -rf dist" }, "removed", false);
 		assert.equal(m.hasUnverifiedEdits(), true);
 		m.reset();
-		m.recordToolSensors("bash", { command: "git commit -m x" }, "ok", false);
+		m.recordToolSensors("bash", { command: "git apply fix.patch" }, "ok", false);
 		assert.equal(m.hasUnverifiedEdits(), true);
 	});
 
@@ -189,3 +190,101 @@ describe("isVerificationCommand classifier", () => {
 		}
 	});
 });
+
+// ---- v6.28.1 audit fixes ----
+
+describe("v6.28.1: codemode outer wrapper must not wipe/restart nested error streak", () => {
+	it("nested failing bash x2, outer codemode catches (success) -> streak 2", () => {
+		const m = new LivelockProgressMonitor();
+		m.recordToolSensors("bash", { command: "false" }, ERR, true, { parentToolCallId: "c1" });
+		m.recordToolSensors("codemode", {}, "Script completed", false, { toolCallId: "c1" });
+		assert.equal(m.getConsecutiveSameError(), 1, "outer success must not wipe nested streak");
+		m.recordToolSensors("bash", { command: "false" }, ERR, true, { parentToolCallId: "c2" });
+		m.recordToolSensors("codemode", {}, "Script completed", false, { toolCallId: "c2" });
+		assert.equal(m.getConsecutiveSameError(), 2);
+	});
+
+	it("nested failing bash x2, outer codemode throws wrapper -> streak 2", () => {
+		const m = new LivelockProgressMonitor();
+		m.recordToolSensors("bash", { command: "false" }, ERR, true, { parentToolCallId: "c1" });
+		m.recordToolSensors("codemode", {}, "Script failed\nWall time: 1.0s", true, { toolCallId: "c1" });
+		assert.equal(m.getConsecutiveSameError(), 1, "wrapper hash must not restart streak");
+		m.recordToolSensors("bash", { command: "false" }, ERR, true, { parentToolCallId: "c2" });
+		m.recordToolSensors("codemode", {}, "Script failed\nWall time: 2.0s", true, { toolCallId: "c2" });
+		assert.equal(m.getConsecutiveSameError(), 2);
+	});
+
+	it("pure codemode script error x2 (no nested calls) -> streak 2", () => {
+		const m = new LivelockProgressMonitor();
+		const scriptErr = "ReferenceError: foo is not defined";
+		m.recordToolSensors("codemode", {}, scriptErr, true, { toolCallId: "c1" });
+		assert.equal(m.getConsecutiveSameError(), 1);
+		m.recordToolSensors("codemode", {}, scriptErr, true, { toolCallId: "c2" });
+		assert.equal(m.getConsecutiveSameError(), 2);
+	});
+
+	it("nested success + outer throw does not start a streak", () => {
+		const m = new LivelockProgressMonitor();
+		m.recordToolSensors("bash", { command: "true" }, "ok", false, { parentToolCallId: "c1" });
+		m.recordToolSensors("codemode", {}, "Script failed", true, { toolCallId: "c1" });
+		assert.equal(m.getConsecutiveSameError(), 0);
+	});
+
+	it("reset clears pending codemode parent tracking", () => {
+		const m = new LivelockProgressMonitor();
+		m.recordToolSensors("bash", { command: "false" }, ERR, true, { parentToolCallId: "c1" });
+		m.reset();
+		m.recordToolSensors("codemode", {}, ERR, true, { toolCallId: "c1" });
+		assert.equal(m.getConsecutiveSameError(), 1, "after reset the outer result counts normally");
+	});
+});
+
+describe("v6.28.1: !unverified positive file-mutation matcher", () => {
+	it("unrecognized CLI/read commands do NOT trip !unverified", () => {
+		for (const cmd of ["hc ls", "gh pr view 12", "curl https://example.com", "herdr-app ls", "ketch search foo", "npm install left-pad", "git commit -m x", "mkdir -p dist"]) {
+			const m = new LivelockProgressMonitor();
+			m.recordToolSensors("bash", { command: cmd }, "ok", false);
+			assert.equal(m.hasUnverifiedEdits(), false, cmd);
+		}
+	});
+
+	it("explicit file mutations DO trip !unverified", () => {
+		for (const cmd of ["sed -i 's/a/b/' f.ts", "echo x > a.txt", "echo x >> a.txt", "rm foo.ts", "mv a b", "cp a b", "patch -p1 < fix.patch", "truncate -s 0 f", "dd if=/dev/zero of=f", "git apply p.diff", "git checkout -- f", "git reset --hard", "git stash pop", "cat x | tee out.txt", "perl -i -pe 's/a/b/' f"]) {
+			const m = new LivelockProgressMonitor();
+			m.recordToolSensors("bash", { command: cmd }, "ok", false);
+			assert.equal(m.hasUnverifiedEdits(), true, cmd);
+		}
+	});
+
+	it("quoted arguments and stderr redirects do not false-positive", () => {
+		for (const cmd of ["git log --grep 'rm foo'", "echo err >&2", "npm test 2>&1 | tail -5"]) {
+			const m = new LivelockProgressMonitor();
+			m.recordToolSensors("bash", { command: cmd }, "ok", false);
+			assert.equal(m.hasUnverifiedEdits(), false, cmd);
+		}
+	});
+});
+
+describe("v6.28.1: verification regex gaps", () => {
+	it("node --test / env prefixes / timeout / extra runners clear !unverified", () => {
+		for (const cmd of ["node --test test/foo.test.ts", "node test/foo.test.ts --test", "CI=1 npm test", "NODE_ENV=test vitest", "timeout 30 pytest", "time npm run check", "tsx --test", "deno test", "swift test", "dotnet test", "rspec", "phpunit", "mvn test", "gradle test", "terraform validate", "terraform plan", "zig build", "cd /repo && CI=1 node --test"]) {
+			const m = new LivelockProgressMonitor();
+			m.recordToolSensors("edit", { path: "a.ts" }, "ok", false);
+			assert.equal(m.hasUnverifiedEdits(), true);
+			m.recordToolSensors("bash", { command: cmd }, "pass", false);
+			assert.equal(m.hasUnverifiedEdits(), false, cmd);
+			assert.equal(isVerificationCommand(cmd), true, cmd);
+		}
+	});
+});
+
+describe("v6.28.1: codemode bash JSON exit_code detection", () => {
+	it("exit_code > 0 is a shell error; 0 is not", () => {
+		assert.equal(isShellErrorOutput("bash", '{"output":"fail","exit_code":1}'), true);
+		assert.equal(isShellErrorOutput("bash", '{"output":"ok","exit_code":0}'), false);
+		assert.equal(isShellErrorOutput("bash", '{"exit_code": 2}'), true);
+		assert.equal(isShellErrorOutput("bash", "exit code: 3"), true);
+		assert.equal(isShellErrorOutput("read", '{"exit_code":1}'), false, "non-shell tools unaffected");
+	});
+});
+

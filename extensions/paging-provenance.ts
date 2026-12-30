@@ -9,7 +9,8 @@ import { redactSecrets } from "./secret-scan.ts";
 import { extractTextAndMedia, type FoldedCallArgEntry, type FoldedCallArgField, type PagingMessageLike, type PagingTextBlock } from "./v4-paging.ts";
 
 const MIN_FOLDABLE_CALL_ARG_CHARS = 40;
-const SHELL_ERROR_RE = /\b(?:command exited with code|exit code:)\s+[1-9]\d*\b/i;
+// v6.28.1: also match codemode bash JSON receipts ("exit_code": N > 0).
+const SHELL_ERROR_RE = /\b(?:command exited with code|exit code:)\s+[1-9]\d*\b|"?exit_code"?\s*:\s*[1-9]\d*\b/i;
 const SHELL_TOOLS = new Set(["bash", "powershell", "exec", "shell"]);
 const HSA_TARGET_TOOLS = new Set(["grep", "find", "ls", "glob", "search", "read", "bash", "powershell"]);
 

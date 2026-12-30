@@ -23,6 +23,7 @@ pi.on("tool_result", (event, ctx) => {
 		content?: unknown;
 		isError?: boolean;
 		parentToolCallId?: string;
+		details?: { exitCode?: number };
 	};
 
 	let currentContent: unknown = event.content;
@@ -188,9 +189,18 @@ pi.on("tool_result", (event, ctx) => {
 		: typeof currentContent === "string"
 			? currentContent
 			: "";
-	const isFailedAction = Boolean(evAny.isError) || isShellErrorOutput(event.toolName, resultRawText);
+	// v6.28.1: codemode bash JSON receipts carry details.exitCode (>0 = failure).
+	const isFailedAction =
+		Boolean(evAny.isError) ||
+		isShellErrorOutput(event.toolName, resultRawText) ||
+		(typeof evAny.details?.exitCode === "number" && evAny.details.exitCode > 0);
 	sst.livelockMonitor.recordWriteLikeAction(event.toolName, evAny.input, isFailedAction);
-	sst.livelockMonitor.recordToolSensors(event.toolName, evAny.input, resultRawText, isFailedAction);
+	// callMeta: nested codemode results own the !err×N streak; the outer wrapper
+	// must not wipe/restart it when nested results already reported.
+	sst.livelockMonitor.recordToolSensors(event.toolName, evAny.input, resultRawText, isFailedAction, {
+		toolCallId: tcId,
+		parentToolCallId: evAny.parentToolCallId,
+	});
 	// Count both direct and nested (codemode) edit/write completions so GovMem
 	// fold-candidate staging and session-shutdown milestones work in codemode sessions.
 	if (sst.memStore && !isFailedAction && (event.toolName === "edit" || event.toolName === "write")) {

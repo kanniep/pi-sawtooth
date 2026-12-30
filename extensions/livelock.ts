@@ -86,8 +86,27 @@ export function isMutatingShellCommand(command: string): boolean {
 	return true;
 }
 
+/**
+ * v6.28.1: positive-match file mutations for !unverified. isMutatingShellCommand
+ * stays conservative (unknown = progress) for livelock; the sensor must NOT trip
+ * on unrecognized read/CLI commands (hc ls, gh, curl, ketch, node --test, ...).
+ * Redirects/tee match anywhere; command words are segment-anchored so quoted
+ * arguments (git log --grep "rm") cannot false-positive.
+ */
+const FILE_MUTATION_REDIRECT_RE = /(?:^|[^0-9])>>?(?!&)|\|\s*tee\b/;
+const FILE_MUTATION_CMD_RE =
+	/(?:^|(?:&&|\|\||;|\|)\s*)(?:sed\s+-[a-z]*i|perl\s+-[a-z]*i|(?:rm|mv|cp|patch|truncate|dd)\s|git\s+(?:apply|cherry-pick|revert|checkout|reset|stash\s+pop|merge|rebase)\b)/i;
+export function isFileMutatingShellCommand(command: string): boolean {
+	const trimmed = command.trim();
+	if (!trimmed) return false;
+	return FILE_MUTATION_REDIRECT_RE.test(trimmed) || FILE_MUTATION_CMD_RE.test(trimmed);
+}
+
+// v6.28.1: env-assignment / time / timeout prefixes after segment boundaries;
+// node --test (this repo's runner), tsx --test, deno/swift/dotnet test, rspec,
+// phpunit, mvn/gradle test, terraform validate|plan|test, zig build.
 const VERIFICATION_CMD_RE =
-	/(?:^|(?:&&|\|\||;|\|)\s*)(?:npx\s+|pnpm\s+|yarn\s+|bun\s+)?(?:vitest|jest|pytest|tsc|vue-tsc|eslint|biome|ruff|mypy|pyright|cargo\s+(?:test|check|build|clippy)|go\s+(?:test|build|vet)|bun\s+test|make\s+(?:test|check|lint|build)|(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test|build|lint|check|typecheck)|pi-bolt\s+compile)\b/i;
+	/(?:^|(?:&&|\|\||;|\|)\s*)(?:[A-Z_][A-Z0-9_]*=\S+\s+|time\s+|timeout\s+\S+\s+)*(?:npx\s+|pnpm\s+|yarn\s+|bun\s+)?(?:vitest|jest|pytest|tsc|vue-tsc|eslint|biome|ruff|mypy|pyright|cargo\s+(?:test|check|build|clippy)|go\s+(?:test|build|vet)|bun\s+test|make\s+(?:test|check|lint|build)|(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test|build|lint|check|typecheck)|pi-bolt\s+compile|node\s+(?:[^\s;&|]*\s+)?--test|tsx\s+--test|deno\s+test|swift\s+test|dotnet\s+test|rspec|phpunit|mvn\s+test|gradle\s+test|terraform\s+(?:validate|plan|test)|zig\s+build)\b/i;
 
 /** True when a shell command is a test/build/typecheck/lint verification run (segment-anchored). */
 export function isVerificationCommand(command: string): boolean {
@@ -122,6 +141,11 @@ export class LivelockProgressMonitor {
 	private unverifiedEdits = false;
 	private lastErrorHash: string | null = null;
 	private consecutiveSameError = 0;
+	/** v6.28.1: codemode parents that already reported nested tool_results — the
+	 *  error streak belongs to the nested results; the outer wrapper (caught
+	 *  success OR thrown "Script failed") must not wipe/restart it. Bounded;
+	 *  entries deleted when the outer result lands. */
+	private codemodeParentsWithNested = new Set<string>();
 
 	public reset(): void {
 		this.seenOutputHashes.clear();
@@ -138,6 +162,7 @@ export class LivelockProgressMonitor {
 		this.unverifiedEdits = false;
 		this.lastErrorHash = null;
 		this.consecutiveSameError = 0;
+		this.codemodeParentsWithNested.clear();
 	}
 
 	/** Clear active loop-breaker state when the user intervenes with a new prompt. */
@@ -187,27 +212,39 @@ export class LivelockProgressMonitor {
 
 	/**
 	 * Zero-bloat sensors fed from every tool_result (including nested codemode calls):
-	 * 1. unverifiedEdits — set on successful edit/write/mutating shell; cleared only by a
-	 *    successful verification command (failed verification keeps it sticky).
+	 * 1. unverifiedEdits — set on successful edit/write or file-mutating shell; cleared
+	 *    only by a successful verification command (failed verification keeps it sticky).
 	 * 2. consecutiveSameError — streak of identical normalized error payloads; any success
 	 *    resets to 0, a different error restarts the streak at 1.
+	 * v6.28.1: nested codemode tool_results own the error streak — the outer codemode
+	 * wrapper (caught success OR thrown "Script failed") is skipped when its call already
+	 * reported nested results; a pure script error (no nested calls) still counts.
 	 */
 	public recordToolSensors(
 		toolName: string,
 		input: Record<string, unknown> | undefined,
 		rawText: string,
 		isFailed: boolean,
+		callMeta?: { toolCallId?: string; parentToolCallId?: string },
 	): void {
-		if (!isFailed) {
-			this.consecutiveSameError = 0;
-			this.lastErrorHash = null;
-		} else {
-			const h = shortHash(normalizePayloadForHash(rawText));
-			this.consecutiveSameError = h === this.lastErrorHash ? this.consecutiveSameError + 1 : 1;
-			this.lastErrorHash = h;
+		const t = toolName.trim().toLowerCase();
+		if (callMeta?.parentToolCallId) addBounded(this.codemodeParentsWithNested, callMeta.parentToolCallId);
+		const outerCodemodeHadNested =
+			t === "codemode" &&
+			!callMeta?.parentToolCallId &&
+			!!callMeta?.toolCallId &&
+			this.codemodeParentsWithNested.delete(callMeta.toolCallId);
+		if (!outerCodemodeHadNested) {
+			if (!isFailed) {
+				this.consecutiveSameError = 0;
+				this.lastErrorHash = null;
+			} else {
+				const h = shortHash(normalizePayloadForHash(rawText));
+				this.consecutiveSameError = h === this.lastErrorHash ? this.consecutiveSameError + 1 : 1;
+				this.lastErrorHash = h;
+			}
 		}
 		if (isFailed) return;
-		const t = toolName.trim().toLowerCase();
 		const cmd =
 			(t === "bash" || t === "powershell") && typeof input?.command === "string" ? input.command : null;
 		// Verification wins over mutation (npm run test also matches MUTATION_OP_RE).
@@ -216,7 +253,9 @@ export class LivelockProgressMonitor {
 			return;
 		}
 		// Codemode mutations/verifications arrive as nested edit/write/bash tool_results.
-		if (t === "edit" || t === "write" || (cmd !== null && isMutatingShellCommand(cmd))) {
+		// v6.28.1: positive-match file mutations only — unknown CLI/read commands
+		// (hc ls, gh, curl, ketch, ...) must not trip !unverified.
+		if (t === "edit" || t === "write" || (cmd !== null && isFileMutatingShellCommand(cmd))) {
 			this.unverifiedEdits = true;
 		}
 	}
