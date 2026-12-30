@@ -207,6 +207,10 @@ export interface FormatMeterOptions {
 	effectiveTargetTokens?: number;
 	/** Force over-soft state when online ski-rental trigger fires below static threshold. */
 	forceOverSoft?: boolean;
+	/** Sensor: successful edits not yet verified (appends ` !unverified`; 0 tokens when false). */
+	unverifiedEdits?: boolean;
+	/** Sensor: consecutive identical tool-error streak (appends ` !err×N` only when >= 2). */
+	consecutiveSameError?: number;
 }
 export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOptions | string): string {
 	const resolved: FormatMeterOptions =
@@ -215,6 +219,9 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 	if (resolved.idSpan) {
 		line = line.replace(/^(\[m\] t\d+)/, `$1 #${resolved.idSpan[0]}..${resolved.idSpan[1]}`);
 	}
+	// Sensors append only when tripped — healthy turns stay byte-identical (0 extra tokens).
+	if (resolved.unverifiedEdits) line += " !unverified";
+	if ((resolved.consecutiveSameError ?? 0) >= 2) line += ` !err×${resolved.consecutiveSameError}`;
 	const ratio = getContextFillRatio(meta);
 	const pct = formatFillPercent(ratio);
 	if (!pct || !meta.contextWindow || meta.contextWindow <= 0) return line;

@@ -86,6 +86,14 @@ export function isMutatingShellCommand(command: string): boolean {
 	return true;
 }
 
+const VERIFICATION_CMD_RE =
+	/(?:^|(?:&&|\|\||;|\|)\s*)(?:npx\s+|pnpm\s+|yarn\s+|bun\s+)?(?:vitest|jest|pytest|tsc|vue-tsc|eslint|biome|ruff|mypy|pyright|cargo\s+(?:test|check|build|clippy)|go\s+(?:test|build|vet)|bun\s+test|make\s+(?:test|check|lint|build)|(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test|build|lint|check|typecheck)|pi-bolt\s+compile)\b/i;
+
+/** True when a shell command is a test/build/typecheck/lint verification run (segment-anchored). */
+export function isVerificationCommand(command: string): boolean {
+	return VERIFICATION_CMD_RE.test(command.trim());
+}
+
 export function normalizePayloadForHash(rawText: string): string {
 	if (!rawText) return "";
 	const kept: string[] = [];
@@ -110,6 +118,10 @@ export class LivelockProgressMonitor {
 	private reliefUntilTurn: number | null = null;
 	private breakerGraceUntilTurn: number | null = null;
 	private livelockBreakerActive = false;
+	// Zero-bloat sensors (O(1) state; surfaced on [m] only when tripped).
+	private unverifiedEdits = false;
+	private lastErrorHash: string | null = null;
+	private consecutiveSameError = 0;
 
 	public reset(): void {
 		this.seenOutputHashes.clear();
@@ -123,12 +135,18 @@ export class LivelockProgressMonitor {
 		this.reliefUntilTurn = null;
 		this.breakerGraceUntilTurn = null;
 		this.livelockBreakerActive = false;
+		this.unverifiedEdits = false;
+		this.lastErrorHash = null;
+		this.consecutiveSameError = 0;
 	}
 
 	/** Clear active loop-breaker state when the user intervenes with a new prompt. */
 	public recordUserPrompt(): void {
 		this.livelockBreakerActive = false;
 		this.consecutiveStalledEpochs = 0;
+		this.lastErrorHash = null;
+		this.consecutiveSameError = 0;
+		// unverifiedEdits is sticky across user prompts until a verification pass.
 	}
 
 	/** Record a tool output payload; returns true if it carried unseen content. */
@@ -165,6 +183,50 @@ export class LivelockProgressMonitor {
 			this.livelockBreakerActive = false;
 		}
 		return isNew;
+	}
+
+	/**
+	 * Zero-bloat sensors fed from every tool_result (including nested codemode calls):
+	 * 1. unverifiedEdits — set on successful edit/write/mutating shell; cleared only by a
+	 *    successful verification command (failed verification keeps it sticky).
+	 * 2. consecutiveSameError — streak of identical normalized error payloads; any success
+	 *    resets to 0, a different error restarts the streak at 1.
+	 */
+	public recordToolSensors(
+		toolName: string,
+		input: Record<string, unknown> | undefined,
+		rawText: string,
+		isFailed: boolean,
+	): void {
+		if (!isFailed) {
+			this.consecutiveSameError = 0;
+			this.lastErrorHash = null;
+		} else {
+			const h = shortHash(normalizePayloadForHash(rawText));
+			this.consecutiveSameError = h === this.lastErrorHash ? this.consecutiveSameError + 1 : 1;
+			this.lastErrorHash = h;
+		}
+		if (isFailed) return;
+		const t = toolName.trim().toLowerCase();
+		const cmd =
+			(t === "bash" || t === "powershell") && typeof input?.command === "string" ? input.command : null;
+		// Verification wins over mutation (npm run test also matches MUTATION_OP_RE).
+		if (cmd !== null && isVerificationCommand(cmd)) {
+			this.unverifiedEdits = false;
+			return;
+		}
+		// Codemode mutations/verifications arrive as nested edit/write/bash tool_results.
+		if (t === "edit" || t === "write" || (cmd !== null && isMutatingShellCommand(cmd))) {
+			this.unverifiedEdits = true;
+		}
+	}
+
+	public hasUnverifiedEdits(): boolean {
+		return this.unverifiedEdits;
+	}
+
+	public getConsecutiveSameError(): number {
+		return this.consecutiveSameError;
 	}
 
 	/** Evaluate progress at a compaction epoch boundary (fold, emergency sweep, or session_compact). */

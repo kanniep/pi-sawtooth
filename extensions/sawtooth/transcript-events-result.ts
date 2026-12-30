@@ -190,6 +190,7 @@ pi.on("tool_result", (event, ctx) => {
 			: "";
 	const isFailedAction = Boolean(evAny.isError) || isShellErrorOutput(event.toolName, resultRawText);
 	sst.livelockMonitor.recordWriteLikeAction(event.toolName, evAny.input, isFailedAction);
+	sst.livelockMonitor.recordToolSensors(event.toolName, evAny.input, resultRawText, isFailedAction);
 	// Count both direct and nested (codemode) edit/write completions so GovMem
 	// fold-candidate staging and session-shutdown milestones work in codemode sessions.
 	if (sst.memStore && !isFailedAction && (event.toolName === "edit" || event.toolName === "write")) {

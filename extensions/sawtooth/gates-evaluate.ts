@@ -140,6 +140,8 @@ export function evaluateTurnEndStatus(sst: SawtoothState,
 		effectiveHardGateTokens: bud.hardGateTokens,
 		effectiveTargetTokens: bud.targetPostPruneTokens,
 		forceOverSoft: skiTriggered,
+		unverifiedEdits: sst.livelockMonitor.hasUnverifiedEdits(),
+		consecutiveSameError: sst.livelockMonitor.getConsecutiveSameError(),
 	});
 	if (
 		!overSoft &&

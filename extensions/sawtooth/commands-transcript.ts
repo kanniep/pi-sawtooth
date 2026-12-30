@@ -29,7 +29,7 @@ pi.registerCommand("transcript", {
 						`Transcript [${modeTag}]: ${m.transcriptPath}`,
 						`Entries: ${active.length} active (${m.getLogRecordCount()} lines) · edits: ${m.meta.transcriptEdits} · reverts: ${m.meta.transcriptReverts} · turns>=15%: ${sst.turnsOverSoftBudget}/${OVER_BUDGET_GRACE_TURNS}`,
 						`Telemetry: ${formatFullMeterLine(m.meta)}`,
-						`Model meter: ${formatMeterWithFill(m.meta, { idSpan, turnsOverSoftBudget: sst.turnsOverSoftBudget })}`,
+						`Model meter: ${formatMeterWithFill(m.meta, { idSpan, turnsOverSoftBudget: sst.turnsOverSoftBudget, unverifiedEdits: sst.livelockMonitor.hasUnverifiedEdits(), consecutiveSameError: sst.livelockMonitor.getConsecutiveSameError() })}`,
 					].join("\n"),
 					"info",
 				);

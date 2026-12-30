@@ -25,6 +25,7 @@ pi.on("session_start", (_event, ctx) => {
 	sst.recordStore = null;
 	sst.recordStoreKey = null;
 	sst.lcpMeter.reset();
+	sst.livelockMonitor.reset();
 	resetGateState(sst);
 	// Always attempt the persisted-state load: a fresh process continuing a session
 	// fires reason "startup" (not "resume"/"reload"), and skipping the disk load there
