@@ -301,6 +301,17 @@ function adoptRewrittenRemote(home: string, remoteBranch: string, preserve: Read
 }
 
 /**
+ * v6.28.3: push-race rejections worth retrying — non-fast-forward (another
+ * machine pushed between fetch and push) AND GitHub's concurrent ref-lock
+ * rejection ("cannot lock ref ... is at ... but expected ...", "stale info",
+ * "failed to lock") seen when a whole fleet reloads at once. Auth/network/hook
+ * errors are NOT retryable. Shared by the fg regex and the bg grep -Ei.
+ */
+export const PUSH_RACE_PATTERN = "non-fast-forward|fetch first|cannot lock ref|stale info|failed to lock";
+const PUSH_RACE_RE = new RegExp(PUSH_RACE_PATTERN, "i");
+const PUSH_RETRIES = 2;
+
+/**
  * v6.28.2: on multi-agent hosts another live agent may archive/edit tracked
  * memory files while our fetch/push is in flight. Commit newly-arrived
  * .gitignore/memories changes before rebasing so rebase never aborts with
@@ -397,20 +408,20 @@ export function syncMemoryNow(home = memoryStoreHome()): MemorySyncResult {
 		}
 		const targetRef = remoteBranch ?? branch;
 		let pushRes = runGit(home, ["push", "--quiet", "-u", "origin", "HEAD:" + targetRef], 20_000);
-		if (!pushRes.ok && remoteBranch && /non-fast-forward|fetch first/i.test(pushRes.stderr)) {
-			// v6.22: another machine pushed between our fetch and push. One bounded
-			// fetch+rebase+push retry so a benign multi-machine race self-heals now
-			// instead of surfacing a ✗ sync footer until the next trigger.
-			if (runGit(home, ["fetch", "--quiet", "origin"], 20_000).ok) {
-				commitConcurrentHostChanges(home);
-				const rb = runGit(home, ["rebase", "--autostash", "-X", "ours", "origin/" + remoteBranch]);
-				if (rb.ok) {
-					pulled = true;
-					pushRes = runGit(home, ["push", "--quiet", "-u", "origin", "HEAD:" + targetRef], 20_000);
-				} else {
-					runGit(home, ["rebase", "--abort"]);
-				}
+		// v6.22/v6.28.3: another machine pushed, or a simultaneous fleet reload
+		// holds GitHub's ref lock. Up to PUSH_RETRIES bounded fetch + concurrent-
+		// commit + rebase --autostash + push retries; 1s settle before retry #2.
+		for (let attempt = 1; !pushRes.ok && remoteBranch && attempt <= PUSH_RETRIES && PUSH_RACE_RE.test(pushRes.stderr); attempt++) {
+			if (attempt === 2) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+			if (!runGit(home, ["fetch", "--quiet", "origin"], 20_000).ok) break;
+			commitConcurrentHostChanges(home);
+			const rb = runGit(home, ["rebase", "--autostash", "-X", "ours", "origin/" + remoteBranch]);
+			if (!rb.ok) {
+				runGit(home, ["rebase", "--abort"]);
+				break;
 			}
+			pulled = true;
+			pushRes = runGit(home, ["push", "--quiet", "-u", "origin", "HEAD:" + targetRef], 20_000);
 		}
 		if (!pushRes.ok) {
 			writeSyncStamp(home, { ok: false, mode: "manual", committed, pulled, error: pushRes.stderr });
@@ -453,14 +464,24 @@ export function triggerBackgroundMemorySync(mode: "pull" | "push", home = memory
 					'if [ "$OK" = "true" ]; then',
 					'if git push --quiet -u origin "HEAD:$BR" >/dev/null 2>.sync.err; then',
 					"  PUSHED=true",
-					"elif grep -Eq 'non-fast-forward|fetch first' .sync.err 2>/dev/null \\",
-					"  && git fetch --quiet origin 2>>.sync.err \\",
-					'  && { commit_dirty; git -c commit.gpgsign=false rebase --autostash -X ours "origin/$BR" >/dev/null 2>>.sync.err; } \\',
-					'  && git push --quiet -u origin "HEAD:$BR" >/dev/null 2>.sync.err; then',
-					"  PUSHED=true; PULLED=true",
 					"else",
-					"  git rebase --abort >/dev/null 2>&1 || true",
-					"  OK=false",
+					// v6.28.3: up to 2 bounded retries on push-race rejections (non-ff AND
+					// GitHub concurrent ref-lock); 1s settle before retry #2 so simultaneous
+					// fleet reloads converge. Auth/network/hook errors fail fast.
+					"  TRY=0",
+					"  while [ \"$TRY\" -lt 2 ] && grep -Eiq '" + PUSH_RACE_PATTERN + "' .sync.err 2>/dev/null; do",
+					"    TRY=$((TRY+1))",
+					'    if [ "$TRY" = 2 ]; then sleep 1; fi',
+					'    if git fetch --quiet origin 2>>.sync.err \\',
+					'      && { commit_dirty; git -c commit.gpgsign=false rebase --autostash -X ours "origin/$BR" >/dev/null 2>>.sync.err; }; then',
+					"      PULLED=true",
+					'      if git push --quiet -u origin "HEAD:$BR" >/dev/null 2>.sync.err; then PUSHED=true; break; fi',
+					"    else",
+					"      git rebase --abort >/dev/null 2>&1 || true",
+					"      break",
+					"    fi",
+					"  done",
+					'  if [ "$PUSHED" != "true" ]; then OK=false; fi',
 					"fi",
 					"fi",
 				].join("\n")
