@@ -1,0 +1,139 @@
+{
+  "fixture": "test/fixtures/hindcast-real-v3.jsonl",
+  "turns": 94,
+  "workloadSteps": 72,
+  "models": [
+    "qwen4-max",
+    "gemini-3.1-pro-preview",
+    "gemini-4-carbon"
+  ],
+  "seeds": 5,
+  "winner": "mask=none|trig=opportunistic|ckpt=1",
+  "winnerKnobs": {
+    "mask": "none",
+    "trigger": "opportunistic",
+    "checkpoint": true
+  },
+  "aggregates": [
+    {
+      "policy": "baseline-none",
+      "runs": 15,
+      "meanCostUsd": 1.4739999999999998,
+      "meanCostPerStep": 0.020479999999999998,
+      "crossModelCostPerStep": 0.020479999999999998,
+      "ciCostPerStep": 0.00432480160315669,
+      "meanHallucPct": 0,
+      "meanElongPct": 0,
+      "meanHitPct": 97.32666666666664,
+      "meanPeakK": 126.62153333333332,
+      "meanRecalls": 0,
+      "meanFolds": 0,
+      "spontaneousMisses": 7,
+      "wire": 0
+    },
+    {
+      "policy": "masking-only",
+      "runs": 15,
+      "meanCostUsd": 2.3006,
+      "meanCostPerStep": 0.03195333333333334,
+      "crossModelCostPerStep": 0.031953333333333334,
+      "ciCostPerStep": 0.007855847538688052,
+      "meanHallucPct": 0,
+      "meanElongPct": 0,
+      "meanHitPct": 92.36666666666669,
+      "meanPeakK": 154.68053333333333,
+      "meanRecalls": 0,
+      "meanFolds": 0,
+      "spontaneousMisses": 7,
+      "wire": 0
+    },
+    {
+      "policy": "reactive-15pct",
+      "runs": 15,
+      "meanCostUsd": 1.2304000000000002,
+      "meanCostPerStep": 0.01708666666666667,
+      "crossModelCostPerStep": 0.017086666666666667,
+      "ciCostPerStep": 0.0035321388068861492,
+      "meanHallucPct": 90.5,
+      "meanElongPct": 0,
+      "meanHitPct": 90.59333333333333,
+      "meanPeakK": 70.663,
+      "meanRecalls": 0,
+      "meanFolds": 3,
+      "spontaneousMisses": 7,
+      "wire": 0
+    },
+    {
+      "policy": "opportunistic-v2",
+      "runs": 15,
+      "meanCostUsd": 1.2215333333333334,
+      "meanCostPerStep": 0.016973333333333333,
+      "crossModelCostPerStep": 0.016973333333333333,
+      "ciCostPerStep": 0.0036760652974493135,
+      "meanHallucPct": 92.22666666666667,
+      "meanElongPct": 0,
+      "meanHitPct": 89.51333333333334,
+      "meanPeakK": 66.49073333333332,
+      "meanRecalls": 0,
+      "meanFolds": 4.066666666666666,
+      "spontaneousMisses": 7,
+      "wire": 0
+    },
+    {
+      "policy": "lazy-gate-hugger",
+      "runs": 15,
+      "meanCostUsd": 1.3152000000000001,
+      "meanCostPerStep": 0.01826,
+      "crossModelCostPerStep": 0.01826,
+      "ciCostPerStep": 0.003818818162730454,
+      "meanHallucPct": 88.90000000000002,
+      "meanElongPct": 0,
+      "meanHitPct": 91.91333333333331,
+      "meanPeakK": 85.00393333333335,
+      "meanRecalls": 0,
+      "meanFolds": 2.6666666666666665,
+      "spontaneousMisses": 7,
+      "wire": 0
+    },
+    {
+      "policy": "mask=none|trig=opportunistic|ckpt=1",
+      "runs": 15,
+      "meanCostUsd": 1.2175333333333334,
+      "meanCostPerStep": 0.016919999999999998,
+      "crossModelCostPerStep": 0.01692,
+      "ciCostPerStep": 0.0036922392988537455,
+      "meanHallucPct": 0,
+      "meanElongPct": 0,
+      "meanHitPct": 88.68,
+      "meanPeakK": 62.1548,
+      "meanRecalls": 0,
+      "meanFolds": 4.4,
+      "spontaneousMisses": 7,
+      "wire": 0
+    }
+  ],
+  "pairedVsBaselineNone": {
+    "n": 15,
+    "meanPct": -16.708035919486775,
+    "medianPct": -12.191582002902754,
+    "ci95Pct": 4.022778864405355
+  },
+  "bestArchetype": "opportunistic-v2",
+  "pairedVsBestArchetype": {
+    "n": 15,
+    "meanPct": -0.49145623756882034,
+    "medianPct": -0.1684919966301602,
+    "ci95Pct": 0.24240559382961172
+  },
+  "winnerWireIssues": 0,
+  "verdict": {
+    "costWinTransfers": true,
+    "beatsBestArchetype": true,
+    "recommendPort": true
+  },
+  "limitations": [
+    "single real recorded session (94 turns); paired seeds give CI on this workload, not a multi-session population",
+    "recorded stream is post-paging (captured under a curation policy); counterfactual re-curation, not original unpaged cost",
+    "artifact locality derived from tool-arg recurrence; hallucination/re-read telemetry indicative, cost primary"
+  ]
+}

@@ -7,7 +7,7 @@
  *
  * Cost = $0, LLM variance = 0%.
  */
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -23,6 +23,7 @@ import {
 	type CallCacheSample,
 	type DeadSegmentStep,
 } from "./metrics.ts";
+import { loadRealHindcastTurns, REAL_HINDCAST_FIXTURE, type ReplayTurn } from "./replay-traces.ts";
 
 interface ProviderRegime {
 	name: string;
@@ -40,61 +41,6 @@ const REGIMES: ProviderRegime[] = [
 	{ name: "DeepSeek-v4.1 (LCP 0.02x/1.0x, 128k)", contextWindow: 128_000, cacheReadRatio: 0.02, cacheWriteMultiplier: 1.0, headSnapshotCache: false, inputPricePerM: 0.28 },
 	{ name: "Gemini-4-Neon (HeadSnap 0.05x, 1M)", contextWindow: 1_048_576, cacheReadRatio: 0.05, cacheWriteMultiplier: 1.0, headSnapshotCache: true, inputPricePerM: 2.0 },
 ];
-
-interface ReplayTurn {
-	messages: PagingMessageLike[];
-	toolInputs: Record<string, Record<string, unknown>>;
-	outputTokens: number;
-}
-
-function loadRealHindcastTurns(fixturePath: string): ReplayTurn[] {
-	const raw = readFileSync(fixturePath, "utf8").split("\n").filter(Boolean);
-	const turns: ReplayTurn[] = [];
-	let cur: PagingMessageLike[] = [];
-	let curInputs: Record<string, Record<string, unknown>> = {};
-	const callArgsById = new Map<string, Record<string, unknown>>();
-	let toolSeq = 0;
-	for (const line of raw) {
-		let rec: Record<string, unknown>;
-		try {
-			rec = JSON.parse(line) as Record<string, unknown>;
-		} catch {
-			continue;
-		}
-		if (rec.type !== "message" || !rec.message || typeof rec.message !== "object") continue;
-		const m = rec.message as Record<string, unknown>;
-		const role = typeof m.role === "string" ? m.role : "";
-		if (role !== "user" && role !== "assistant" && role !== "toolResult") continue;
-		if (role === "assistant" && Array.isArray(m.content)) {
-			for (const blk of m.content as Array<Record<string, unknown>>) {
-				if (blk && blk.type === "toolCall" && typeof blk.id === "string") {
-					const args = blk.arguments && typeof blk.arguments === "object" ? (blk.arguments as Record<string, unknown>) : { callId: blk.id };
-					callArgsById.set(blk.id, args);
-				}
-			}
-		}
-		const tcId = typeof m.toolCallId === "string" ? m.toolCallId : role === "toolResult" ? `real_tc_${++toolSeq}` : undefined;
-		const msg: PagingMessageLike = {
-			role,
-			content: m.content,
-			toolCallId: tcId,
-			toolName: typeof m.toolName === "string" ? m.toolName : role === "toolResult" ? "tool" : undefined,
-			isError: m.isError === true,
-		};
-		if (tcId) curInputs[tcId] = callArgsById.get(tcId) ?? { path: `call_${tcId}` };
-		cur.push(msg);
-		if (role === "assistant") {
-			const usage = (m.usage ?? {}) as { output?: number };
-			turns.push({ messages: cur, toolInputs: curInputs, outputTokens: Math.max(200, usage.output ?? 600) });
-			cur = [];
-			curInputs = {};
-		}
-	}
-	if (cur.length > 0 && turns.length > 0) {
-		turns[turns.length - 1]!.messages.push(...cur);
-	}
-	return turns;
-}
 
 function buildToolHeavyCodingTurns(turnCount: number, seed = 42): ReplayTurn[] {
 	let s = seed >>> 0;
@@ -433,7 +379,7 @@ if (corpusIdx >= 0 && process.argv[corpusIdx + 1]) {
 }
 
 const asJson = process.argv.includes("--json");
-const realTurns = loadRealHindcastTurns("test/fixtures/hindcast-real-v3.jsonl");
+const realTurns = loadRealHindcastTurns(REAL_HINDCAST_FIXTURE);
 const toolHeavy120 = buildToolHeavyCodingTurns(120, 42);
 const toolHeavy40 = buildToolHeavyCodingTurns(40, 7);
 
