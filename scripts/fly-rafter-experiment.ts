@@ -7,13 +7,8 @@
 import { writeFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { runSimulation } from "./sim-run.ts";
-import {
-	buildLongHorizonCodingWorkload,
-	buildTierCliffWorkload,
-	buildMultiModelChaosWorkload,
-	type AgentPolicyName,
-	type WorkloadStep,
-} from "./sim-workloads.ts";
+import { type AgentPolicyName } from "./sim-workloads.ts";
+import { SCENARIOS, seedFor, toComboRun } from "./fly-rafter-scenarios.ts";
 import {
 	enumerateCombos,
 	comboId,
@@ -33,29 +28,7 @@ const seeds = seedsIdx >= 0 ? Number(argv[seedsIdx + 1]) : fast ? 1 : 5;
 const outIdx = argv.indexOf("--out");
 const outPath = outIdx >= 0 ? argv[outIdx + 1]! : "doc/fly-rafter-combination-results.json";
 
-interface ScenarioCfg { id: string; steps: number; model: string; build: (n: number, m: string) => WorkloadStep[]; }
-const SCENARIOS: ScenarioCfg[] = [
-	{ id: "long-horizon-coding", steps: 240, model: "qwen4-max", build: buildLongHorizonCodingWorkload },
-	{ id: "tier-cliff", steps: 170, model: "gemini-3.1-pro-preview", build: buildTierCliffWorkload },
-	{ id: "multi-model-chaos", steps: 130, model: "gemini-4-carbon", build: buildMultiModelChaosWorkload },
-];
 const ARCHETYPES: AgentPolicyName[] = ["baseline-none", "masking-only", "reactive-15pct", "opportunistic-v2", "lazy-gate-hugger"];
-
-function toComboRun(id: string, scenario: string, seed: number, t: Awaited<ReturnType<typeof runSimulation>>): ComboRun {
-	return {
-		combo: id,
-		scenario,
-		seed,
-		costUsd: t.totalCostUsd,
-		costPerTaskStepUsd: t.costPerTaskStepUsd,
-		elongationPct: t.elongationPct,
-		cacheHitPct: t.cacheHitPct,
-		peakRealCtx: t.peakRealCtx,
-		recallCalls: t.recallCalls,
-		wireIssueCount: t.wireIssues.length,
-		hallucinationRatePct: t.summaryHallucinationRatePct,
-	};
-}
 
 const mean = (xs: number[]) => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0;
 
@@ -73,7 +46,7 @@ async function main(): Promise<void> {
 	for (const sc of SCENARIOS) {
 		const workload = sc.build(sc.steps, sc.model);
 		for (let i = 0; i < seeds; i++) {
-			const seed = 1337 + i * 7919;
+			const seed = seedFor(i);
 			for (const arch of ARCHETYPES) {
 				const t = await runSimulation({ scenario: "custom", policy: arch, steps: workload, initialModel: sc.model, seed, informationLoss: true });
 				push(toComboRun(arch, sc.id, seed, t));

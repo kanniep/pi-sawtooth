@@ -28,8 +28,10 @@ export const DEFAULT_KNOBS: FlyRafterKnobs = { mask: "outlier", trigger: "opport
 
 // Fraction of working-set reReads served from a warm projection checkpoint rather
 // than a full-log re-read recovery turn. Modeling assumption calibrated from the
-// fly-rafter projection-cache postmortem; sensitivity-swept in the experiment.
+// fly-rafter projection-cache postmortem; sensitivity-swept by
+// scripts/fly-rafter-sensitivity.ts (Phase A) over SERVE_FRACS.
 export const CHECKPOINT_SERVE_FRAC = 0.5;
+export const SERVE_FRACS: readonly number[] = [0.25, 0.5, 0.75, 1.0];
 
 export const MASK_STRATEGIES: readonly MaskStrategy[] = ["none", "outlier", "pure-stub"];
 export const FOLD_TRIGGERS: readonly FoldTrigger[] = ["reactive", "opportunistic", "lazy-gate"];
@@ -47,8 +49,12 @@ export function triggerFires(trigger: FoldTrigger, s: ParsedMeterSignal): boolea
 }
 
 // True when a warm projection checkpoint serves this reRead (no recovery turn).
-export function checkpointServes(checkpoint: boolean, rng: () => number): boolean {
-	return checkpoint && rng() < CHECKPOINT_SERVE_FRAC;
+// serveFrac defaults to CHECKPOINT_SERVE_FRAC; an explicit fraction lets the
+// sensitivity sweep vary checkpoint warmth without touching the knob grid.
+// The RNG is consumed whenever checkpoint is enabled (even at serveFrac=0) so
+// paired runs at different fractions stay aligned on the same seed.
+export function checkpointServes(checkpoint: boolean, rng: () => number, serveFrac: number = CHECKPOINT_SERVE_FRAC): boolean {
+	return checkpoint && rng() < serveFrac;
 }
 
 export function comboId(k: FlyRafterKnobs): string {

@@ -1,0 +1,210 @@
+{
+  "seeds": 9,
+  "scenarios": [
+    "long-horizon-coding",
+    "tier-cliff",
+    "multi-model-chaos"
+  ],
+  "bestKnobs": {
+    "mask": "none",
+    "trigger": "opportunistic",
+    "checkpoint": true
+  },
+  "wireTotal": 0,
+  "serveFrac": {
+    "ranked": [
+      {
+        "combo": "serve=1",
+        "runs": 27,
+        "meanCostUsd": 2.3640000000000003,
+        "ciCostUsd": 0.18667524236711336,
+        "meanCostPerStepUsd": 0.014666666666666665,
+        "meanElongPct": 0,
+        "meanHitPct": 89.8185185185185,
+        "meanPeakK": 63.7867037037037,
+        "meanRecalls": 0.037037037037037035,
+        "meanHallucinationPct": 0,
+        "wireIssues": 0,
+        "crossScenarioCostPerStep": 0.014666666666666666
+      },
+      {
+        "combo": "serve=0.75",
+        "runs": 27,
+        "meanCostUsd": 2.3939259259259256,
+        "ciCostUsd": 0.1966017880428456,
+        "meanCostPerStepUsd": 0.014866666666666665,
+        "meanElongPct": 0.8444444444444446,
+        "meanHitPct": 89.75185185185182,
+        "meanPeakK": 63.836814814814815,
+        "meanRecalls": 0.3333333333333333,
+        "meanHallucinationPct": 0,
+        "wireIssues": 0,
+        "crossScenarioCostPerStep": 0.014866666666666667
+      },
+      {
+        "combo": "serve=0.5",
+        "runs": 27,
+        "meanCostUsd": 2.411407407407407,
+        "ciCostUsd": 0.19694267251529174,
+        "meanCostPerStepUsd": 0.014959259259259262,
+        "meanElongPct": 1.6851851851851842,
+        "meanHitPct": 89.74444444444443,
+        "meanPeakK": 63.903,
+        "meanRecalls": 0.4444444444444444,
+        "meanHallucinationPct": 0,
+        "wireIssues": 0,
+        "crossScenarioCostPerStep": 0.014959259259259257
+      },
+      {
+        "combo": "serve=0.25",
+        "runs": 27,
+        "meanCostUsd": 2.448259259259259,
+        "ciCostUsd": 0.20278342322620502,
+        "meanCostPerStepUsd": 0.01521851851851852,
+        "meanElongPct": 2.4407407407407398,
+        "meanHitPct": 89.59629629629629,
+        "meanPeakK": 63.81318518518518,
+        "meanRecalls": 0.5925925925925926,
+        "meanHallucinationPct": 0,
+        "wireIssues": 0,
+        "crossScenarioCostPerStep": 0.01521851851851852
+      }
+    ],
+    "deltaVsHalf": [
+      {
+        "frac": "serve=1",
+        "meanDeltaPct": -1.8114398709921506,
+        "ci95Pct": 0.8344404227358468,
+        "significant": true,
+        "n": 27
+      },
+      {
+        "frac": "serve=0.75",
+        "meanDeltaPct": -0.744802563511393,
+        "ci95Pct": 0.5715315855045098,
+        "significant": true,
+        "n": 27
+      },
+      {
+        "frac": "serve=0.25",
+        "meanDeltaPct": 1.4970307105964713,
+        "ci95Pct": 1.3317168279411622,
+        "significant": true,
+        "n": 27
+      }
+    ]
+  },
+  "groundedArchetypes": [
+    {
+      "archetype": "reactive-15pct",
+      "placeholder": {
+        "combo": "reactive-15pct|placeholder",
+        "runs": 27,
+        "meanCostUsd": 2.6016296296296297,
+        "ciCostUsd": 0.20707110226567385,
+        "meanCostPerStepUsd": 0.016140740740740737,
+        "meanElongPct": 2.9444444444444438,
+        "meanHitPct": 91.88148148148149,
+        "meanPeakK": 77.09248148148147,
+        "meanRecalls": 1.2592592592592593,
+        "meanHallucinationPct": 45.16666666666668,
+        "wireIssues": 0,
+        "crossScenarioCostPerStep": 0.01614074074074074
+      },
+      "grounded": {
+        "combo": "reactive-15pct|grounded",
+        "runs": 27,
+        "meanCostUsd": 2.598222222222222,
+        "ciCostUsd": 0.2071633713164436,
+        "meanCostPerStepUsd": 0.016111111111111107,
+        "meanElongPct": 2.9444444444444438,
+        "meanHitPct": 91.87407407407406,
+        "meanPeakK": 77.02966666666667,
+        "meanRecalls": 1.2592592592592593,
+        "meanHallucinationPct": 0,
+        "wireIssues": 0,
+        "crossScenarioCostPerStep": 0.016111111111111107
+      },
+      "costDelta": {
+        "meanDeltaPct": -0.140454691587551,
+        "ci95Pct": 0.05940691442379175,
+        "significant": true,
+        "n": 27
+      }
+    },
+    {
+      "archetype": "opportunistic-v2",
+      "placeholder": {
+        "combo": "opportunistic-v2|placeholder",
+        "runs": 27,
+        "meanCostUsd": 2.791777777777778,
+        "ciCostUsd": 0.251310242430024,
+        "meanCostPerStepUsd": 0.017374074074074073,
+        "meanElongPct": 2.151851851851851,
+        "meanHitPct": 91.83703703703705,
+        "meanPeakK": 90.10137037037036,
+        "meanRecalls": 1.1481481481481481,
+        "meanHallucinationPct": 42.83333333333332,
+        "wireIssues": 0,
+        "crossScenarioCostPerStep": 0.017374074074074073
+      },
+      "grounded": {
+        "combo": "opportunistic-v2|grounded",
+        "runs": 27,
+        "meanCostUsd": 2.7866666666666657,
+        "ciCostUsd": 0.2498947279484108,
+        "meanCostPerStepUsd": 0.017325925925925925,
+        "meanElongPct": 2.151851851851851,
+        "meanHitPct": 91.83703703703705,
+        "meanPeakK": 89.99366666666667,
+        "meanRecalls": 1.1481481481481481,
+        "meanHallucinationPct": 0,
+        "wireIssues": 0,
+        "crossScenarioCostPerStep": 0.01732592592592593
+      },
+      "costDelta": {
+        "meanDeltaPct": -0.16444922889524682,
+        "ci95Pct": 0.05002482872640972,
+        "significant": true,
+        "n": 27
+      }
+    },
+    {
+      "archetype": "lazy-gate-hugger",
+      "placeholder": {
+        "combo": "lazy-gate-hugger|placeholder",
+        "runs": 27,
+        "meanCostUsd": 2.816851851851853,
+        "ciCostUsd": 0.25708362175522004,
+        "meanCostPerStepUsd": 0.017574074074074072,
+        "meanElongPct": 2.14074074074074,
+        "meanHitPct": 91.61851851851853,
+        "meanPeakK": 80.69351851851853,
+        "meanRecalls": 1.4074074074074074,
+        "meanHallucinationPct": 54.43333333333331,
+        "wireIssues": 0,
+        "crossScenarioCostPerStep": 0.017574074074074075
+      },
+      "grounded": {
+        "combo": "lazy-gate-hugger|grounded",
+        "runs": 27,
+        "meanCostUsd": 2.811851851851852,
+        "ciCostUsd": 0.2570991177303882,
+        "meanCostPerStepUsd": 0.01754074074074074,
+        "meanElongPct": 2.14074074074074,
+        "meanHitPct": 91.61851851851853,
+        "meanPeakK": 80.61777777777777,
+        "meanRecalls": 1.4074074074074074,
+        "meanHallucinationPct": 0,
+        "wireIssues": 0,
+        "crossScenarioCostPerStep": 0.017540740740740742
+      },
+      "costDelta": {
+        "meanDeltaPct": -0.18869039583423586,
+        "ci95Pct": 0.03652132072207344,
+        "significant": true,
+        "n": 27
+      }
+    }
+  ]
+}

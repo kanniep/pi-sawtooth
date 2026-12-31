@@ -15,7 +15,7 @@ This experiment is **offline $0** (simulator only); no live runner is invoked.
 
 ## 3. Scenarios & Seeds
 - long-horizon-coding (240, qwen4-max), tier-cliff (170, gemini-3.1-pro-preview), multi-model-chaos (130, gemini-4-carbon).
-- seeds = 1337 + i*7919; iteration 1: i ∈ [0,5) (345 runs); iteration 2: i ∈ [0,9) (621 runs).
+- seeds = 1337 + i*7919; iteration 1: i ∈ [0,5) (345 runs); iteration 2: i ∈ [0,9) (621 runs); iteration 3 sensitivity: i ∈ [0,9) (270 runs).
 
 ## 4. Metrics & Rank Key
 - Primary: `crossScenarioCostPerStep` (equal-weight mean of per-scenario $/task-step).
@@ -35,6 +35,8 @@ This experiment is **offline $0** (simulator only); no live runner is invoked.
 - **Iter 1 (5 seeds):** cross $/step 0.0148; vs baseline -51.2% (±1.4, n=15); vs archetype -7.8% (±3.1); halluc 1.3% (scaffolding phantom `read_ref`).
 - **Iter 2 (9 seeds):** cross $/step 0.0150 [0.0075/0.0142/0.0231]; vs baseline **-50.6%** (±1.1, n=27, significant); vs archetype **-7.3%** (±2.1, n=27, significant); halluc **0.0%**; wire 0 across all 621 runs.
 - **Results file:** `doc/fly-rafter-combination-results.json` (9 seeds).
+- **Iter 3 (9 seeds, 270 sensitivity runs):** Phase A serve-frac {0.25,0.5,0.75,1.0} on best combo: $/step 0.0152/0.0150/0.0149/0.0147, elong 2.4/1.7/0.8/0.0%; serve=1.0 vs 0.5 = -1.81% (±0.83, n=27, significant). Phase B grounded archetypes: halluc 45.2/42.8/54.4% -> 0.0%, cost deltas -0.14/-0.16/-0.19% (cost-neutral). Wire 0 across all 270 runs. Results: `doc/fly-rafter-sensitivity-results.json`.
+- **Amendment (iter 3, scope extension — primary hypothesis unchanged):** added serve-fraction sensitivity + grounded-archetype isolation probes; default serve frac kept 0.5 (frac=1.0 idealized upper bound); ratchet contract unchanged (main sweep at committed default), still PASS.
 - **Amendment (iter 2, measurement-system repair — hypothesis/direction unchanged):** grounded-summary scaffolding made prose-only to remove the `read_ref` phantom identifier; audit test tightened (0% on empty/micro spans); seeds 5->9 for tighter CIs; ratchet ceilings tightened only-down (cost 0.014959, halluc 0, elong 1.685, peakK 63.903).
 - **Deviations from plan:** none (doc/ dir auto-created; test placed in test/scripts/ per repo convention).
 - **Verdict:** **ACCEPT**.

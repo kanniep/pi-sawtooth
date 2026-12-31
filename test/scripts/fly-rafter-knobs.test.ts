@@ -5,6 +5,7 @@ import {
 	comboId,
 	triggerFires,
 	checkpointServes,
+	SERVE_FRACS,
 	buildGroundedSummary,
 	aggregateCombo,
 	rankCombos,
@@ -72,6 +73,17 @@ describe("fly-rafter composable knobs (pure)", () => {
 		const micro = buildGroundedSummary([1, 2], "const x = 1;", 2);
 		const auditMicro = auditSummaryIdentifierHallucinations(micro, "const x = 1;");
 		assert.equal(auditMicro.hallucinationRatePct, 0);
+	});
+
+	it("checkpointServes honors an explicit serve fraction; SERVE_FRACS brackets the default", () => {
+		assert.deepEqual([...SERVE_FRACS], [0.25, 0.5, 0.75, 1.0]);
+		assert.ok(SERVE_FRACS.includes(0.5));
+		assert.equal(checkpointServes(true, () => 0.99, 1.0), true);
+		assert.equal(checkpointServes(true, () => 0.0, 0.0), false);
+		assert.equal(checkpointServes(true, () => 0.2, 0.25), true);
+		assert.equal(checkpointServes(true, () => 0.3, 0.25), false);
+		// disabled checkpoint never touches the RNG at any fraction
+		assert.equal(checkpointServes(false, () => { throw new Error("rng must not be called"); }, 1.0), false);
 	});
 });
 

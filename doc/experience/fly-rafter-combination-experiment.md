@@ -1,7 +1,7 @@
 # Fly-Rafter Combination Experiment — Postmortem
 
 **Date:** 2026-12-31 · **Base:** v6.30 (739ebac) + 3a9a84a · **Cost:** $0 (offline simulator only)
-**Artifact:** `doc/fly-rafter-combination-results.json` (9 seeds) · **Repro:** `npm run measure:fly-rafter -- --seeds 9`
+**Artifacts:** `doc/fly-rafter-combination-results.json` (9 seeds) + `doc/fly-rafter-sensitivity-results.json` · **Repro:** `npm run measure:fly-rafter -- --seeds 9` + `npm run measure:fly-rafter-sensitivity -- --seeds 9`
 
 ## 1. Question
 
@@ -81,6 +81,17 @@ opportunistic-v2 0.0174 (**42.8%**), lazy-gate-hugger 0.0176 (**54.4%**), baseli
    uses `suggestedArgs` prose regardless of mask. Mask only differentiates soft folds.
 6. **Ranking is seed-stable:** iteration 1 (5 seeds) and iteration 2 (9 seeds) give the same
    winner and the same ordering of the top 4; CIs tightened (±1.4->±1.1, ±3.1->±2.1).
+7. **Checkpoint warmth is monotonically beneficial (Phase A, iter 3).** Sweeping serve fraction
+   {0.25, 0.5, 0.75, 1.0} on the best combo: $/step 0.0152 / 0.0150 / 0.0149 / 0.0147 and
+   elongation 2.4% / 1.7% / 0.8% / 0.0%. serve=1.0 is -1.81% vs the 0.5 default (CI95 ±0.83,
+   n=27, significant). frac=1.0 is an optimistic upper bound (assumes the projection always
+   covers the working set); the committed default stays 0.5 pending real coverage calibration.
+8. **Grounding is cost-neutral; trigger ordering is intrinsic (Phase B, iter 3).** Grounded
+   variants of reactive-15pct / opportunistic-v2 / lazy-gate-hugger drop hallucination
+   45.2/42.8/54.4% -> 0.0% at essentially unchanged cost (-0.14/-0.16/-0.19%, tiny but
+   significant). Trigger cost ordering (reactive < opportunistic-v2 < lazy-gate) is therefore
+   a property of the regimes, not of placeholder-summary quality; the composite best (0.0150)
+   still beats grounded reactive-15pct (0.0161).
 
 ## 6. Measurement-system improvements shipped
 
@@ -88,6 +99,9 @@ opportunistic-v2 0.0174 (**42.8%**), lazy-gate-hugger 0.0176 (**54.4%**), baseli
   scaffolding) + equal-weight cross-scenario aggregation + paired-delta significance +
   wire-disqualifying rank.
 - `scripts/fly-rafter-experiment.ts`: reproducible offline factorial sweep (`npm run measure:fly-rafter`).
+- `scripts/fly-rafter-sensitivity.ts` + `scripts/fly-rafter-scenarios.ts`: serve-fraction
+  sensitivity (Phase A) and grounded-vs-placeholder archetype isolation (Phase B), sharing the
+  scenario matrix with the main sweep (`npm run measure:fly-rafter-sensitivity`).
 - `scripts/ratchet.ts` + `doc/measurement-baseline.json`: structural **only-down** ratchet over
   {cost/step, hallucination%, elongation%, peakK} with wire==0 hard invariant; `--update`
   ratchets ceilings down, refuses on wire!=0 (`npm run measure:ratchet`).
@@ -106,19 +120,28 @@ opportunistic-v2 0.0174 (**42.8%**), lazy-gate-hugger 0.0176 (**54.4%**), baseli
   tightened to require totalIdentifiers==groundedCount and 0% on empty/micro spans. Halluc ->
   **0.0%** everywhere; winner unchanged (0.0150 $/step, -50.6% / -7.3%, both significant);
   ratchet ceilings tightened only-down.
+- **Iter 3 (270 runs, 9 seeds):** serve-fraction sensitivity {0.25,0.5,0.75,1.0} on the best
+  combo + grounded variants of the 3 trigger archetypes. Monotonic cost/elongation improvement
+  with checkpoint warmth (serve=1.0: -1.81% vs 0.5, elong 0.0%); grounding cost-neutral and
+  halluc -> 0.0% for every archetype. Default serve frac kept at 0.5 (frac=1.0 is an idealized
+  upper bound); ratchet unchanged and PASS. Shared scenario matrix extracted; 404 tests green.
 
 ## 8. Limitations / future work
 
-- Checkpoint serve fraction fixed at 0.5 (calibrated from the fly-rafter projection-cache
-  postmortem); a sensitivity sweep over the fraction is deferred.
+- Checkpoint serve fraction swept (iter 3): cost decreases monotonically with warmth, but
+  frac=1.0 assumes the projection always covers the working set — an optimistic upper bound.
+  Default stays 0.5 until real projection-coverage telemetry justifies raising it.
 - Simulator cost model, not live API; relative ordering is the claim, absolute $ are estimates.
 - CI is normal-approx (1.96*SE) at n=27 paired observations; adequate, not exact.
-- Archetype hallucination rates are properties of their placeholder summaries, not of the
-  triggers themselves; a grounded-summary variant of each archetype would isolate trigger effects.
+- Archetype trigger effects isolated (iter 3 Phase B): grounding is cost-neutral, so the
+  trigger cost ordering is intrinsic to the regimes, not a summary-quality artifact.
 
 ## 9. Verdict
 
 **ACCEPT** `mask=none | trigger=opportunistic | checkpoint=true`: -50.6% vs no-policy baseline
 and -7.3% vs the best existing archetype (both significant, n=27), wire==0 across 621 runs,
-**0.0%** summary hallucination. Recommendation: adopt whole-prefix grounded prose folding on
-opportunistic triggers with a warm projection checkpoint as the default context policy.
+**0.0%** summary hallucination. Sensitivity probes (iter 3) confirm the win is robust to
+checkpoint warmth (monotonic, up to -1.8% more at full coverage) and that grounding, not trigger
+choice, explains the archetype hallucination gap. Recommendation: adopt whole-prefix grounded
+prose folding on opportunistic triggers with a warm projection checkpoint as the default context
+policy; invest in projection coverage (the serve-fraction upside) before tuning the constant.

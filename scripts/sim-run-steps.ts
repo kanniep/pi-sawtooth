@@ -29,6 +29,7 @@ export interface SimRunOpts {
 	proseRetainDecay?: number;
 	composite?: FlyRafterKnobs;
 	checkpoint?: boolean;
+	checkpointServeFrac?: number;
 	groundSummaries?: boolean;
 };
 
@@ -129,7 +130,7 @@ export function applyInfoLossCheck(
 					if (rng() < (opts.recallInlineFraction ?? RECALL_INLINE_FRACTION)) {
 						step.recallSpan = [tracked.entryId, tracked.entryId];
 						step.recallGrep = artKey.slice(0, 24);
-					} else if (!checkpointServes(opts.checkpoint === true, rng)) {
+					} else if (!checkpointServes(opts.checkpoint === true, rng, opts.checkpointServeFrac)) {
 						st.elongatedTurns++;
 						st.queue.unshift({
 							toolName: "codemode",
@@ -145,7 +146,7 @@ export function applyInfoLossCheck(
 			} else {
 				// Prose-summary loss: retention decays p(d) = 0.78 * 0.72^(d-1) across fold generations.
 				const pRetain = (opts.proseRetainBase ?? PROSE_RETAIN_BASE) * Math.pow(opts.proseRetainDecay ?? PROSE_RETAIN_DECAY, Math.max(1, st.summaryDepth) - 1);
-				if (rng() > pRetain && !checkpointServes(opts.checkpoint === true, rng)) {
+				if (rng() > pRetain && !checkpointServes(opts.checkpoint === true, rng, opts.checkpointServeFrac)) {
 					st.elongatedTurns++;
 					st.queue.unshift({
 						toolName: "read",

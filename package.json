@@ -56,6 +56,7 @@
     "measure:offline": "node scripts/replay-lazysweep.ts --json",
     "measure:fly-rafter": "node scripts/fly-rafter-experiment.ts",
     "measure:ratchet": "node scripts/ratchet.ts",
+    "measure:fly-rafter-sensitivity": "node scripts/fly-rafter-sensitivity.ts",
     "bench:hotpath": "node scripts/bench-hotpath.ts",
     "bench:lifecycle": "node scripts/bench-lifecycle.ts",
     "bench:memory": "node scripts/bench-memory.ts",
