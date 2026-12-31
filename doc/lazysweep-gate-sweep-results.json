@@ -1,0 +1,988 @@
+{
+  "generatedAt": "2026-12-31T18:00:38.864Z",
+  "scenarios": [
+    "real-94",
+    "tool-heavy-120",
+    "medium-40"
+  ],
+  "regimes": [
+    "Claude-5m",
+    "OpenAI/Sol",
+    "Qwen4-Max",
+    "DeepSeek-v4.1",
+    "Gemini-4-Neon"
+  ],
+  "refs": {
+    "none": {
+      "perScenarioCost": {
+        "real-94": 11.434779178599998,
+        "tool-heavy-120": 19.099894341000006,
+        "medium-40": 3.4568870078000002
+      },
+      "totalCost": 33.991560527400004,
+      "totalWire": 0
+    },
+    "fixed_horizon": {
+      "perScenarioCost": {
+        "real-94": 5.6824055792,
+        "tool-heavy-120": 9.8013761686,
+        "medium-40": 3.377996534400001
+      },
+      "totalCost": 18.8617782822,
+      "totalWire": 0
+    },
+    "lazysweep_default": {
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      }
+    }
+  },
+  "candidates": [
+    {
+      "id": "hotWin=4",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 4,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 4.7967894846,
+        "tool-heavy-120": 8.039040008799997,
+        "medium-40": 2.7443115844000006
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 15.580141077799997,
+      "totalWire": 0,
+      "adoptable": true,
+      "rejectReasons": []
+    },
+    {
+      "id": "hotWin=6",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 6,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.258044680999999,
+        "tool-heavy-120": 8.973419934399999,
+        "medium-40": 3.0776796894000005
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 17.3091443048,
+      "totalWire": 0,
+      "adoptable": true,
+      "rejectReasons": []
+    },
+    {
+      "id": "combo:batch12k+hot6",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 6,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 12000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.258044680999999,
+        "tool-heavy-120": 8.973419934399999,
+        "medium-40": 3.0776796894000005
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 17.3091443048,
+      "totalWire": 0,
+      "adoptable": true,
+      "rejectReasons": []
+    },
+    {
+      "id": "combo:payback30+batch12k+hot6",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 30,
+        "hotWindowTurns": 6,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 12000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.258044680999999,
+        "tool-heavy-120": 8.973419934399999,
+        "medium-40": 3.0776796894000005
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 17.3091443048,
+      "totalWire": 0,
+      "adoptable": true,
+      "rejectReasons": []
+    },
+    {
+      "id": "hardCeil=0.6",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.6,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.767057571800001,
+        "tool-heavy-120": 9.969109391200004,
+        "medium-40": 3.2522429090000005
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 18.988409872000005,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "regresses real-94",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "maxPayback=20",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 20,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "maxPayback=30",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 30,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "maxPayback=40",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 40,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "maxPayback=65",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 65,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "maxPayback=80",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 80,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "maxPayback=100",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 100,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "minBatch=8000",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 8000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "minBatch=12000",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 12000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "minBatch=16000",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 16000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "minBatch=28000",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 28000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "minBatch=40000",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 40000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "estRemain=6",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 6,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "estRemain=20",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 20,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "estRemain=30",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 30,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "combo:payback30+batch12k",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 30,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 12000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "combo:payback30+batch16k",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 30,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 16000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "combo:payback40+batch16k",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 40,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 16000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7632698942000005,
+        "tool-heavy-120": 10.025957220000002,
+        "medium-40": 3.2924548144
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.081681928600002,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "hardCeil=0.7",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.7,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7628361014000005,
+        "tool-heavy-120": 10.026938944800005,
+        "medium-40": 3.2960154176000005
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.085790463800006,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "regresses tool-heavy-120",
+        "regresses medium-40",
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "combo:payback30+ceil0.70",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 30,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.7,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.7628361014000005,
+        "tool-heavy-120": 10.026938944800005,
+        "medium-40": 3.2960154176000005
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.085790463800006,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "regresses tool-heavy-120",
+        "regresses medium-40",
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "hardCeil=0.9",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 8,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.9,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 5.769684772600001,
+        "tool-heavy-120": 10.027512480000002,
+        "medium-40": 3.2939478304000005
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 19.091145083000004,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "regresses real-94",
+        "regresses tool-heavy-120",
+        "regresses medium-40",
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "hotWin=12",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 12,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 6.581433894199998,
+        "tool-heavy-120": 11.270143605800001,
+        "medium-40": 3.7132319144000006
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 21.5648094144,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "regresses real-94",
+        "regresses tool-heavy-120",
+        "regresses medium-40",
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    },
+    {
+      "id": "hotWin=16",
+      "config": {
+        "schedulingPolicy": "lazysweep",
+        "maxPaybackTurns": 50,
+        "hotWindowTurns": 16,
+        "minHotWindowTurns": 2,
+        "supersededHotTurns": 2,
+        "hotWindowMaxRatio": 0.3,
+        "minBatchTokens": 20000,
+        "estimatedRemainingTurns": 12,
+        "hardCeilingRatio": 0.8,
+        "minFoldableTokens": 120,
+        "enableHsaEmptyWrap": true
+      },
+      "perScenarioCost": {
+        "real-94": 7.016691759200001,
+        "tool-heavy-120": 12.4063172108,
+        "medium-40": 3.5494285244
+      },
+      "perScenarioWire": {
+        "real-94": 0,
+        "tool-heavy-120": 0,
+        "medium-40": 0
+      },
+      "totalCost": 22.9724374944,
+      "totalWire": 0,
+      "adoptable": false,
+      "rejectReasons": [
+        "regresses real-94",
+        "regresses tool-heavy-120",
+        "regresses medium-40",
+        "no strict total gain vs default",
+        "still > v4.2 on real-94",
+        "still > v4.2 on tool-heavy-120"
+      ]
+    }
+  ],
+  "adopted": "hotWin=4",
+  "adoptedConfig": {
+    "schedulingPolicy": "lazysweep",
+    "maxPaybackTurns": 50,
+    "hotWindowTurns": 4,
+    "minHotWindowTurns": 2,
+    "supersededHotTurns": 2,
+    "hotWindowMaxRatio": 0.3,
+    "minBatchTokens": 20000,
+    "estimatedRemainingTurns": 12,
+    "hardCeilingRatio": 0.8,
+    "minFoldableTokens": 120,
+    "enableHsaEmptyWrap": true
+  }
+}

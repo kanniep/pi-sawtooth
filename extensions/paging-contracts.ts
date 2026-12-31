@@ -80,7 +80,7 @@ export interface PagingConfig {
 export const DEFAULT_PAGING_CONFIG: PagingConfig = {
 	schedulingPolicy: "lazysweep",
 	maxPaybackTurns: 50,
-	hotWindowTurns: 8,
+	hotWindowTurns: 4,
 	minHotWindowTurns: 2,
 	supersededHotTurns: 2,
 	hotWindowMaxRatio: 0.30,
