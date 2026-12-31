@@ -9,6 +9,8 @@ import { type SimModelSpec, resolveSimModel } from "./sim-models.ts";
 import { KvPrefixCacheSimulator, type WireValidationIssue, validateProjectedWireMessages } from "./sim-cache.ts";
 import { type AgentPolicyName, type WorkloadStep } from "./sim-workloads.ts";
 import { cleanWire } from "./sim-hindcast.ts";
+import { auditSummaryIdentifierHallucinations } from "./metrics.ts";
+import { buildGroundedSummary } from "./fly-rafter-knobs.ts";
 import sawtoothExtension from "../extensions/index.ts";
 import { type TrackedArtifact, applyDraftsToSessionManager, hydrateSummaryPlaceholders, isPureStubArgs, parseSuggestedCallFromMeter } from "./sim-run-meters.ts";
 import { type SimRunOpts, applyInfoLossCheck, buildSimAssistantMessage, buildSimRunTelemetry, createSimTurnState, decideCurateArgs, executeSimToolCall, registerProducedArtifacts, runNativeEmergencyCompaction } from "./sim-run-steps.ts";
@@ -45,6 +47,8 @@ export interface SimRunTelemetry {
 	systemPromptMutations: number;
 	meterParseFailures: number;
 	wireIssues: WireValidationIssue[];
+	summaryFoldsAudited: number;
+	summaryHallucinationRatePct: number;
 	sessionFile: string;
 }
 
@@ -195,7 +199,31 @@ export async function runSimulation(opts: SimRunOpts): Promise<SimRunTelemetry> 
 			const { signal, parseError } = parseSuggestedCallFromMeter(lastRawBlockText || lastVisibleText);
 			if (parseError && opts.policy !== "baseline-none") st.meterParseFailures += 1;
 
-			const curateArgsToRun = decideCurateArgs(opts.policy, signal, turnNum);
+			const curateArgsToRun = decideCurateArgs(opts.policy, signal, turnNum, opts.composite);
+
+			// Evidence-retention audit (arXiv:2612.22551): ground composite summaries in the
+			// folded source span, then audit identifier hallucinations for every prose fold.
+			if (curateArgsToRun) {
+				const ground = opts.groundSummaries ?? opts.policy === "composite";
+				const auditFold = (summary: string, span: [number, number]): string => {
+					const lo = Math.max(0, span[0]);
+					const hi = Math.min(projection.messages.length, span[1] + 1);
+					const sourceText = JSON.stringify(projection.messages.slice(lo, hi));
+					const text = ground ? buildGroundedSummary(span, sourceText, turnNum) : summary;
+					const audit = auditSummaryIdentifierHallucinations(text, sourceText);
+					st.summaryIdentsTotal += audit.totalIdentifiers;
+					st.summaryIdentsGrounded += audit.groundedCount;
+					st.summaryFoldsAudited += 1;
+					return text;
+				};
+				if (typeof curateArgsToRun.summary === "string" && Array.isArray(curateArgsToRun.replaces)) {
+					curateArgsToRun.summary = auditFold(curateArgsToRun.summary, curateArgsToRun.replaces as [number, number]);
+				} else if (Array.isArray(curateArgsToRun.edits)) {
+					for (const e of curateArgsToRun.edits as Array<{ replaces?: [number, number]; summary?: string }>) {
+						if (typeof e.summary === "string" && e.replaces) e.summary = auditFold(e.summary, e.replaces);
+					}
+				}
+			}
 
 			// Output token cost: prose summaries cost real generation tokens; Tier 0 stubs ~16 call-emission tokens.
 			let simOutputTokens = step.outputTokens ?? 160;

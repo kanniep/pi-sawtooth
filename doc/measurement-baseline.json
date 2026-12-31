@@ -1,0 +1,11 @@
+{
+  "combo": "mask=none|trig=opportunistic|ckpt=1",
+  "tolerancePct": 3,
+  "wireIssuesMustBeZero": true,
+  "ceilings": {
+    "crossScenarioCostPerStep": 0.0152,
+    "meanHallucinationPct": 1.5,
+    "meanElongPct": 2,
+    "meanPeakK": 70
+  }
+}

@@ -6,6 +6,7 @@ import { PROSE_RETAIN_BASE, PROSE_RETAIN_DECAY, RECALL_INLINE_FRACTION, STUB_REC
 import type { SimModelSpec } from "./sim-models.ts";
 import type { WireValidationIssue } from "./sim-cache.ts";
 import type { AgentPolicyName, WorkloadStep } from "./sim-workloads.ts";
+import { type FlyRafterKnobs, DEFAULT_KNOBS, triggerFires, checkpointServes } from "./fly-rafter-knobs.ts";
 import type { SimRunTelemetry } from "./sim-run.ts";
 
 export interface SimRunOpts {
@@ -26,6 +27,9 @@ export interface SimRunOpts {
 	recallInlineFraction?: number;
 	proseRetainBase?: number;
 	proseRetainDecay?: number;
+	composite?: FlyRafterKnobs;
+	checkpoint?: boolean;
+	groundSummaries?: boolean;
 };
 
 export interface SimTurnState {
@@ -57,6 +61,9 @@ export interface SimTurnState {
 	nativeEmergencyCompactions: number;
 	tierCliffTurns: number;
 	spontaneousMisses: number;
+	summaryIdentsTotal: number;
+	summaryIdentsGrounded: number;
+	summaryFoldsAudited: number;
 }
 
 export function createSimTurnState(steps: readonly WorkloadStep[]): SimTurnState {
@@ -89,6 +96,9 @@ export function createSimTurnState(steps: readonly WorkloadStep[]): SimTurnState
 		nativeEmergencyCompactions: 0,
 		tierCliffTurns: 0,
 		spontaneousMisses: 0,
+		summaryIdentsTotal: 0,
+		summaryIdentsGrounded: 0,
+		summaryFoldsAudited: 0,
 	};
 }
 
@@ -119,8 +129,7 @@ export function applyInfoLossCheck(
 					if (rng() < (opts.recallInlineFraction ?? RECALL_INLINE_FRACTION)) {
 						step.recallSpan = [tracked.entryId, tracked.entryId];
 						step.recallGrep = artKey.slice(0, 24);
-					} else {
-
+					} else if (!checkpointServes(opts.checkpoint === true, rng)) {
 						st.elongatedTurns++;
 						st.queue.unshift({
 							toolName: "codemode",
@@ -136,7 +145,7 @@ export function applyInfoLossCheck(
 			} else {
 				// Prose-summary loss: retention decays p(d) = 0.78 * 0.72^(d-1) across fold generations.
 				const pRetain = (opts.proseRetainBase ?? PROSE_RETAIN_BASE) * Math.pow(opts.proseRetainDecay ?? PROSE_RETAIN_DECAY, Math.max(1, st.summaryDepth) - 1);
-				if (rng() > pRetain) {
+				if (rng() > pRetain && !checkpointServes(opts.checkpoint === true, rng)) {
 					st.elongatedTurns++;
 					st.queue.unshift({
 						toolName: "read",
@@ -155,9 +164,28 @@ export function decideCurateArgs(
 	pol: AgentPolicyName,
 	signal: ParsedMeterSignal,
 	turnNum: number,
+	composite?: FlyRafterKnobs,
 ): Record<string, unknown> | null {
 	// Policy decision engine (observes ONLY the [m] trailer, like a real LLM agent)
 	let curateArgsToRun: Record<string, unknown> | null = null;
+	if (pol === "composite") {
+		const k = composite ?? DEFAULT_KNOBS;
+		if (!triggerFires(k.trigger, signal)) return null;
+		if (k.mask === "none") {
+			const suggestedEnd = (signal.suggestedArgs?.replaces as [number, number] | undefined)?.[1];
+			const end = signal.hotTailStartId !== null ? signal.hotTailStartId - 1 : (suggestedEnd ?? 0);
+			if (end >= 1) return hydrateSummaryPlaceholders({ replaces: [0, end], summary: "..." }, turnNum);
+			return null;
+		}
+		if (signal.gateActive && signal.suggestedArgs) return hydrateSummaryPlaceholders(signal.suggestedArgs, turnNum);
+		if (k.mask === "pure-stub" && signal.suggestedArgs && isPureStubArgs(signal.suggestedArgs)) return signal.suggestedArgs;
+		if (signal.bulkyOutlierIds.length > 0) {
+			const top = signal.bulkyOutlierIds[0]!;
+			return { replaces: [top.id, top.id] };
+		}
+		if (signal.suggestedArgs) return hydrateSummaryPlaceholders(signal.suggestedArgs, turnNum);
+		return null;
+	}
 	if (pol === "reactive-15pct") {
 		if ((signal.overSoft || signal.gateActive) && signal.suggestedArgs) {
 			curateArgsToRun = hydrateSummaryPlaceholders(signal.suggestedArgs, turnNum);
@@ -413,6 +441,10 @@ export function buildSimRunTelemetry(
 		systemPromptMutations: st.systemPromptMutations,
 		meterParseFailures: st.meterParseFailures,
 		wireIssues: st.wireIssues,
+		summaryFoldsAudited: st.summaryFoldsAudited,
+		summaryHallucinationRatePct: st.summaryIdentsTotal > 0
+			? Math.round(((st.summaryIdentsTotal - st.summaryIdentsGrounded) / st.summaryIdentsTotal) * 1000) / 10
+			: 0,
 		sessionFile,
 	};
 }

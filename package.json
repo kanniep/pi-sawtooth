@@ -54,6 +54,8 @@
     "ab:dry": "node scripts/ab/runner.ts --dry-run --out /tmp/pi-sawtooth-ab-dry.jsonl",
     "ab:analyze": "node scripts/ab/analyze.ts",
     "measure:offline": "node scripts/replay-lazysweep.ts --json",
+    "measure:fly-rafter": "node scripts/fly-rafter-experiment.ts",
+    "measure:ratchet": "node scripts/ratchet.ts",
     "bench:hotpath": "node scripts/bench-hotpath.ts",
     "bench:lifecycle": "node scripts/bench-lifecycle.ts",
     "bench:memory": "node scripts/bench-memory.ts",

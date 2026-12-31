@@ -9,7 +9,8 @@ export type AgentPolicyName =
 	| "summary-only" // standard self-summarization archetype: prose folds at threshold, never masks
 	| "reactive-15pct" // pi-sawtooth reactive: two-regime curation at >=15% soft budget
 	| "opportunistic-v2" // pi-sawtooth full: + below-gate Tier 0 / cold-cache free folds
-	| "lazy-gate-hugger"; // ignores soft warnings until 20% CURATE GATE fires
+	| "lazy-gate-hugger" // ignores soft warnings until 20% CURATE GATE fires
+	| "composite"; // fly-rafter composable knobs (mask x trigger x checkpoint)
 
 
 export interface WorkloadStep {
