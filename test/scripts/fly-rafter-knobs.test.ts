@@ -59,6 +59,19 @@ describe("fly-rafter composable knobs (pure)", () => {
 			assert.ok(!audit.hallucinatedIdentifiers.includes(id), id + " must be grounded in source");
 		}
 		assert.equal(audit.groundedCount, 3);
+		// Scaffolding must be prose-only: no phantom identifier may inflate the audit.
+		assert.equal(audit.totalIdentifiers, 3);
+		assert.equal(audit.hallucinationRatePct, 0);
+	});
+
+	it("grounded summary has zero phantom identifiers even on empty/micro spans", () => {
+		const empty = buildGroundedSummary([0, 0], "", 1);
+		const auditEmpty = auditSummaryIdentifierHallucinations(empty, "");
+		assert.equal(auditEmpty.totalIdentifiers, 0);
+		assert.equal(auditEmpty.hallucinationRatePct, 0);
+		const micro = buildGroundedSummary([1, 2], "const x = 1;", 2);
+		const auditMicro = auditSummaryIdentifierHallucinations(micro, "const x = 1;");
+		assert.equal(auditMicro.hallucinationRatePct, 0);
 	});
 });
 

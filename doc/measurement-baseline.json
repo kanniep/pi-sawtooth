@@ -3,9 +3,9 @@
   "tolerancePct": 3,
   "wireIssuesMustBeZero": true,
   "ceilings": {
-    "crossScenarioCostPerStep": 0.0152,
-    "meanHallucinationPct": 1.5,
-    "meanElongPct": 2,
-    "meanPeakK": 70
+    "crossScenarioCostPerStep": 0.014959259259259257,
+    "meanHallucinationPct": 0,
+    "meanElongPct": 1.6851851851851842,
+    "meanPeakK": 63.903
   }
 }

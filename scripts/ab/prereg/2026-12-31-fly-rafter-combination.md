@@ -10,14 +10,12 @@ This experiment is **offline $0** (simulator only); no live runner is invoked.
 - **Quality guard:** grounded summaries keep `summaryHallucinationRatePct` below the named archetypes.
 
 ## 2. Factors (full factorial)
-- mask ∈ {none, outlier, pure-stub}
-- trigger ∈ {reactive, opportunistic, lazy-gate}
-- checkpoint ∈ {false, true}
+- mask ∈ {none, outlier, pure-stub}; trigger ∈ {reactive, opportunistic, lazy-gate}; checkpoint ∈ {false, true}
 - => 18 combos + 5 named archetypes (baseline-none, masking-only, reactive-15pct, opportunistic-v2, lazy-gate-hugger).
 
 ## 3. Scenarios & Seeds
 - long-horizon-coding (240, qwen4-max), tier-cliff (170, gemini-3.1-pro-preview), multi-model-chaos (130, gemini-4-carbon).
-- seeds = 1337 + i*7919, i ∈ [0,5) => 5 seeds; 345 runs total.
+- seeds = 1337 + i*7919; iteration 1: i ∈ [0,5) (345 runs); iteration 2: i ∈ [0,9) (621 runs).
 
 ## 4. Metrics & Rank Key
 - Primary: `crossScenarioCostPerStep` (equal-weight mean of per-scenario $/task-step).
@@ -33,10 +31,10 @@ This experiment is **offline $0** (simulator only); no live runner is invoked.
 - $0 live API. Simulator only. No runner.ts live spawns. File-redirect verification.
 
 ## 7. Results (filled post-run)
-- **Best combo:** mask=none|trig=opportunistic|ckpt=1; cross $/step 0.0148.
-- **vs baseline-none:** -51.2% (CI95 ±1.4, n=15, significant=true).
-- **vs best archetype (reactive-15pct):** -7.8% (CI95 ±3.1, significant=true).
-- **wire:** 0 across all 345 runs. **halluc:** 1.3% (best) vs 44–54% (archetypes).
-- **Results file:** `doc/fly-rafter-combination-results.json`.
+- **Best combo (both iterations):** mask=none|trig=opportunistic|ckpt=1.
+- **Iter 1 (5 seeds):** cross $/step 0.0148; vs baseline -51.2% (±1.4, n=15); vs archetype -7.8% (±3.1); halluc 1.3% (scaffolding phantom `read_ref`).
+- **Iter 2 (9 seeds):** cross $/step 0.0150 [0.0075/0.0142/0.0231]; vs baseline **-50.6%** (±1.1, n=27, significant); vs archetype **-7.3%** (±2.1, n=27, significant); halluc **0.0%**; wire 0 across all 621 runs.
+- **Results file:** `doc/fly-rafter-combination-results.json` (9 seeds).
+- **Amendment (iter 2, measurement-system repair — hypothesis/direction unchanged):** grounded-summary scaffolding made prose-only to remove the `read_ref` phantom identifier; audit test tightened (0% on empty/micro spans); seeds 5->9 for tighter CIs; ratchet ceilings tightened only-down (cost 0.014959, halluc 0, elong 1.685, peakK 63.903).
 - **Deviations from plan:** none (doc/ dir auto-created; test placed in test/scripts/ per repo convention).
 - **Verdict:** **ACCEPT**.

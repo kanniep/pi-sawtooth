@@ -75,7 +75,7 @@ export function buildGroundedSummary(span: [number, number], sourceText: string,
 	const idents = extractCodeIdentifiers(sourceText).slice(0, 12);
 	const refs = idents.length > 0 ? "Refs: " + idents.join(", ") + ". " : "";
 	return "[Condensed " + JSON.stringify(span) + " @ t" + turn + "] " + refs +
-		"Decisions and invariants preserved; verbatim detail recallable via read_ref.";
+		"Decisions and invariants preserved; verbatim detail recallable on demand.";
 }
 
 // ---- Combination ranking (pure, unit-testable) ---- //
