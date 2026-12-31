@@ -12,6 +12,7 @@ import { redactSecrets } from "../secret-scan.ts";
 import { emitMemoryUi, refreshMemStoreIfChanged } from "./memory-sync.ts";
 import { extractTouchedPathsFromToolCall, struggleRecall } from "../memory-store.ts";
 import { recordDupResult } from "./dup-guard.ts";
+import { codemodeFailureHint } from "./codemode-hints.ts";
 
 export function registerToolResultEvents(pi: ExtensionAPI, sst: SawtoothState): void {
 pi.on("tool_result", (event, ctx) => {
@@ -41,6 +42,18 @@ pi.on("tool_result", (event, ctx) => {
 					.join("\n")
 			: typeof event.content === "string" ? event.content : "";
 		recordDupResult(sst.dupGuard, tcId, !event.isError, dupText.replace(/\s+/g, " ").trim().slice(0, 160));
+	}
+
+	// v6.30 C2/C3: reactive codemode failure hints (never blocks, isError only).
+	if (event.toolName === "codemode" && event.isError && !evAny.parentToolCallId) {
+		const errText = Array.isArray(event.content)
+			? event.content
+					.filter((b): b is { type: "text"; text: string } => Boolean(b) && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string")
+					.map((b) => b.text)
+					.join("\n")
+			: typeof event.content === "string" ? event.content : "";
+		const hint = codemodeFailureHint(errText);
+		if (hint) m.queueNote(hint);
 	}
 	if (typeof evAny.input?.path === "string" && evAny.input.path.trim()) {
 		recordRecentFiles(sst, m.meta.turn, extractRepoFileTokens(evAny.input.path).map((f) => f.split("#")[0]!));

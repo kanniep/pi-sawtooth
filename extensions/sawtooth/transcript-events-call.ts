@@ -11,6 +11,7 @@ import { HARD_PCT_LABEL, OVER_BUDGET_GRACE_TURNS, SOFT_PCT_LABEL, computeCachePe
 import { isCompactingToolCall } from "./tools.ts";
 import { preflightCodemode } from "./preflight.ts";
 import { dupKey, noteDuplicate, recordDupCall } from "./dup-guard.ts";
+import { preflightEdit } from "./edit-preflight.ts";
 import { type AssistantMessage } from "@earendil-works/pi-ai";
 import { buildGateEscalationNote, planSurgicalCuration } from "../planner.ts";
 
@@ -31,6 +32,17 @@ pi.on("tool_call", (event, ctx) => {
 					reason: `[sawtooth] preflight: codemode script does not parse — nothing executed. ${pf.message}${pf.line ? ` (script line ~${pf.line})` : ""}. Fix the syntax and resend.`,
 				};
 			}
+		}
+	}
+
+	// v6.30 C1: edit preflight — oldText must exist, be unique, non-overlapping.
+	if (event.toolName === "edit") {
+		const ef = preflightEdit(event.input, ctx.cwd);
+		if (!ef.ok) {
+			return {
+				block: true,
+				reason: `[sawtooth] edit preflight: ${ef.message} — nothing changed. Re-read the target region and resend with an exact, unique oldText.`,
+			};
 		}
 	}
 
