@@ -40,7 +40,7 @@ export function codemodeFailureHint(errorText: string): string | null {
 
 	// C1: inner edit oldText staleness/ambiguity aborting the batch.
 	if (/Could not find edits|Could not find the exact text|Found \d+ occurrences|must be unique|overlap in/i.test(t)) {
-		return "[sawtooth] codemode edit failed (stale/ambiguous oldText) and aborted the batch. Re-read the target region before editing; keep tools.edit out of batch-critical Promise.all (a rejection cancels sibling calls). Top-level edit calls are now preflighted for oldText existence/uniqueness.";
+		return "[sawtooth] codemode edit failed (stale/ambiguous oldText) and aborted the batch. Re-read the target region before editing; keep tools.edit out of batch-critical Promise.all (a rejection cancels sibling calls). All edit calls (including tools.edit inside codemode) are preflighted with closest-line hints.";
 	}
 
 	return null;

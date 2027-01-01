@@ -1,6 +1,6 @@
 {
   "name": "pi-sawtooth",
-  "version": "0.6.31.0",
+  "version": "0.6.32.0",
   "description": "Cache-optimal working & persistent long-term memory for Pi: append-only editable transcript, sawtooth compaction planner, lossless recall, native zero-dependency provenance-verified memory store & CLI.",
   "type": "module",
   "license": "MIT",

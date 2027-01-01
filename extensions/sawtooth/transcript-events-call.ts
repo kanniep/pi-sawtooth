@@ -10,19 +10,17 @@ import { evaluateOverSoftState, useHeadSnapshotCache } from "./gates.ts";
 import { HARD_PCT_LABEL, OVER_BUDGET_GRACE_TURNS, SOFT_PCT_LABEL, computeCachePenaltyFactor } from "../economics.ts";
 import { isCompactingToolCall } from "./tools.ts";
 import { preflightCodemode } from "./preflight.ts";
-import { dupKey, noteDuplicate, recordDupCall } from "./dup-guard.ts";
+import { dupKey, recordDupCall } from "./dup-guard.ts";
 import { preflightEdit } from "./edit-preflight.ts";
 import { type AssistantMessage } from "@earendil-works/pi-ai";
 import { buildGateEscalationNote, planSurgicalCuration } from "../planner.ts";
 
 export function registerToolCallEvents(pi: ExtensionAPI, sst: SawtoothState): void {
 pi.on("tool_call", (event, ctx) => {
-	if ((event as { parentToolCallId?: string }).parentToolCallId) return;
+	const isNested = Boolean((event as { parentToolCallId?: string }).parentToolCallId);
 
-	// v6.29 A: parse-only preflight — a script that cannot compile as an async
-	// function body can never execute; block with the exact script line instead
-	// of a bare executor SyntaxError (zero false positives: sloppy-mode parse).
-	if (event.toolName === "codemode") {
+	// v6.29 A: parse-only preflight (top-level codemode only).
+	if (!isNested && event.toolName === "codemode") {
 		const code = (event.input as { code?: unknown })?.code;
 		if (typeof code === "string") {
 			const pf = preflightCodemode(code);
@@ -47,11 +45,9 @@ pi.on("tool_call", (event, ctx) => {
 	}
 
 	const m = ensureManager(sst, ctx);
-	// v6.29 B: soft dup-call note (bash only, never blocks; one-shot per command).
+	// v6.29 B / v6.32: track top-level + nested bash calls; soft note fires in tool_result only on identical output.
 	const dk = dupKey(event.toolName, event.input);
 	if (dk !== null) {
-		const note = noteDuplicate(sst.dupGuard, dk, m.meta.turn);
-		if (note) m.queueNote(note);
 		recordDupCall(sst.dupGuard, dk, m.meta.turn, (event as { toolCallId?: string }).toolCallId);
 	}
 	// v6.0: 0-turn native memory fault-in — verified memory notes whose prov anchors
@@ -103,6 +99,8 @@ pi.on("tool_call", (event, ctx) => {
 			}
 		}
 	}
+	// Compaction budget gate applies strictly to top-level calls; never block mid-script nested calls.
+	if (isNested) return;
 	pollMemorySyncStampUi(sst, ctx);
 	const ratio = getContextFillRatio(m.meta);
 	const activeForGate = m.getActiveEntries(ctx.model);

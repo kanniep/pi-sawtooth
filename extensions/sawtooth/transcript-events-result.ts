@@ -11,7 +11,7 @@ import { appendTelemetry } from "./budget.ts";
 import { redactSecrets } from "../secret-scan.ts";
 import { emitMemoryUi, refreshMemStoreIfChanged } from "./memory-sync.ts";
 import { extractTouchedPathsFromToolCall, struggleRecall } from "../memory-store.ts";
-import { recordDupResult } from "./dup-guard.ts";
+import { invalidateDupGuard, isDupInvalidatingShellCommand, recordDupResult } from "./dup-guard.ts";
 import { codemodeFailureHint } from "./codemode-hints.ts";
 
 export function registerToolResultEvents(pi: ExtensionAPI, sst: SawtoothState): void {
@@ -32,16 +32,33 @@ pi.on("tool_result", (event, ctx) => {
 	let replacedContent: Array<{ type: "text"; text: string }> | undefined;
 	const tcId = typeof evAny.toolCallId === "string" && evAny.toolCallId ? evAny.toolCallId : `tc_${Date.now()}`;
 
-	// v6.29 B: feed the soft dup-call guard (top-level bash results only;
-	// nested ids are absent from pending, so this is a no-op for them).
-	if (event.toolName === "bash") {
+	// v6.29 B / v6.32: output-exact dup-guard across top-level + nested bash; invalidate on file/git mutations.
+	if ((event.toolName === "edit" || event.toolName === "write") && !event.isError) {
+		invalidateDupGuard(sst.dupGuard);
+	}
+	if (event.toolName === "bash" || event.toolName === "powershell") {
 		const dupText = Array.isArray(event.content)
 			? event.content
 					.filter((b): b is { type: "text"; text: string } => Boolean(b) && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string")
 					.map((b) => b.text)
 					.join("\n")
 			: typeof event.content === "string" ? event.content : "";
-		recordDupResult(sst.dupGuard, tcId, !event.isError, dupText.replace(/\s+/g, " ").trim().slice(0, 160));
+		const exitCode = evAny.details?.exitCode;
+		const dupFailed = Boolean(event.isError) || (typeof exitCode === "number" && exitCode !== 0) || isShellErrorOutput(event.toolName, dupText);
+		if (event.toolName === "bash") {
+			const dupNote = recordDupResult(
+				sst.dupGuard,
+				tcId,
+				!dupFailed,
+				dupText.replace(/\s+/g, " ").trim().slice(0, 160),
+				dupText,
+			);
+			if (dupNote) m.queueNote(dupNote);
+		}
+		const cmdRaw = typeof evAny.input?.command === "string" ? evAny.input.command : "";
+		if (!dupFailed && cmdRaw && isDupInvalidatingShellCommand(cmdRaw)) {
+			invalidateDupGuard(sst.dupGuard);
+		}
 	}
 
 	// v6.30 C2/C3: reactive codemode failure hints (never blocks, isError only).
