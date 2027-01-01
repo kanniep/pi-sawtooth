@@ -62,7 +62,7 @@ jobs:
           node -e '
             const r = require("/tmp/bench-memory.json");
             const assert = (cond, msg) => { if (!cond) { console.error("FAIL: " + msg); process.exit(1); } };
-            assert(r.startupPromptDeltaVsV53.deltaChars <= 0, "startup prompt delta must be <= 0 vs v5.3");
+            assert(r.startupPromptDeltaVsBaseline.deltaChars <= 0, "startup prompt delta must be <= 0 vs pinned v6.31 baseline");
             assert(r.cacheBreaks.sawtoothNative === 0, "0 prefix-cache breaks");
             assert(r.staleSuppression.ratePct === 100, "100% stale suppression");
             assert(r.latency.externalBinariesSpawned === 0, "0 external binaries");

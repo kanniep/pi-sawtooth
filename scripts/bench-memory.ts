@@ -40,7 +40,10 @@ import {
 
 const CHARS_PER_TOKEN = 4;
 const EAGER_BUDGET_CAP_CHARS = 6000;
-const V53_TRANSCRIPT_PROMPT_CHARS = 835; // buildTranscriptSection("/tmp/t.jsonl") in v5.3 (c67ff58)
+// buildTranscriptSection("/tmp/t.jsonl") at v6.31 (2f444b2). Rebased from v5.3's 835:
+// +244 chars are sanctioned feature directives shipped v5.4-v6.2 (stale-memory verify/archive,
+// 4-anchor summaries + ledger syntax, batching gate). Gate pins current size: future growth fails CI.
+const TRANSCRIPT_PROMPT_BASELINE_CHARS = 1079;
 const TURNS = 300;
 const SAWTOOTH_NOTES_PER_SESSION = 4;
 const SAWTOOTH_NOTE_CHARS = 160;
@@ -100,7 +103,7 @@ try {
 	const sawtoothRent = (SAWTOOTH_NOTES_PER_SESSION * SAWTOOTH_NOTE_CHARS) / CHARS_PER_TOKEN;
 
 	const v60PromptChars = buildTranscriptSection("/tmp/t.jsonl").length;
-	const staticPromptDeltaChars = v60PromptChars - V53_TRANSCRIPT_PROMPT_CHARS;
+	const staticPromptDeltaChars = v60PromptChars - TRANSCRIPT_PROMPT_BASELINE_CHARS;
 
 	// Stale suppression across both fault-in and IDF-BM25 search
 	const allPaths = Array.from({ length: N_MEMS }, (_, i) => `f${i}.ts`);
@@ -336,9 +339,9 @@ try {
 
 	const result = {
 		fixture: { memories: N_MEMS, staleAfterMutation: N_STALE, slug: slug.slug, verifiedCurrent: verified / 10 },
-		startupPromptDeltaVsV53: {
-			v53Chars: V53_TRANSCRIPT_PROMPT_CHARS,
-			v60Chars: v60PromptChars,
+		startupPromptDeltaVsBaseline: {
+			baselineChars: TRANSCRIPT_PROMPT_BASELINE_CHARS,
+			currentChars: v60PromptChars,
 			deltaChars: staticPromptDeltaChars,
 			deltaTokensEst: Math.round(staticPromptDeltaChars / CHARS_PER_TOKEN),
 		},
