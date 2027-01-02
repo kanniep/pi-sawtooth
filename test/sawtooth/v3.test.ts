@@ -9,6 +9,7 @@ import {
 	estimateLandingTokens,
 	extractFolioL2Manifest,
 	reduceBulkyCodemodeOutput,
+	reduceBulkyReadOutput,
 	reduceBulkyShellOutput,
 	shouldFoldOnColdCacheWritePremium,
 	shouldTriggerSkiRental,
@@ -346,3 +347,93 @@ describe("v3 Mechanism 3: Pre-Insertion Verified Deterministic Log Reduction (EP
 		}
 	});
 });
+
+describe("iter6: reduceBulkyReadOutput — byte-cap for bulky read results (>= 16 KiB)", () => {
+	it("reduces bulky multi-line read to head/tail with lossless archive, slice hint, and read_ref recall", () => {
+		const dir = mkdtempSync(join(tmpdir(), "epr-read-"));
+		try {
+			const lines: string[] = [];
+			for (let i = 0; i < 300; i++) lines.push(`line ${i} ${"z".repeat(60)}`);
+			const raw = lines.join("\n");
+			const res = reduceBulkyReadOutput(raw, { path: "/repo/big.ts", archiveDir: dir });
+			assert.ok(res !== null, "expected receipt for >=16KiB read");
+			assert.ok(res.receiptBytes < res.rawBytes * 0.6, ">=40% reduction");
+			assert.ok(res.receiptText.startsWith("[EPR receipt read #"));
+			assert.ok(res.receiptText.includes("line 0 "), "head anchor preserved");
+			assert.ok(res.receiptText.includes("line 299 "), "tail anchor preserved");
+			assert.ok(res.receiptText.includes(`read_ref({id:"epr_${res.sha8}"})`), "advertises read_ref recall");
+			assert.ok(res.receiptText.includes('full file: /repo/big.ts'), "source path advertised for slicing");
+			assert.ok(/slice: read\(\{path:"\/repo\/big\.ts", offset:\d+, limit:\d+\}\)/.test(res.receiptText), "slice hint present");
+			assert.ok(res.archivePath && existsSync(res.archivePath), "archive on disk");
+			assert.equal(readFileSync(res.archivePath, "utf8"), raw, "archive lossless (no secrets)");
+			assert.ok(!res.receiptText.includes(res.archivePath!), "must not advertise raw archive path");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves reads below 16 KiB untouched", () => {
+		const raw = "x".repeat(16_383);
+		assert.equal(reduceBulkyReadOutput(raw, { path: "/a.ts" }), null);
+	});
+
+	it("caps minified single-line payloads and still advertises the source file", () => {
+		const dir = mkdtempSync(join(tmpdir(), "epr-read-min-"));
+		try {
+			const raw = `{"k":"${"v".repeat(50_000)}"}`;
+			const res = reduceBulkyReadOutput(raw, { path: "/repo/bundle.min.js", archiveDir: dir });
+			assert.ok(res !== null);
+			assert.ok(res.receiptBytes < res.rawBytes * 0.1, "minified payload shrinks dramatically");
+			assert.ok(res.receiptText.includes("full file: /repo/bundle.min.js"));
+			assert.equal(readFileSync(res.archivePath!, "utf8"), raw);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("returns null when head/tail already cover the payload (verifier fallback)", () => {
+		const raw = "short line\n".repeat(10);
+		assert.equal(reduceBulkyReadOutput(raw, { path: "/a.ts", minBytes: 10 }), null);
+	});
+
+	it("honours a caller-supplied offset in the slice hint", () => {
+		const dir = mkdtempSync(join(tmpdir(), "epr-read-off-"));
+		try {
+			const lines: string[] = [];
+			for (let i = 0; i < 300; i++) lines.push(`row ${i} ${"q".repeat(60)}`);
+			const res = reduceBulkyReadOutput(lines.join("\n"), { path: "/repo/t.log", offset: 500, archiveDir: dir });
+			assert.ok(res !== null);
+			const m = res.receiptText.match(/offset:(\d+), limit:(\d+)/);
+			assert.ok(m, "slice hint present");
+			assert.ok(Number(m![1]) >= 500, "offset shifted by caller offset");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("redacts secrets in both preview and archive", () => {
+		const dir = mkdtempSync(join(tmpdir(), "epr-read-sec-"));
+		try {
+			const secret = "AKIAIOSFODNN7EXAMPLE";
+			const lines = [`aws_key=${secret}`];
+			for (let i = 0; i < 300; i++) lines.push(`pad ${i} ${"w".repeat(60)}`);
+			const raw = lines.join("\n");
+			const res = reduceBulkyReadOutput(raw, { path: "/repo/creds.txt", archiveDir: dir });
+			assert.ok(res !== null);
+			assert.ok(!res.receiptText.includes(secret), "preview redacted");
+			assert.ok(!readFileSync(res.archivePath!, "utf8").includes(secret), "archive redacted");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("is deterministic: identical input yields identical sha8 and receipt", () => {
+		const raw = Array.from({ length: 300 }, (_, i) => `det ${i} ${"d".repeat(60)}`).join("\n");
+		const a = reduceBulkyReadOutput(raw, { path: "/x.ts" });
+		const b = reduceBulkyReadOutput(raw, { path: "/x.ts" });
+		assert.ok(a && b);
+		assert.equal(a.sha8, b.sha8);
+		assert.equal(a.receiptText, b.receiptText);
+	});
+});
+

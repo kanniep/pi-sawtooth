@@ -9,6 +9,7 @@ import { redactSecrets } from "./secret-scan.ts";
 export const EPR_MIN_BYTES = 4_096;
 export const EPR_MIN_CHARS = 3_500; // Prevents UTF-8 non-ASCII (e.g. Thai/CJK at ~2.5-3B/char) from shredding short outputs
 export const CODEMODE_EPR_MIN_BYTES = 16_384;
+export const READ_EPR_MIN_BYTES = 16_384;
 const EPR_MAX_RATIO = 0.60; // Require >= 40% reduction; otherwise return raw verbatim
 const EPR_JSON_SKIP_MAX_BYTES = 32_768;
 const EPR_PROSE_SKIP_MAX_BYTES = 32_768;
@@ -211,6 +212,85 @@ export function reduceBulkyShellOutput(
 		receiptBytes,
 		rawLines: lines.length,
 	};
+}
+
+/**
+ * Deterministic pre-insertion reducer for bulky `read` results (>= 16 KiB).
+ * Pi's read caps at 2000 lines / 50 KB, so wide-but-short files (minified bundles,
+ * long-line logs, CJK prose) can enter context at ~12k tokens untouched.
+ * Head/tail preview + lossless on-disk archive; the source file remains sliceable
+ * via read({path, offset, limit}). Runs BEFORE first prompt insertion -> 0 KV-cache
+ * invalidation. Verifies strict compression (< 60% of raw bytes); null = raw fallback.
+ */
+export function reduceBulkyReadOutput(
+	rawText: string,
+	opts: { path: string; offset?: number; archiveDir?: string; minBytes?: number },
+): EprReceiptResult | null {
+	const minBytes = opts.minBytes ?? READ_EPR_MIN_BYTES;
+	const rawBytes = Buffer.byteLength(rawText, "utf8");
+	if (rawBytes < minBytes) return null;
+	const lines = rawText.split("\n");
+	const sha8 = createHash("sha256").update(rawText).digest("hex").slice(0, 8);
+	let archivePath: string | null = null;
+	if (opts.archiveDir) {
+		try {
+			mkdirSync(opts.archiveDir, { recursive: true });
+			archivePath = join(opts.archiveDir, `read-${sha8}.log`);
+			writeFileSync(archivePath, redactSecrets(rawText).text, "utf8");
+		} catch {
+			archivePath = null;
+		}
+	}
+	// Head/tail preview with byte budgets (head <= 6 KiB / 120 lines, tail <= 3 KiB / 60 lines).
+	// Long lines capped at 320 chars; archive + source file are the lossless stores.
+	const HEAD_LINES = 120;
+	const TAIL_LINES = 60;
+	const HEAD_BYTES = 6_144;
+	const TAIL_BYTES = 3_072;
+	const LINE_CAP = 320;
+	let capped = false;
+	const head: string[] = [];
+	let headBytes = 0;
+	for (let i = 0; i < Math.min(HEAD_LINES, lines.length); i++) {
+		const full = lines[i]!;
+		if (full.length > LINE_CAP) capped = true;
+		const l = redactSecrets(full.slice(0, LINE_CAP)).text;
+		const b = Buffer.byteLength(l, "utf8") + 1;
+		if (headBytes + b > HEAD_BYTES && head.length > 0) break;
+		head.push(l);
+		headBytes += b;
+	}
+	const tail: string[] = [];
+	let tailBytes = 0;
+	const tailStart = Math.max(head.length, lines.length - TAIL_LINES);
+	for (let i = lines.length - 1; i >= tailStart; i--) {
+		const full = lines[i]!;
+		if (full.length > LINE_CAP) capped = true;
+		const l = redactSecrets(full.slice(0, LINE_CAP)).text;
+		const b = Buffer.byteLength(l, "utf8") + 1;
+		if (tailBytes + b > TAIL_BYTES && tail.length > 0) break;
+		tail.unshift(l);
+		tailBytes += b;
+	}
+	const omitted = lines.length - head.length - tail.length;
+	const handle = archivePath ? ` | recall: read_ref({id:"epr_${sha8}"}) (slice with startLine/endLine)` : "";
+	const header = `[EPR receipt read #${sha8}: ${lines.length} lines, ${rawBytes}B -> head ${head.length}/tail ${tail.length}${handle}]`;
+	const parts: string[] = [header, ...head];
+	if (omitted > 0 || capped) {
+		const baseOffset = opts.offset ?? 1;
+		const sliceHint =
+			omitted > 0
+				? `; slice: read({path:${JSON.stringify(opts.path)}, offset:${baseOffset + head.length}, limit:${omitted}})`
+				: "";
+		parts.push(`... [${omitted} lines omitted — full file: ${opts.path} (${rawBytes}B, ${lines.length} lines)${sliceHint}] ...`);
+	}
+	parts.push(...tail);
+	const receiptText = parts.join("\n");
+	const receiptBytes = Buffer.byteLength(receiptText, "utf8");
+	// Deterministic verifier: >= 40% reduction + hash anchor; otherwise keep raw verbatim.
+	if (receiptBytes >= rawBytes * EPR_MAX_RATIO) return null;
+	if (!receiptText.includes(sha8)) return null;
+	return { receiptText, archivePath, sha8, rawBytes, receiptBytes, rawLines: lines.length };
 }
 
 function unescapeJsonStringFragment(raw: string): string {

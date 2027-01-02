@@ -951,4 +951,51 @@ describe("ski-rental 15% floor & meter label", () => {
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	it("iter6: EPR byte-cap replaces bulky read results at ingest without mutating event.content", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pfmem-readcap-"));
+		try {
+			const h = createMockHarness(root, "read-cap");
+			await h.emit("session_start", { type: "session_start", reason: "startup" });
+
+			const bulky = Array.from({ length: 300 }, (_, i) => `read line ${i} ${"r".repeat(60)}`).join("\n");
+			const orig = [{ type: "text", text: bulky }];
+			const r = await h.emit("tool_result", {
+				type: "tool_result",
+				toolName: "read",
+				toolCallId: "rd_big",
+				input: { path: "/repo/big.ts" },
+				content: orig,
+			});
+			const txt = (r as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text ?? "";
+			assert.ok(txt.startsWith("[EPR receipt read #"), `expected read EPR receipt, got: ${txt.slice(0, 80)}`);
+			assert.equal(orig[0]!.text, bulky, "must not mutate original event.content");
+
+			// Small read untouched
+			const small = await h.emit("tool_result", {
+				type: "tool_result",
+				toolName: "read",
+				toolCallId: "rd_small",
+				input: { path: "/repo/small.ts" },
+				content: [{ type: "text", text: "tiny" }],
+			});
+			const smallTxt = (small as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text;
+			assert.ok(smallTxt === undefined || smallTxt === "tiny", "small read must pass through");
+
+			// Error read untouched even if bulky
+			const err = await h.emit("tool_result", {
+				type: "tool_result",
+				toolName: "read",
+				toolCallId: "rd_err",
+				isError: true,
+				input: { path: "/repo/err.ts" },
+				content: [{ type: "text", text: bulky }],
+			});
+			const errTxt = (err as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text ?? "";
+			assert.ok(!errTxt.startsWith("[EPR receipt read #"), "error read must not be EPR'd");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 });
+

@@ -6,7 +6,7 @@ import { ensurePagingEngine, ensureRecordStore, recordRecentFiles } from "./ledg
 import { extractRepoFileTokens } from "../project-record.ts";
 import { isShellErrorOutput } from "../v4-paging.ts";
 import { existsSync } from "node:fs";
-import { reduceBulkyCodemodeOutput, reduceBulkyShellOutput } from "../v3-mechanisms.ts";
+import { reduceBulkyCodemodeOutput, reduceBulkyReadOutput, reduceBulkyShellOutput } from "../v3-mechanisms.ts";
 import { appendTelemetry } from "./budget.ts";
 import { redactSecrets } from "../secret-scan.ts";
 import { emitMemoryUi, refreshMemStoreIfChanged } from "./memory-sync.ts";
@@ -177,6 +177,50 @@ pi.on("tool_result", (event, ctx) => {
 					appendTelemetry(sst, {
 						type: "epr",
 						toolName: "codemode",
+						rawBytes: receipt.rawBytes,
+						receiptBytes: receipt.receiptBytes,
+						rawLines: receipt.rawLines,
+						sha8: receipt.sha8,
+						archivePath: receipt.archivePath,
+					});
+					replacedContent = [{ type: "text" as const, text: receipt.receiptText }];
+					currentContent = replacedContent;
+				}
+			}
+		}
+	} else if (event.toolName === "read" && Array.isArray(event.content) && event.content.length > 0 && !evAny.isError) {
+		// iter6: byte-cap for bulky read results (<= 2000 lines but up to 50 KB).
+		// Ingest-time replacement only; source file on disk is the lossless store.
+		const hasNonText = event.content.some(
+			(b) => !b || typeof b !== "object" || (b as { type?: string }).type !== "text",
+		);
+		const readPath = typeof evAny.input?.path === "string" ? evAny.input.path : "";
+		if (!hasNonText && readPath) {
+			const textBlocks = event.content.filter(
+				(b): b is { type: "text"; text: string } =>
+					Boolean(b) && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: unknown }).text === "string",
+			);
+			if (textBlocks.length > 0) {
+				const rawText = textBlocks.map((b) => b.text).join("\n");
+				const receipt = reduceBulkyReadOutput(rawText, {
+					path: readPath,
+					offset: typeof evAny.input?.offset === "number" ? evAny.input.offset : undefined,
+					archiveDir: m.sessionDir,
+				});
+				if (receipt) {
+					if (receipt.archivePath) {
+						pe.registerExternalRef({
+							refId: `epr_${receipt.sha8}`,
+							toolName: "read",
+							summaryTarget: readPath.slice(0, 64),
+							filePath: receipt.archivePath,
+							bytes: receipt.rawBytes,
+							lines: receipt.rawLines,
+						});
+					}
+					appendTelemetry(sst, {
+						type: "epr",
+						toolName: "read",
 						rawBytes: receipt.rawBytes,
 						receiptBytes: receipt.receiptBytes,
 						rawLines: receipt.rawLines,
