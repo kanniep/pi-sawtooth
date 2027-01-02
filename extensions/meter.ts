@@ -118,8 +118,7 @@ export function formatCompactTokens(tokens: number): string {
  * Format the compact one-line `[m]` meter sent to the model (~20 tokens).
  * Exposes cache read (r), cache write (w), and uncached (u) split without redundant zeros.
  */
-export function formatStatusLine(meta: SawtoothMeta, nowMs = Date.now()): string {
-	const mins = Math.max(0, (nowMs - meta.startedAt) / 60_000);
+export function formatStatusLine(meta: SawtoothMeta, _nowMs = Date.now()): string {
 	const isEst = meta.contextEstimate !== null;
 	const ctx = isEst ? meta.contextEstimate! : meta.lastContextTokens;
 	const win = meta.contextWindow ? `/${formatCompactTokens(meta.contextWindow)}` : "";
@@ -133,7 +132,7 @@ export function formatStatusLine(meta: SawtoothMeta, nowMs = Date.now()): string
 	}
 
 	const cost = meta.costUsd > 0 ? ` $${meta.costUsd.toFixed(meta.costUsd >= 10 ? 2 : 3)}` : "";
-	return `[m] t${meta.turn} ctx ${isEst ? "~" : ""}${formatCompactTokens(ctx)}${win}${cache} tot ${formatCompactTokens(meta.inputTokens)}/${formatCompactTokens(meta.outputTokens)}${cost} ${mins.toFixed(1)}m`;
+	return `[m] t${meta.turn} ctx ${isEst ? "~" : ""}${formatCompactTokens(ctx)}${win}${cache} tot ${formatCompactTokens(meta.inputTokens)}/${formatCompactTokens(meta.outputTokens)}${cost}`;
 }
 
 /**
@@ -222,9 +221,7 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 	// Sensors append only when tripped — healthy turns stay byte-identical (0 extra tokens).
 	if (resolved.unverifiedEdits) line += " !unverified";
 	if ((resolved.consecutiveSameError ?? 0) >= 2) line += ` !err×${resolved.consecutiveSameError}`;
-	const ratio = getContextFillRatio(meta);
-	const pct = formatFillPercent(ratio);
-	if (!pct || !meta.contextWindow || meta.contextWindow <= 0) return line;
+	if (!meta.contextWindow || meta.contextWindow <= 0) return line;
 
 	const ctxTok = meta.contextEstimate ?? meta.lastContextTokens;
 	const budTok = resolved.effectiveBudgetTokens ?? Math.round(meta.contextWindow * SOFT_BUDGET_RATIO);
@@ -237,7 +234,6 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 	const remainingGrace = Math.max(0, OVER_BUDGET_GRACE_TURNS - turnsOver);
 
 	const budStr = formatCompactTokens(budTok);
-	const winStr = formatCompactTokens(meta.contextWindow);
 	const excessTok = Math.max(0, ctxTok - targetTok);
 	const gateNote = gateActive
 		? "; CURATE GATE"
@@ -248,7 +244,7 @@ export function formatMeterWithFill(meta: SawtoothMeta, opts?: FormatMeterOption
 
 	line = line.replace(
 		/ctx ([~\d.kM]+)\/[\d.kM]+/,
-		`ctx $1/${budStr}-bud (${pct} of ${winStr}${gateNote})${bang}`,
+		`ctx $1/${budStr}-bud${gateNote ? ` (${gateNote.slice(2)})` : ""}${bang}`,
 	);
 
 	if (!overSoft || !resolved.nudge) return line;

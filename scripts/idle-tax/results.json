@@ -1,0 +1,28 @@
+{
+  "date": "2027-01-02",
+  "tokenizer": "o200k_base (js-tiktoken)",
+  "protocol": "sawtooth-added context only (Pi harness codemode/workflow/skills excluded); states 0/1/30 stored memories",
+  "startup": {
+    "transcriptSection_tokens": 322,
+    "readRefDecl_tokens": 70,
+    "compactContextDecl_tokens": 145,
+    "idleFloor_total": 537,
+    "memoryScalingAtStartup": 0
+  },
+  "foldTimeDossier": {
+    "stored_1": {
+      "addedTokens": 88
+    },
+    "stored_30": {
+      "addedTokens": 123
+    }
+  },
+  "perTurnMeter_tokens": 51,
+  "atlasPublished": {
+    "emptyFloor": 1530,
+    "oneMemory": 2161,
+    "thirtyMemories": 2537,
+    "baselineNone": 496,
+    "note": "their sandbox disables built-in tools; boundary differs — scaling comparison is the robust part"
+  }
+}

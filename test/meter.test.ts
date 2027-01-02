@@ -40,7 +40,7 @@ describe("Sawtooth compact cache-aware meter", () => {
 		assert.equal(meta.lastUncachedInputTokens, 320);
 
 		const line = formatStatusLine(meta, startedAt + 72_000);
-		assert.equal(line, "[m] t1 ctx 18.4k/200k (r14.2k w3.9k u320) tot 18.4k/640 $0.030 1.2m");
+		assert.equal(line, "[m] t1 ctx 18.4k/200k (r14.2k w3.9k u320) tot 18.4k/640 $0.030");
 
 		const full = formatFullMeterLine(meta, startedAt + 72_000);
 		assert.equal(
@@ -66,10 +66,10 @@ describe("Sawtooth compact cache-aware meter", () => {
 			128_000,
 		);
 
-		assert.equal(formatStatusLine(meta, startedAt + 60_000), "[m] t1 ctx 52k/128k (r50k w2k) tot 52k/500 $0.020 1.0m");
+		assert.equal(formatStatusLine(meta, startedAt + 60_000), "[m] t1 ctx 52k/128k (r50k w2k) tot 52k/500 $0.020");
 
 		meta.contextEstimate = 12_500;
-		assert.equal(formatStatusLine(meta, startedAt + 60_000), "[m] t1 ctx ~12.5k/128k (r50k w2k) tot 52k/500 $0.020 1.0m");
+		assert.equal(formatStatusLine(meta, startedAt + 60_000), "[m] t1 ctx ~12.5k/128k (r50k w2k) tot 52k/500 $0.020");
 
 		// When cacheWrite is 0 and cost is 0, both are omitted cleanly.
 		const metaNoWrite = createInitialMeta(128_000, startedAt);
@@ -85,7 +85,7 @@ describe("Sawtooth compact cache-aware meter", () => {
 			},
 			128_000,
 		);
-		assert.equal(formatStatusLine(metaNoWrite, startedAt + 30_000), "[m] t1 ctx 52k/128k (r50k u2k) tot 52k/400 0.5m");
+		assert.equal(formatStatusLine(metaNoWrite, startedAt + 30_000), "[m] t1 ctx 52k/128k (r50k u2k) tot 52k/400");
 		assert.equal(
 			formatFullMeterLine(metaNoWrite, startedAt + 30_000),
 			"turn 1 | ctx 52,000/128,000 [41%] (cache_read 50,000 [96%], cache_write 0, uncached 2,000) | total in 52,000 (cache_read 50,000 [96%], cache_write 0, uncached 2,000) out 400 | $0.000 | 0.5m",

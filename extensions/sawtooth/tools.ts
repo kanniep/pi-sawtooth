@@ -34,7 +34,7 @@ export function buildTranscriptSection(transcriptPath: string): string {
 		`- Sawtooth batching: skip warm below-budget [id,id] trims unless [m] suggests one; at >=${SOFT_PCT_LABEL} (!), prepend await tools.compact_context(...) to your next codemode call (0 extra turns). After 3 uncurated turns >=${SOFT_PCT_LABEL} (or >=${HARD_PCT_LABEL} !!), non-curating calls pause.`,
 		'- Stale memory: "[m] unchecked memory" notes are optional suggestions — re-anchor via compact_context({memoryAction:{verify:"<id>"|"all"}}) or archive via {memoryAction:{archive:"<id>"}} alongside your next work call (0 extra turns; never blocking, skip if mid-task).',
 		'- Keep 4 anchors in summaries: file paths/symbols, decisions + why, VERIFIED status vs OPEN hypotheses, next step + standing session rules. Recall via compact_context({recall:[start,end], grep?}); prior continuity via read_ref({query}) or read_ref({id:"ledger"|"handoff"}); persist rules via ledger:[...] or "- LEDGER DECISION: x | why: y | files: a.ts" (DEAD_END / MUST).',
-		`Backing log (JSONL, integer id per line): ${transcriptPath}`,
+		`Log (JSONL, id/line): ${transcriptPath}`,
 	].join("\n");
 }
 

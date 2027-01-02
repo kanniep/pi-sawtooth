@@ -160,7 +160,7 @@ describe("formatMeterWithFill & cache-optimal two-regime planner", () => {
 		meta.lastContextTokens = 131_000;
 		meta.contextWindow = 1_050_000;
 		const line = formatMeterWithFill(meta, { idSpan: [0, 42] });
-		assert.ok(line.includes("[m] t6 #0..42 ctx 131k/158k-bud (12% of 1.05M) "), line);
+		assert.ok(line.includes("[m] t6 #0..42 ctx 131k/158k-bud "), line);
 		assert.ok(!line.includes("!"), line);
 	});
 
@@ -177,7 +177,7 @@ describe("formatMeterWithFill & cache-optimal two-regime planner", () => {
 			suggestedCallArg: '{replaces:[88, 88], summary:"..."}',
 			landmarks: "mode: tail-surgical (break-even ~4.5t) | outputs: #88(~25k) | hot tail >=#96",
 		});
-		assert.ok(t1.includes("ctx 160k/150k-bud (16% of 1M; curate in 2t)!"), t1);
+		assert.ok(t1.includes("ctx 160k/150k-bud (curate in 2t)!"), t1);
 		assert.ok(t1.includes("OVER 15% (shave ~50k; gate in 2t)"), t1);
 		assert.ok(t1.includes('prepend await tools.compact_context({replaces:[88, 88], summary:"..."})'), t1);
 
@@ -187,7 +187,7 @@ describe("formatMeterWithFill & cache-optimal two-regime planner", () => {
 			turnsOverSoftBudget: 3,
 			suggestedCallArg: '{replaces:[1, 95], summary:"..."}',
 		});
-		assert.ok(t3.includes("ctx 160k/150k-bud (16% of 1M; CURATE GATE)!!"), t3);
+		assert.ok(t3.includes("ctx 160k/150k-bud (CURATE GATE)!!"), t3);
 		assert.ok(t3.includes("NON-CURATING CALLS PAUSED"), t3);
 
 		meta.lastContextTokens = 215_000;
